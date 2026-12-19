@@ -673,6 +673,324 @@ fn settle_drops_the_model_proxy_before_verify() {
     );
 }
 
+/// `(state, request_id, runtime_receipt_json)` of the one command of this kind.
+fn stored_command(db: &Path, kind: &str) -> (String, String, Option<String>) {
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    conn.query_row(
+        "SELECT state, request_id, runtime_receipt_json FROM commands WHERE kind=?1",
+        [kind],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .unwrap()
+}
+
+/// Make an acknowledged command look as it does when Pi accepted it and the
+/// host acknowledgement was lost. Returns the receipt the host had stored.
+fn lose_acknowledgement(db: &Path, kind: &str) -> String {
+    let (state, _, receipt) = stored_command(db, kind);
+    assert_eq!(state, "acknowledged", "{kind}");
+    let changed = rusqlite::Connection::open(db)
+        .unwrap()
+        .execute(
+            "UPDATE commands SET state='pending',runtime_receipt_json=NULL WHERE kind=?1",
+            [kind],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "{kind}");
+    receipt.unwrap()
+}
+
+/// The exact text the host stores for a stop it proved without delivering it.
+fn host_settle_marker(request_id: &str) -> Value {
+    json!({"adapter": "host-settle-proof", "delivered": false, "requestId": request_id})
+}
+
+/// Settle stops the bridge under proof, so a Pause admitted afterwards is
+/// acknowledged with the host marker and Pi never receives it. A later owner
+/// generation checks acknowledged history against Pi before it dispatches.
+/// That row must pass, for a resume and for a cancel from `paused`.
+#[test]
+fn host_settle_marker_passes_the_history_check_in_a_later_generation() {
+    for cancel in [false, true] {
+        let (world, mut host) = World::new("answer");
+        host.dispatch_pending(&world.mission).unwrap();
+        until(&mut host, &world.mission, |value| {
+            value["piHost"]["observation"]["runtimeIdle"] == true
+        });
+        request_verification(&mut host, &world.mission, true).unwrap();
+        admit(&mut host, &world.mission, CommandBody::Pause);
+        host.dispatch_stops(&world.mission).unwrap();
+        assert_eq!(
+            host.snapshot(&world.mission).unwrap().phase,
+            Phase::Paused,
+            "cancel={cancel}"
+        );
+        let pause = stored_command(&world.db(), "pause");
+        assert_eq!(pause.0, "acknowledged", "cancel={cancel}");
+        assert_eq!(
+            serde_json::from_str::<Value>(pause.2.as_deref().unwrap()).unwrap(),
+            host_settle_marker(&pause.1),
+            "cancel={cancel}"
+        );
+        drop(host);
+
+        let mut host = world.reopen();
+        if cancel {
+            admit(&mut host, &world.mission, CommandBody::Cancel);
+            host.dispatch_stops(&world.mission).unwrap();
+            let after = host.snapshot(&world.mission).unwrap();
+            assert_eq!(after.phase, Phase::Cancelled);
+            // This stop reached a live bridge, so it holds a Pi receipt.
+            let stop = stored_command(&world.db(), "cancel");
+            assert_eq!(stop.0, "acknowledged");
+            let receipt: Value = serde_json::from_str(stop.2.as_deref().unwrap()).unwrap();
+            assert_eq!(receipt["adapter"], "pi-confined-v1", "{receipt}");
+        } else {
+            admit(
+                &mut host,
+                &world.mission,
+                CommandBody::Resume { authorized: true },
+            );
+            host.dispatch_pending(&world.mission).unwrap();
+            let after = host.snapshot(&world.mission).unwrap();
+            assert_eq!(after.phase, Phase::Verifying);
+            assert!(after.to_json()["attentionReason"].is_null());
+        }
+        // The marker row is evidence. The check reads it and leaves it alone.
+        assert_eq!(
+            stored_command(&world.db(), "pause"),
+            pause,
+            "cancel={cancel}"
+        );
+    }
+}
+
+/// The marker says Pi never received the stop. A Pause that Pi did
+/// acknowledge, with the marker written over its receipt, contradicts Pi's
+/// own record and stays a Host/Pi disagreement.
+#[test]
+fn host_settle_marker_with_a_pi_record_is_a_disagreement() {
+    let (world, mut host) = World::new("answer");
+    host.dispatch_pending(&world.mission).unwrap();
+    until(&mut host, &world.mission, |value| {
+        value["piHost"]["observation"]["runtimeIdle"] == true
+    });
+    admit(&mut host, &world.mission, CommandBody::Pause);
+    host.dispatch_stops(&world.mission).unwrap();
+    assert_eq!(host.snapshot(&world.mission).unwrap().phase, Phase::Paused);
+    let pause = stored_command(&world.db(), "pause");
+    let delivered: Value = serde_json::from_str(pause.2.as_deref().unwrap()).unwrap();
+    assert_eq!(delivered["adapter"], "pi-confined-v1", "{delivered}");
+    drop(host);
+    let changed = rusqlite::Connection::open(world.db())
+        .unwrap()
+        .execute(
+            "UPDATE commands SET runtime_receipt_json=?1 WHERE kind='pause'",
+            [host_settle_marker(&pause.1).to_string()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+
+    let mut host = world.reopen();
+    admit(&mut host, &world.mission, CommandBody::Cancel);
+    let error = host.dispatch_stops(&world.mission).unwrap_err();
+    assert_eq!(error.category(), "guard_failed", "{error}");
+    assert!(
+        error.to_string().contains("receipt disagreement"),
+        "{error}"
+    );
+    let after = host.snapshot(&world.mission).unwrap();
+    assert_eq!(after.phase, Phase::NeedsAttention);
+    assert_eq!(stored_command(&world.db(), "cancel").0, "pending");
+}
+
+/// Pi accepted `approve_plan` and the host acknowledgement was lost. Settle
+/// closes the bridge, so it has to recover that receipt first. Work dispatch
+/// on the stopped bridge afterwards must not supersede the command.
+#[test]
+fn settle_reconciles_lost_work_ack_before_closing_bridge() {
+    let (world, mut host) = World::new("answer");
+    host.dispatch_pending(&world.mission).unwrap();
+    until(&mut host, &world.mission, |value| {
+        value["piHost"]["observation"]["runtimeIdle"] == true
+    });
+    let receipt = lose_acknowledgement(&world.db(), "approve_plan");
+    request_verification(&mut host, &world.mission, true).unwrap();
+    assert_eq!(
+        host.snapshot(&world.mission).unwrap().phase,
+        Phase::Verifying
+    );
+    let recovered = stored_command(&world.db(), "approve_plan");
+    assert_eq!(
+        (recovered.0.as_str(), recovered.2.as_deref()),
+        ("acknowledged", Some(receipt.as_str()))
+    );
+    host.dispatch_reconciled(&world.mission).unwrap();
+    assert_eq!(stored_command(&world.db(), "approve_plan"), recovered);
+}
+
+/// Settle asks the live bridge about pending work before it stops it. Work
+/// dispatch on the stopped bridge then supersedes only what Pi was seen not to
+/// have. A command whose standing was never observed stays pending.
+#[test]
+fn stopped_bridge_supersedes_only_work_pi_was_seen_not_to_have() {
+    let (world, mut host) = World::new("answer");
+    host.dispatch_pending(&world.mission).unwrap();
+    until(&mut host, &world.mission, |value| {
+        value["piHost"]["observation"]["runtimeIdle"] == true
+    });
+    // Never sent. Settle asks, and Pi has no record of it.
+    admit(
+        &mut host,
+        &world.mission,
+        CommandBody::Continue {
+            activity: "implementing".into(),
+        },
+    );
+    request_verification(&mut host, &world.mission, true).unwrap();
+    assert_eq!(stored_command(&world.db(), "continue").0, "pending");
+    // Lost only after the bridge stopped, so nothing asked Pi about it.
+    lose_acknowledgement(&world.db(), "approve_plan");
+    host.dispatch_reconciled(&world.mission).unwrap();
+    assert_eq!(stored_command(&world.db(), "continue").0, "superseded");
+    let unknown = stored_command(&world.db(), "approve_plan");
+    assert_eq!(
+        (unknown.0.as_str(), unknown.2.as_deref()),
+        ("pending", None)
+    );
+    assert_eq!(
+        host.snapshot(&world.mission).unwrap().phase,
+        Phase::Verifying
+    );
+}
+
+/// The stop path on an already stopped bridge follows the same rule, and so
+/// does a paused mission. The next owner generation asks its own bridge and
+/// recovers the receipt Pi kept.
+#[test]
+fn stop_on_a_stopped_bridge_leaves_unobserved_work_for_the_next_generation() {
+    let (world, mut host) = World::new("answer");
+    host.dispatch_pending(&world.mission).unwrap();
+    until(&mut host, &world.mission, |value| {
+        value["piHost"]["observation"]["runtimeIdle"] == true
+    });
+    request_verification(&mut host, &world.mission, true).unwrap();
+    let receipt = lose_acknowledgement(&world.db(), "approve_plan");
+    admit(&mut host, &world.mission, CommandBody::Pause);
+    host.dispatch_stops(&world.mission).unwrap();
+    assert_eq!(host.snapshot(&world.mission).unwrap().phase, Phase::Paused);
+    let pause = stored_command(&world.db(), "pause");
+    assert_eq!(
+        serde_json::from_str::<Value>(pause.2.as_deref().unwrap()).unwrap(),
+        host_settle_marker(&pause.1)
+    );
+    let unknown = stored_command(&world.db(), "approve_plan");
+    assert_eq!(
+        (unknown.0.as_str(), unknown.2.as_deref()),
+        ("pending", None)
+    );
+    // Paused, same generation: the bridge still cannot be asked.
+    host.dispatch_reconciled(&world.mission).unwrap();
+    assert_eq!(stored_command(&world.db(), "approve_plan"), unknown);
+    drop(host);
+
+    let mut host = world.reopen();
+    host.dispatch_pending(&world.mission).unwrap();
+    let recovered = stored_command(&world.db(), "approve_plan");
+    assert_eq!(
+        (recovered.0.as_str(), recovered.2.as_deref()),
+        ("acknowledged", Some(receipt.as_str()))
+    );
+    assert_eq!(host.snapshot(&world.mission).unwrap().phase, Phase::Paused);
+    assert_eq!(stored_command(&world.db(), "pause"), pause);
+}
+
+/// The first send of `approve_plan` carries the plan the operator approved.
+/// A stored plan that does not bind to the approved digest is not sent, even
+/// when the stored plan and digest agree with each other.
+#[test]
+fn pending_approve_plan_is_not_sent_for_a_plan_that_was_not_approved() {
+    let (world, mut host) = World::new("answer");
+    let conn = rusqlite::Connection::open(world.db()).unwrap();
+    let (attempt, frozen, approved): (String, String, String) = conn
+        .query_row(
+            "SELECT id, frozen_inputs_json, plan_digest FROM attempts WHERE mission_id=?1",
+            [&world.mission],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    let other = switchyard_core::bound_plan_digest("another plan", &attempt, &frozen).unwrap();
+    assert_ne!(other, approved);
+    let set_plan = |plan: &str, digest: &str| {
+        let changed = conn
+            .execute(
+                "UPDATE attempts SET plan_body=?1, plan_digest=?2 WHERE id=?3",
+                rusqlite::params![plan, digest, attempt],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    };
+    set_plan("another plan", &other);
+    let error = host.dispatch_pending(&world.mission).unwrap_err();
+    assert_eq!(error.category(), "guard_failed", "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("no stored plan binds to the approved plan digest"),
+        "{error}"
+    );
+    let unsent = stored_command(&world.db(), "approve_plan");
+    assert_eq!((unsent.0.as_str(), unsent.2.as_deref()), ("pending", None));
+    // Pi received nothing. The approved plan is still the first send.
+    set_plan("fixture plan", &approved);
+    assert_eq!(host.dispatch_pending(&world.mission).unwrap(), 1);
+    assert_eq!(
+        stored_command(&world.db(), "approve_plan").0,
+        "acknowledged"
+    );
+}
+
+/// A stored plan that no longer binds stops the send. It does not stop a
+/// stop. Pi has no record of the unsent `approve_plan`, and learning that
+/// needs no brief, so the cancel closes that command and completes.
+#[test]
+fn cancel_closes_an_unsent_approve_plan_whose_plan_no_longer_binds() {
+    let (world, mut host) = World::new("answer");
+    let changed = rusqlite::Connection::open(world.db())
+        .unwrap()
+        .execute(
+            "UPDATE attempts SET plan_body='another plan' WHERE mission_id=?1",
+            [&world.mission],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    // The send fails closed and leaves a live bridge that holds nothing.
+    let error = host.dispatch_pending(&world.mission).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("no stored plan binds to the approved plan digest"),
+        "{error}"
+    );
+    assert_eq!(
+        host.snapshot(&world.mission).unwrap().phase,
+        Phase::Implementing
+    );
+    admit(&mut host, &world.mission, CommandBody::Cancel);
+    host.dispatch_stops(&world.mission).unwrap();
+    assert_eq!(
+        host.snapshot(&world.mission).unwrap().phase,
+        Phase::Cancelled
+    );
+    assert_eq!(stored_command(&world.db(), "approve_plan").0, "superseded");
+    let cancel = stored_command(&world.db(), "cancel");
+    assert_eq!(cancel.0, "acknowledged");
+    let receipt: Value = serde_json::from_str(cancel.2.as_deref().unwrap()).unwrap();
+    assert_eq!(receipt["adapter"], "pi-confined-v1", "{receipt}");
+}
+
 #[test]
 fn open_pi_probe_on_a_fresh_ledger_still_requires_fake_runtime() {
     let dir = tempfile::tempdir().unwrap();
