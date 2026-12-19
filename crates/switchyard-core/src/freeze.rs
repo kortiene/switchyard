@@ -318,26 +318,17 @@ pub(crate) fn optional_work_brief(
     Ok(Some(work_brief(frozen, plan, &digest, feedback)?))
 }
 
-/// The mission with the plan its admitted `approve_plan` recorded.
+/// Plan text and digest the admitted `approve_plan` recorded.
 ///
 /// `attempts.plan_body` and `attempts.plan_digest` are mutable columns. The
 /// digest in the `approve_plan` payload binds the plan text and the freeze,
-/// and the `plan_completed` payload keeps that text. When the columns no
-/// longer bind to that digest, the copy returned here carries the recorded
-/// plan and digest, so a brief Pi already acknowledged is rebuilt byte for
-/// byte. Nothing is written, and Pi's recorded hash still decides the match.
-///
-/// The mission comes back unchanged when it has no freeze, no `approve_plan`
-/// row, or no plan text that binds. The comparison with Pi then fails closed.
+/// and the `plan_completed` payload keeps that text. The stored text is
+/// returned when it still binds to that digest, otherwise the newest recorded
+/// text that does. `None` when the mission has no freeze, no `approve_plan`
+/// row, or no plan text that binds.
 #[cfg(any(test, feature = "pi-contract"))]
-pub(crate) fn with_recorded_plan(
-    mission: &MissionRecord,
-    commands: &[CommandRecord],
-) -> MissionRecord {
-    let mut recorded = mission.clone();
-    let Some(frozen) = mission.attempt.frozen_inputs_json.as_deref() else {
-        return recorded;
-    };
+fn recorded_plan(mission: &MissionRecord, commands: &[CommandRecord]) -> Option<(String, String)> {
+    let frozen = mission.attempt.frozen_inputs_json.as_deref()?;
     let attempt = mission.attempt.id.as_str();
     let newest = |kind: CommandKind| {
         commands
@@ -366,12 +357,72 @@ pub(crate) fn with_recorded_plan(
                 .find(binds)
         });
         if let Some(plan) = plan {
-            recorded.plan_body = Some(plan);
-            recorded.plan_digest = Some(digest);
-            return recorded;
+            return Some((plan, digest));
         }
     }
+    None
+}
+
+/// The mission with the plan its admitted `approve_plan` recorded.
+///
+/// When the stored columns no longer bind to the approved digest, the copy
+/// returned here carries the recorded plan and digest (see [`recorded_plan`]),
+/// so a brief Pi already acknowledged is rebuilt byte for byte. Nothing is
+/// written, and Pi's recorded hash still decides the match.
+///
+/// The mission comes back unchanged when no recorded plan binds. The
+/// comparison with Pi then fails closed.
+#[cfg(any(test, feature = "pi-contract"))]
+pub(crate) fn with_recorded_plan(
+    mission: &MissionRecord,
+    commands: &[CommandRecord],
+) -> MissionRecord {
+    let mut recorded = mission.clone();
+    if let Some((plan, digest)) = recorded_plan(mission, commands) {
+        recorded.plan_body = Some(plan);
+        recorded.plan_digest = Some(digest);
+    }
     recorded
+}
+
+/// The work brief a command may be sent with for the first time. `None` for
+/// a command whose model input is not the brief.
+///
+/// A brief Pi has not acknowledged carries the plan the operator approved and
+/// nothing else. It is built from the plan and digest that [`recorded_plan`]
+/// binds to the admitted `approve_plan`, so `plan_body` or `plan_digest`
+/// columns that changed after approval are never sent as approved. With no
+/// recorded plan that binds there is nothing the operator approved to send,
+/// and the error fails the send closed. A caller that only compares a brief
+/// with Pi's record fails closed on the same error. Nothing is written.
+///
+/// Only the confined dispatch path calls this, so it is compiled where that
+/// path is.
+#[cfg(any(
+    test,
+    all(
+        feature = "pi-contract",
+        feature = "linux-execution",
+        target_os = "linux"
+    )
+))]
+pub(crate) fn approved_work_brief(
+    mission: &MissionRecord,
+    commands: &[CommandRecord],
+    payload: &Value,
+) -> Result<Option<String>> {
+    if !command_uses_work_brief(payload) {
+        return Ok(None);
+    }
+    let (plan, digest) = recorded_plan(mission, commands).ok_or_else(|| {
+        Error::guard(
+            "no stored plan binds to the approved plan digest; the work brief cannot be built",
+        )
+    })?;
+    let mut approved = mission.clone();
+    approved.plan_body = Some(plan);
+    approved.plan_digest = Some(digest);
+    optional_work_brief(&approved, payload)
 }
 
 #[cfg(any(test, feature = "pi-contract"))]
@@ -869,6 +920,146 @@ mod tests {
         unfrozen.attempt.frozen_inputs_json = None;
         let recorded = with_recorded_plan(&unfrozen, &commands);
         assert_eq!(recorded.plan_body, unfrozen.plan_body);
+    }
+
+    /// An `approve_plan` that was admitted and not sent yet.
+    fn approved_and_unsent(plan: &str) -> (MissionRecord, Vec<CommandRecord>, Value) {
+        let (stored, mut commands) = approved(plan);
+        commands[2].state = CommandState::Pending;
+        let approve = payload_of(&commands[2]);
+        (stored, commands, approve)
+    }
+
+    #[test]
+    fn first_send_brief_is_built_from_the_approved_plan() {
+        let (stored, mut commands, approve) = approved_and_unsent("do the work");
+        let approved_brief = optional_work_brief(&stored, &approve).unwrap().unwrap();
+        // Intact columns: the brief the columns give.
+        assert_eq!(
+            approved_work_brief(&stored, &commands, &approve).unwrap(),
+            Some(approved_brief.clone())
+        );
+        commands.push(row(
+            4,
+            CommandState::Pending,
+            CommandBody::AuthorizeBoundedRepair {
+                rationale: "try again".into(),
+            },
+        ));
+        let repair = payload_of(&commands[3]);
+        let repair_brief = optional_work_brief(&stored, &repair).unwrap().unwrap();
+
+        let frozen = stored.attempt.frozen_inputs_json.clone().unwrap();
+        let other_digest = bound_plan_digest("a different plan", "a-test", &frozen).unwrap();
+        type Change = Box<dyn Fn(&mut MissionRecord)>;
+        let changes: [(&str, Change); 4] = [
+            (
+                "changed plan body",
+                Box::new(|m| m.plan_body = Some("a different plan".into())),
+            ),
+            (
+                "changed plan digest",
+                Box::new(|m| m.plan_digest = Some("sha256:not-the-plan".into())),
+            ),
+            (
+                // The columns agree with each other, so the stored-digest check
+                // at admission sees nothing wrong.
+                "another plan with its own digest",
+                Box::new(move |m| {
+                    m.plan_body = Some("a different plan".into());
+                    m.plan_digest = Some(other_digest.clone());
+                }),
+            ),
+            ("missing plan body", Box::new(|m| m.plan_body = None)),
+        ];
+        for (label, apply) in changes {
+            let mut changed = stored.clone();
+            apply(&mut changed);
+            // What the stored columns alone would send is not the approved brief.
+            assert_ne!(
+                optional_work_brief(&changed, &approve).ok().flatten(),
+                Some(approved_brief.clone()),
+                "{label}"
+            );
+            assert_eq!(
+                approved_work_brief(&changed, &commands, &approve).unwrap(),
+                Some(approved_brief.clone()),
+                "{label}"
+            );
+            assert_eq!(
+                approved_work_brief(&changed, &commands, &repair).unwrap(),
+                Some(repair_brief.clone()),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn first_send_brief_fails_closed_when_no_plan_binds_the_approval() {
+        let (stored, commands, approve) = approved_and_unsent("do the work");
+        let frozen = stored.attempt.frozen_inputs_json.clone().unwrap();
+        let mut changed = stored.clone();
+        changed.plan_body = Some("a different plan".into());
+        changed.plan_digest =
+            Some(bound_plan_digest("a different plan", "a-test", &frozen).unwrap());
+        let refused = |mission: &MissionRecord, commands: &[CommandRecord], label: &str| {
+            let error = approved_work_brief(mission, commands, &approve).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("no stored plan binds to the approved plan digest"),
+                "{label}: {error}"
+            );
+        };
+        // A seeded ledger keeps no plan text beside the changed column.
+        let seeded = [commands[0].clone(), commands[2].clone()];
+        refused(&changed, &seeded, "no plan row");
+        // The recorded text is another plan.
+        let mut wrong = commands.clone();
+        wrong[1] = row(
+            2,
+            CommandState::Reconciled,
+            CommandBody::PlanCompleted {
+                plan: "some other plan".into(),
+                quiescent: true,
+            },
+        );
+        refused(&changed, &wrong, "unbound plan row");
+        // The plan row belongs to another attempt.
+        let mut foreign = commands.clone();
+        foreign[1].attempt_id = "a-other".into();
+        refused(&changed, &foreign, "foreign plan row");
+        // No admitted approval names a digest, even with intact columns.
+        refused(&stored, &commands[..2], "no approval");
+        // A changed freeze binds nothing.
+        let mut refrozen = stored.clone();
+        refrozen.attempt.frozen_inputs_json =
+            Some(frozen.replace("Ship the freeze", "Ship something else"));
+        refused(&refrozen, &commands, "changed freeze");
+        let mut unfrozen = stored.clone();
+        unfrozen.attempt.frozen_inputs_json = None;
+        refused(&unfrozen, &commands, "no freeze");
+    }
+
+    #[test]
+    fn first_send_check_applies_only_to_brief_commands() {
+        // No approval and no plan: a brief could not be built for this mission.
+        let stored = mission();
+        for body in [
+            CommandBody::StartPlanning,
+            CommandBody::Continue {
+                activity: "implementing".into(),
+            },
+            CommandBody::Pause,
+            CommandBody::Cancel,
+        ] {
+            let payload = body.payload("m-test", "a-test");
+            assert_eq!(
+                approved_work_brief(&stored, &[], &payload).unwrap(),
+                None,
+                "{payload}"
+            );
+        }
     }
 
     #[test]

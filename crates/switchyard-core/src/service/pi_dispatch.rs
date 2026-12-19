@@ -434,6 +434,20 @@ impl Host {
         self.confined_call(binding, "runtime.inspect", None, json!({"commandIds":ids}))
     }
 
+    /// Pi's inspect row for one request id, unmapped.
+    fn confined_command_row(
+        &mut self,
+        binding: &RuntimeBinding,
+        request_id: &str,
+    ) -> Result<Value> {
+        let snapshot = self.confined_inspect(binding, &[request_id])?;
+        snapshot["commands"]
+            .as_array()
+            .filter(|rows| rows.len() == 1)
+            .map(|rows| rows[0].clone())
+            .ok_or_else(|| Error::guard("invalid confined command snapshot"))
+    }
+
     fn confined_receipt(
         &mut self,
         request: &RuntimeRequest,
@@ -485,6 +499,31 @@ impl Host {
         (session.generation_elapsed(), cpu, session.wall_exhausted())
     }
 
+    /// Ask Pi what it holds for a command it has not acknowledged to this
+    /// host. `None` means Pi has no record of it.
+    ///
+    /// A record is compared with the approved brief. When no stored plan binds
+    /// to the approval, that brief cannot be built and a record could not be
+    /// checked, so the brief error is returned. Absence needs no brief and is
+    /// still reported, so a damaged plan cannot keep an unsent command from
+    /// being closed or a stop from completing.
+    fn confined_lookup_unacknowledged(
+        &mut self,
+        mission: &MissionRecord,
+        commands: &[crate::domain::CommandRecord],
+        binding: &RuntimeBinding,
+        command: &crate::domain::CommandRecord,
+        payload: &Value,
+    ) -> Result<Option<RuntimeReceipt>> {
+        match unacknowledged_request(mission, commands, binding, command, payload) {
+            Ok(request) => self.confined_receipt(&request, payload),
+            Err(error) => {
+                let row = self.confined_command_row(binding, &command.request_id)?;
+                absent_without_brief(error, &command.request_id, &row)
+            }
+        }
+    }
+
     fn confined_send(
         &mut self,
         request: &RuntimeRequest,
@@ -493,6 +532,10 @@ impl Host {
         crate::execution::pi_runtime::require_work_brief_for_send(request, payload)?;
         crate::execution::PiRuntime::validate_command(request, payload)?;
         let (method, params) = mapped(request, payload)?;
+        // Pi may accept this request even when the call fails, so "Pi has no
+        // record of it" stops holding here.
+        self.confined_mut()?
+            .forget_work_absent(&request.binding.session_id, &request.request_id);
         self.confined_call(&request.binding, method, Some(&request.request_id), params)?;
         self.barrier("pi-before-ack");
         // Read the public durable receipt, including hash/binding checks, rather
@@ -523,6 +566,19 @@ impl Host {
             .iter()
             .filter(|c| c.state == CommandState::Acknowledged && c.kind.is_runtime_bound())
         {
+            // A stop this host proved on an already stopped bridge was never
+            // delivered, so Pi has no receipt to compare. The row is accepted
+            // only while Pi holds no record of that request. Any other stored
+            // receipt, a near-marker included, is checked as a Pi receipt.
+            if is_host_settle_acknowledgement(command) {
+                let row = self.confined_command_row(&binding, &command.request_id)?;
+                if !pi_has_no_record(&command.request_id, &row)? {
+                    return Err(Error::guard(
+                        "Host/Pi receipt disagreement: Pi holds a record of a stop the host proved without delivering it",
+                    ));
+                }
+                continue;
+            }
             let payload =
                 serde_json::from_str(&command.payload_canonical).map_err(Error::storage)?;
             let request = super::attach_work_brief(
@@ -585,6 +641,15 @@ impl Host {
         if self.confined_mut()?.is_released(&binding.session_id) {
             return Err(Error::SettleNotProven);
         }
+        // The abort below closes the bridge. While it can still be asked,
+        // check the acknowledged history and recover work Pi accepted whose
+        // host acknowledgement was lost. Work Pi has no record of stays
+        // pending and is remembered as observed absent. A bridge an earlier
+        // settle already stopped cannot be asked, so nothing is learned here.
+        if !self.bridge_already_stopped(&binding)? {
+            self.confined_history(&mission)?;
+            self.recover_lost_work(&mission, &binding, AbsentWork::Remember)?;
+        }
         let proof = self.abort_stop_and_prove(&binding)?;
         self.reconcile_execution(&mission.id)?;
         let current = self.store.load_mission(&mission.id)?;
@@ -610,6 +675,87 @@ impl Host {
         Ok(self.store.linux_views(mission_id)?.iter().any(|view| {
             !view.superseded && !matches!(view.state.as_str(), "completed" | "not_applied")
         }))
+    }
+
+    /// Ask the live bridge about every pending runtime work command. Nothing
+    /// is resubmitted to discover a receipt. A command Pi holds a settled
+    /// receipt for is acknowledged with that receipt: Pi accepted it and the
+    /// host acknowledgement was lost. `absent` says what happens to a command
+    /// Pi has no record of.
+    fn recover_lost_work(
+        &mut self,
+        mission: &MissionRecord,
+        binding: &RuntimeBinding,
+        absent: AbsentWork,
+    ) -> Result<()> {
+        let commands = self.store.list_commands(&mission.id)?;
+        for command in commands
+            .iter()
+            .filter(|c| c.state == CommandState::Pending && is_runtime_work(c.kind))
+        {
+            let payload =
+                serde_json::from_str(&command.payload_canonical).map_err(Error::storage)?;
+            let found = self
+                .confined_lookup_unacknowledged(mission, &commands, binding, command, &payload)?;
+            if let Some(receipt) = found {
+                self.store
+                    .acknowledge(&command.id, &receipt_json(&receipt, "pi-confined-v1"))?;
+                continue;
+            }
+            match absent {
+                AbsentWork::Supersede => self.store.supersede_pending(
+                    &command.id,
+                    "admission closed before runtime accepted this command",
+                )?,
+                AbsentWork::Remember => self
+                    .confined_mut()?
+                    .note_work_absent(&binding.session_id, &command.request_id),
+            }
+        }
+        Ok(())
+    }
+
+    /// The bridge is stopped and cannot be asked. Supersede only the pending
+    /// runtime work a live bridge was asked about earlier in this owner
+    /// generation and had no record of. Every other pending command stays
+    /// pending: Pi may hold its receipt, and the next generation asks.
+    fn supersede_work_observed_absent(&mut self, binding: &RuntimeBinding) -> Result<()> {
+        let commands = self.store.list_commands(&binding.mission_id)?;
+        let runtime = self.confined_mut()?;
+        let absent: Vec<String> = work_observed_absent(&commands, runtime, &binding.session_id)
+            .map(|command| command.id.clone())
+            .collect();
+        for id in absent {
+            self.store
+                .supersede_pending(&id, "admission closed before runtime accepted this command")?;
+        }
+        Ok(())
+    }
+
+    /// Terminal and paused missions send no work. Pending runtime work is
+    /// closed by what Pi says about it: a live bridge is asked, and a bridge
+    /// this generation already stopped or released falls back to what it was
+    /// asked earlier. With no pending work no bridge is opened.
+    fn close_confined_work(
+        &mut self,
+        mission: &MissionRecord,
+        binding: &RuntimeBinding,
+    ) -> Result<()> {
+        let pending = self
+            .store
+            .list_commands(&mission.id)?
+            .iter()
+            .any(|c| c.state == CommandState::Pending && is_runtime_work(c.kind));
+        if !pending {
+            return Ok(());
+        }
+        if self.confined_mut()?.is_released(&binding.session_id)
+            || self.bridge_already_stopped(binding)?
+        {
+            return self.supersede_work_observed_absent(binding);
+        }
+        self.ensure_confined_session(&mission.id)?;
+        self.recover_lost_work(mission, binding, AbsentWork::Supersede)
     }
 
     /// The bridge was already stopped. `stop` kills and reaps the direct child
@@ -748,14 +894,7 @@ impl Host {
         self.accept_runtime_binding(&binding, mission_id)?;
         self.store.require_workspace_ready(&binding.attempt_id)?;
         if mission.phase.is_terminal() || mission.phase == Phase::Paused {
-            for command in self.store.list_commands(mission_id)? {
-                if command.state == CommandState::Pending && is_runtime_work(command.kind) {
-                    self.store.supersede_pending(
-                        &command.id,
-                        "admission closed before runtime accepted this command",
-                    )?;
-                }
-            }
+            self.close_confined_work(&mission, &binding)?;
             return Ok(count);
         }
         if matches!(mission.phase, Phase::Pausing | Phase::Cancelling) {
@@ -768,30 +907,29 @@ impl Host {
             return Ok(count);
         }
         if self.bridge_already_stopped(&binding)? {
-            // Do not send on a stopped bridge. A fresh proof that is still
-            // unproven leaves the work pending. A proven stop keeps a repair
-            // pending and supersedes other runtime work.
+            // Do not send on a stopped bridge. Prove the stopped leaf again
+            // before the outbox changes. A fresh proof that is still unproven
+            // leaves the work pending. A proven stop keeps a repair pending.
+            // Other pending work is superseded only when a live bridge was
+            // asked about it and had no record.
             let proof = self.reprove_and_store(&binding)?;
             if proof.get("proven").and_then(Value::as_bool) != Some(true) {
                 return Err(Error::SettleNotProven);
             }
-            for command in self.store.list_commands(mission_id)? {
-                if command.state == CommandState::Pending && is_runtime_work(command.kind) {
-                    if is_post_settle_repair(command.kind) {
-                        return Err(Error::RepairAfterSettle);
-                    }
-                    self.store.supersede_pending(
-                        &command.id,
-                        "admission closed before runtime accepted this command",
-                    )?;
-                }
+            let repair_pending = self.store.list_commands(mission_id)?.iter().any(|command| {
+                command.state == CommandState::Pending
+                    && is_runtime_work(command.kind)
+                    && is_post_settle_repair(command.kind)
+            });
+            if repair_pending {
+                return Err(Error::RepairAfterSettle);
             }
+            self.supersede_work_observed_absent(&binding)?;
             return Ok(count);
         }
         self.confined_history(&mission)?;
-        for command in self
-            .store
-            .list_commands(mission_id)?
+        let outbox = self.store.list_commands(mission_id)?;
+        for command in outbox
             .iter()
             .filter(|c| c.state == CommandState::Pending && c.kind.is_runtime_bound())
         {
@@ -800,19 +938,9 @@ impl Host {
             }
             let payload =
                 serde_json::from_str(&command.payload_canonical).map_err(Error::storage)?;
-            let request = super::attach_work_brief(
-                true,
-                &mission,
-                &payload,
-                RuntimeRequest {
-                    binding: binding.clone(),
-                    request_id: command.request_id.clone(),
-                    payload_hash: command.payload_hash.clone(),
-                    method: RuntimeAdapter::runtime_method(command.kind),
-                    work_brief: None,
-                },
-            )?;
-            let receipt = match self.confined_receipt(&request, &payload)? {
+            let found = self
+                .confined_lookup_unacknowledged(&mission, &outbox, &binding, command, &payload)?;
+            let receipt = match found {
                 Some(receipt) => receipt,
                 None => {
                     let current = self.store.load_mission(mission_id)?;
@@ -826,6 +954,10 @@ impl Host {
                     if self.store.ops_blocked(mission_id)? {
                         return Err(Error::guard("unresolved effects block confined dispatch"));
                     }
+                    // First send. The brief is the plan the approval recorded,
+                    // and nothing is sent when no stored plan binds to it.
+                    let request =
+                        unacknowledged_request(&mission, &outbox, &binding, command, &payload)?;
                     match self.confined_send(&request, &payload) {
                         Ok(receipt) => receipt,
                         Err(error) => {
@@ -951,14 +1083,7 @@ impl Host {
                     )?;
                     count += 1;
                 }
-                for command in self.store.list_commands(mission_id)? {
-                    if command.state == CommandState::Pending && is_runtime_work(command.kind) {
-                        self.store.supersede_pending(
-                            &command.id,
-                            "admission closed before runtime accepted this command",
-                        )?;
-                    }
-                }
+                self.supersede_work_observed_absent(&binding)?;
                 let current = self.store.load_mission(mission_id)?;
                 let body = match current.phase {
                     Phase::Pausing => Some(CommandBody::ConfirmStopped),
@@ -1010,65 +1135,27 @@ impl Host {
         // that original receipt before closing the transport; only absent work
         // may be superseded. Never resubmit it merely to discover its receipt.
         if !interrupted {
-            for command in self.store.list_commands(mission_id)? {
-                if command.state != CommandState::Pending || !is_runtime_work(command.kind) {
-                    continue;
-                }
-                let payload =
-                    serde_json::from_str(&command.payload_canonical).map_err(Error::storage)?;
-                let request = super::attach_work_brief(
-                    true,
-                    &mission,
-                    &payload,
-                    RuntimeRequest {
-                        binding: binding.clone(),
-                        request_id: command.request_id.clone(),
-                        payload_hash: command.payload_hash.clone(),
-                        method: RuntimeAdapter::runtime_method(command.kind),
-                        work_brief: None,
-                    },
-                )?;
-                if let Some(receipt) = self.confined_receipt(&request, &payload)? {
-                    self.store
-                        .acknowledge(&command.id, &receipt_json(&receipt, "pi-confined-v1"))?;
-                } else {
-                    self.store.supersede_pending(
-                        &command.id,
-                        "admission closed before runtime accepted this command",
-                    )?;
-                }
-            }
+            self.recover_lost_work(&mission, &binding, AbsentWork::Supersede)?;
         }
         if interrupted {
             // The flag would make this inspect return immediately. The handler
             // already restored the default Ctrl-C disposition. A receipt is
-            // acknowledged. Absence of a receipt is the only case superseded.
+            // acknowledged. Absence of a record is the only case superseded.
             // An inspect error is not proof, so that command stays pending.
+            // So does a record that cannot be compared with the approved
+            // brief. The stop below still runs in both cases.
             crate::clear_operator_stop();
-            for command in self.store.list_commands(mission_id)? {
-                if command.state != CommandState::Pending || !is_runtime_work(command.kind) {
-                    continue;
-                }
+            let commands = self.store.list_commands(mission_id)?;
+            for command in commands
+                .iter()
+                .filter(|c| c.state == CommandState::Pending && is_runtime_work(c.kind))
+            {
                 let payload =
                     serde_json::from_str(&command.payload_canonical).map_err(Error::storage)?;
-                // Pi stored the work brief for this command, so the receipt
-                // check needs the same brief. A brief that cannot be built is
-                // handled like an inspect error: the command stays pending
-                // and the stop below still runs.
-                let receipt = super::attach_work_brief(
-                    true,
-                    &mission,
-                    &payload,
-                    RuntimeRequest {
-                        binding: binding.clone(),
-                        request_id: command.request_id.clone(),
-                        payload_hash: command.payload_hash.clone(),
-                        method: RuntimeAdapter::runtime_method(command.kind),
-                        work_brief: None,
-                    },
-                )
-                .and_then(|request| self.confined_receipt(&request, &payload));
-                match receipt {
+                let found = self.confined_lookup_unacknowledged(
+                    &mission, &commands, &binding, command, &payload,
+                );
+                match found {
                     Ok(Some(receipt)) => {
                         self.store
                             .acknowledge(&command.id, &receipt_json(&receipt, "pi-confined-v1"))?;
@@ -1232,15 +1319,114 @@ impl Host {
     }
 }
 
-/// Host record that a stop was proved here, not delivered to the runtime.
-/// This is not a `RuntimeReceipt` and must not use the runtime adapter name.
-fn host_settle_acknowledgement(request_id: &str) -> String {
+/// What [`Host::recover_lost_work`] does with pending work Pi has no record of.
+#[derive(Clone, Copy)]
+enum AbsentWork {
+    /// Nothing more can be sent on this bridge, so the command is closed.
+    Supersede,
+    /// The command stays pending. The observation is kept for this owner
+    /// generation in case the bridge is stopped before anything is sent.
+    Remember,
+}
+
+/// Pending runtime work the bridge of `session_id` was asked about while it
+/// was live and had no record of, with nothing sent since.
+fn work_observed_absent<'a>(
+    commands: &'a [crate::domain::CommandRecord],
+    runtime: &'a ConfinedRuntime,
+    session_id: &'a str,
+) -> impl Iterator<Item = &'a crate::domain::CommandRecord> {
+    commands.iter().filter(move |command| {
+        command.state == CommandState::Pending
+            && is_runtime_work(command.kind)
+            && runtime.work_observed_absent(session_id, &command.request_id)
+    })
+}
+
+/// The one shape of a host-proved stop acknowledgement.
+/// [`host_settle_acknowledgement`] writes it and
+/// [`is_host_settle_acknowledgement`] recognises it.
+fn host_settle_marker(request_id: &str) -> Value {
     json!({
         "adapter": "host-settle-proof",
         "delivered": false,
         "requestId": request_id,
     })
-    .to_string()
+}
+
+/// Host record that a stop was proved here, not delivered to the runtime.
+/// This is not a `RuntimeReceipt` and must not use the runtime adapter name.
+///
+/// Every site that acknowledges a Pause or Cancel without delivering it
+/// builds the row here. The history check then accepts it through
+/// [`is_host_settle_acknowledgement`], and only while Pi holds no record of
+/// that request.
+fn host_settle_acknowledgement(request_id: &str) -> String {
+    host_settle_marker(request_id).to_string()
+}
+
+/// True when the stored receipt of this Pause or Cancel is exactly what
+/// [`host_settle_acknowledgement`] writes for its request. Extra fields,
+/// another request id, `delivered: true`, or a work command are not the
+/// marker and get no exemption from the Pi receipt check.
+fn is_host_settle_acknowledgement(command: &crate::domain::CommandRecord) -> bool {
+    matches!(command.kind, CommandKind::Pause | CommandKind::Cancel)
+        && command
+            .runtime_receipt_json
+            .as_deref()
+            .and_then(|stored| serde_json::from_str::<Value>(stored).ok())
+            .is_some_and(|stored| stored == host_settle_marker(&command.request_id))
+}
+
+/// True when `row`, Pi's inspect row for `request_id`, shows neither a
+/// command record nor a submission. A row about another request is not an
+/// answer about this one.
+fn pi_has_no_record(request_id: &str, row: &Value) -> Result<bool> {
+    if row["commandId"] != request_id {
+        return Err(Error::guard("invalid confined command snapshot"));
+    }
+    Ok(row["receipt"].is_null() && row["status"].is_null())
+}
+
+/// The request for a command Pi has not acknowledged to this host. A work
+/// brief is built from the plan the approval recorded, never from the stored
+/// plan columns alone. The error means no stored plan binds to the approval.
+fn unacknowledged_request(
+    mission: &MissionRecord,
+    commands: &[crate::domain::CommandRecord],
+    binding: &RuntimeBinding,
+    command: &crate::domain::CommandRecord,
+    payload: &Value,
+) -> Result<RuntimeRequest> {
+    let method = RuntimeAdapter::runtime_method(command.kind);
+    let work_brief = if method == "submit" {
+        crate::freeze::approved_work_brief(mission, commands, payload)?
+    } else {
+        None
+    };
+    Ok(RuntimeRequest {
+        binding: binding.clone(),
+        request_id: command.request_id.clone(),
+        payload_hash: command.payload_hash.clone(),
+        method,
+        work_brief,
+    })
+}
+
+/// A lookup whose request could not be built, so a Pi record could not be
+/// compared with it. `row` is Pi's inspect row. Absence needs no comparison
+/// and is reported. A record fails closed with `error`, the reason the
+/// request could not be built.
+fn absent_without_brief(
+    error: Error,
+    request_id: &str,
+    row: &Value,
+) -> Result<Option<RuntimeReceipt>> {
+    if pi_has_no_record(request_id, row)? {
+        Ok(None)
+    } else {
+        Err(error)
+    }
 }
 
 enum ConfinedEffectRoute {
@@ -1259,8 +1445,273 @@ fn confined_effect_route(method: Option<&str>) -> ConfinedEffectRoute {
 
 #[cfg(test)]
 mod tests {
-    use super::ConfinedEffectRoute;
-    use super::confined_effect_route;
+    use super::*;
+    use crate::domain::CommandRecord;
+
+    fn command(
+        seq: i64,
+        kind: CommandKind,
+        state: CommandState,
+        receipt: Option<String>,
+    ) -> CommandRecord {
+        CommandRecord {
+            payload_canonical: "{}".into(),
+            id: format!("c-{seq}"),
+            mission_id: "m-test".into(),
+            attempt_id: "a-test".into(),
+            kind,
+            payload_hash: "sha256:test".into(),
+            expected_revision: 1,
+            resulting_revision: Some(2),
+            state,
+            request_id: format!("r-{seq}"),
+            origin: CommandOrigin::Operator,
+            runtime_receipt_json: receipt,
+            seq,
+        }
+    }
+
+    fn acknowledged(kind: CommandKind, receipt: impl Into<String>) -> CommandRecord {
+        command(1, kind, CommandState::Acknowledged, Some(receipt.into()))
+    }
+
+    #[test]
+    fn confined_pi_host_settle_marker_is_recognised_only_when_exact() {
+        // The stored text is ledger evidence. Existing rows carry these bytes.
+        assert_eq!(
+            host_settle_acknowledgement("r-1"),
+            r#"{"adapter":"host-settle-proof","delivered":false,"requestId":"r-1"}"#
+        );
+        // What the builder writes is what the recogniser accepts, for both stops.
+        for kind in [CommandKind::Pause, CommandKind::Cancel] {
+            assert!(
+                is_host_settle_acknowledgement(&acknowledged(
+                    kind,
+                    host_settle_acknowledgement("r-1")
+                )),
+                "{kind}"
+            );
+        }
+        // Key order and spacing are not part of the shape.
+        assert!(is_host_settle_acknowledgement(&acknowledged(
+            CommandKind::Pause,
+            r#"{ "requestId": "r-1", "delivered": false, "adapter": "host-settle-proof" }"#
+        )));
+
+        let near = [
+            (
+                "another request",
+                json!({"adapter":"host-settle-proof","delivered":false,"requestId":"r-2"}),
+            ),
+            (
+                "delivered",
+                json!({"adapter":"host-settle-proof","delivered":true,"requestId":"r-1"}),
+            ),
+            (
+                "delivered as text",
+                json!({"adapter":"host-settle-proof","delivered":"false","requestId":"r-1"}),
+            ),
+            (
+                "extra field",
+                json!({"adapter":"host-settle-proof","delivered":false,"requestId":"r-1",
+                    "receiptId":"abort-1"}),
+            ),
+            (
+                "missing field",
+                json!({"adapter":"host-settle-proof","requestId":"r-1"}),
+            ),
+            (
+                "runtime adapter name",
+                json!({"adapter":"pi-confined-v1","delivered":false,"requestId":"r-1"}),
+            ),
+            (
+                "a Pi receipt",
+                json!({"receiptId":"abort-1","requestId":"r-1","payloadHash":"sha256:test",
+                    "adapter":"pi-confined-v1","credentials":"none"}),
+            ),
+            ("not an object", json!("host-settle-proof")),
+        ];
+        for (label, stored) in near {
+            for kind in [CommandKind::Pause, CommandKind::Cancel] {
+                assert!(
+                    !is_host_settle_acknowledgement(&acknowledged(kind, stored.to_string())),
+                    "{label} {kind}"
+                );
+            }
+        }
+        // Not JSON, and no stored receipt at all.
+        assert!(!is_host_settle_acknowledgement(&acknowledged(
+            CommandKind::Cancel,
+            "host-settle-proof"
+        )));
+        assert!(!is_host_settle_acknowledgement(&command(
+            1,
+            CommandKind::Cancel,
+            CommandState::Acknowledged,
+            None
+        )));
+        // A work command never gets the exemption, even with the exact marker.
+        for kind in CommandKind::all() {
+            if matches!(kind, CommandKind::Pause | CommandKind::Cancel) {
+                continue;
+            }
+            assert!(
+                !is_host_settle_acknowledgement(&acknowledged(
+                    kind,
+                    host_settle_acknowledgement("r-1")
+                )),
+                "{kind}"
+            );
+        }
+    }
+
+    /// Pi's inspect rows for a request it holds something for.
+    fn rows_with_a_record() -> [(&'static str, Value); 4] {
+        [
+            (
+                "settled abort",
+                json!({"commandId":"r-1","status":null,"reason":null,
+                    "receipt":{"hash":"h","method":"runtime.abort","receipt":"r-1","settled":true}}),
+            ),
+            (
+                "unsettled abort",
+                json!({"commandId":"r-1","status":null,"reason":null,
+                    "receipt":{"hash":"h","method":"runtime.abort","receipt":"r-1","settled":false}}),
+            ),
+            (
+                "submission",
+                json!({"commandId":"r-1","receipt":null,"status":"completed","reason":null}),
+            ),
+            (
+                "accepted work",
+                json!({"commandId":"r-1","status":"running","reason":null,
+                    "receipt":{"hash":"h","method":"runtime.submit","receipt":"w-1","settled":true}}),
+            ),
+        ]
+    }
+
+    /// Rows that say nothing about request `r-1`.
+    fn rows_about_nothing() -> [Value; 3] {
+        [
+            json!({"commandId":"r-2","receipt":null,"status":null,"reason":null}),
+            json!({"receipt":null,"status":null}),
+            Value::Null,
+        ]
+    }
+
+    #[test]
+    fn confined_pi_no_record_means_neither_a_command_nor_a_submission() {
+        assert!(
+            pi_has_no_record(
+                "r-1",
+                &json!({"commandId":"r-1","receipt":null,"status":null,"reason":null}),
+            )
+            .unwrap()
+        );
+        for (label, row) in rows_with_a_record() {
+            assert!(!pi_has_no_record("r-1", &row).unwrap(), "{label}");
+        }
+        for row in rows_about_nothing() {
+            let error = pi_has_no_record("r-1", &row).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("invalid confined command snapshot"),
+                "{row}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn confined_pi_lookup_without_a_brief_reports_absence_and_fails_on_a_record() {
+        let unbound = || Error::guard("no stored plan binds to the approved plan digest");
+        // Pi has nothing: the command was never accepted, whatever its brief.
+        assert_eq!(
+            absent_without_brief(
+                unbound(),
+                "r-1",
+                &json!({"commandId":"r-1","receipt":null,"status":null,"reason":null}),
+            )
+            .unwrap(),
+            None
+        );
+        // Pi holds something that cannot be compared: the brief error stands.
+        for (label, row) in rows_with_a_record() {
+            let error = absent_without_brief(unbound(), "r-1", &row).unwrap_err();
+            assert!(
+                error.to_string().contains("no stored plan binds"),
+                "{label}: {error}"
+            );
+        }
+        for row in rows_about_nothing() {
+            let error = absent_without_brief(unbound(), "r-1", &row).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("invalid confined command snapshot"),
+                "{row}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn confined_pi_stopped_bridge_supersedes_only_work_observed_absent() {
+        let path = || std::path::PathBuf::from("/uninstalled-conformance-fixture");
+        let tmp = tempfile::tempdir().unwrap();
+        let mut runtime = ConfinedRuntime::new(
+            ConfinedPiConfig {
+                root: path(),
+                cgroup_root: path(),
+                runtime: crate::execution::confined_pi::fixture_runtime(tmp.path(), "inert"),
+                node: path(),
+                bubblewrap: path(),
+                launcher: path(),
+                policy: path(),
+                model_endpoint: None,
+            },
+            "s3-acceptance",
+        )
+        .unwrap();
+        let pending = |seq, kind| command(seq, kind, CommandState::Pending, None);
+        let commands = vec![
+            // Asked while the bridge was live: Pi had no record.
+            pending(1, CommandKind::ApprovePlan),
+            // Never asked, so Pi may hold its receipt.
+            pending(2, CommandKind::Continue),
+            // Asked, then sent. The send may have reached Pi.
+            pending(3, CommandKind::Continue),
+            // Asked, and no longer pending.
+            command(
+                4,
+                CommandKind::Continue,
+                CommandState::Superseded,
+                Some("{}".into()),
+            ),
+            // A stop is not runtime work.
+            pending(5, CommandKind::Cancel),
+            // Asked on another session.
+            pending(6, CommandKind::Steer),
+        ];
+        let selected = |runtime: &ConfinedRuntime, session: &str| {
+            work_observed_absent(&commands, runtime, session)
+                .map(|command| command.id.clone())
+                .collect::<Vec<_>>()
+        };
+        // Nothing was asked yet: nothing may be superseded.
+        assert!(selected(&runtime, "s-1").is_empty());
+        for request in ["r-1", "r-3", "r-4", "r-5"] {
+            runtime.note_work_absent("s-1", request);
+        }
+        runtime.note_work_absent("s-2", "r-6");
+        runtime.forget_work_absent("s-1", "r-3");
+        assert_eq!(selected(&runtime, "s-1"), ["c-1"]);
+        assert_eq!(selected(&runtime, "s-2"), ["c-6"]);
+        assert!(selected(&runtime, "s-3").is_empty());
+        // A send drops the observation for that request only.
+        runtime.forget_work_absent("s-1", "r-1");
+        assert!(selected(&runtime, "s-1").is_empty());
+        assert_eq!(selected(&runtime, "s-2"), ["c-6"]);
+    }
 
     #[test]
     fn pi_linux_confined_effect_routes_known_methods_and_rejects_the_rest() {

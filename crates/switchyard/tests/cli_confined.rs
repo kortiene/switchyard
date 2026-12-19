@@ -920,6 +920,61 @@ fn product_cancel_completes_after_the_stored_plan_is_damaged() {
     stub.finish();
 }
 
+/// The first send builds the brief from the plan the approval recorded. A
+/// stored plan that changed between admission and that send is not what the
+/// model receives.
+#[test]
+fn product_first_send_carries_the_approved_plan_after_the_stored_plan_changes() {
+    for key in CONFINED_ENV {
+        require_env(key);
+    }
+    // The model call is not the subject here, so the stub fails it at once.
+    let stub = ModelStub::start(BriefReply::Close);
+    let product = product_mission(&stub);
+    let mission = product.mission.as_str();
+    let mut host = product_host(&product.db, &stub.endpoint);
+    admit(
+        &mut host,
+        mission,
+        switchyard_core::CommandBody::ApprovePlan {
+            plan_digest: product.digest.clone(),
+        },
+    );
+    assert_eq!(command_state(&host, mission, "approve_plan"), "pending");
+    let changed = rusqlite::Connection::open(&product.db)
+        .unwrap()
+        .execute(
+            "UPDATE attempts SET plan_body = 'tampered plan' WHERE id = ?1",
+            [product.attempt.as_str()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+
+    host.dispatch_pending(mission).unwrap();
+    let request = stub.brief_request();
+    assert!(!request.contains("tampered plan"), "{request}");
+    let body = request.split("\r\n\r\n").nth(1).unwrap_or("");
+    let parsed: Value = serde_json::from_str(body).unwrap();
+    let content = parsed["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .find(|content| content.contains("switchyard.work-brief.v1"))
+        .unwrap_or("");
+    assert_eq!(content, product.brief);
+    assert_eq!(
+        command_state(&host, mission, "approve_plan"),
+        "acknowledged"
+    );
+    // The ledger was not repaired.
+    assert_eq!(
+        host.snapshot(mission).unwrap().plan_body.as_deref(),
+        Some("tampered plan")
+    );
+    stub.finish();
+}
+
 /// Real `switchyard` process. SIGINT during the foreground wait admits
 /// cancel and settles with the existing cgroup proof. `process-hold` keeps
 /// the runtime busy so the wait does not finish first. The default fixture
