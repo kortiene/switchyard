@@ -374,7 +374,17 @@ pub(crate) fn with_recorded_plan(
 /// recorded plan that binds there is nothing the operator approved to send,
 /// and the error fails the send closed. A caller that only compares a brief
 /// with Pi's record fails closed on the same error. Nothing is written.
-#[cfg(any(test, feature = "pi-contract"))]
+///
+/// Only the confined dispatch path calls this, so it is compiled where that
+/// path is.
+#[cfg(any(
+    test,
+    all(
+        feature = "pi-contract",
+        feature = "linux-execution",
+        target_os = "linux"
+    )
+))]
 pub(crate) fn approved_work_brief(
     mission: &MissionRecord,
     commands: &[CommandRecord],
