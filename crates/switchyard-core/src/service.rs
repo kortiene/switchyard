@@ -1231,6 +1231,9 @@ impl Host {
             // Open is inert. Never resume old work to deliver cancellation.
             // Verify acknowledged history before modifying this session.
             if runtime.needs_resume(&binding) {
+                // Acknowledged briefs come from the plan the approval recorded,
+                // so a later change to the stored plan cannot block a stop.
+                let recorded = crate::freeze::with_recorded_plan(&mission, &pending);
                 let acknowledged = pending
                     .iter()
                     .filter(|c| c.state == CommandState::Acknowledged && c.kind.is_runtime_bound())
@@ -1240,7 +1243,7 @@ impl Host {
                         Ok(crate::execution::AcknowledgedCheck {
                             request: attach_work_brief(
                                 true,
-                                &mission,
+                                &recorded,
                                 &payload,
                                 RuntimeRequest {
                                     binding: binding.clone(),
@@ -1379,6 +1382,8 @@ impl Host {
                 // Validate previous ACKs before admitting any new work. A valid
                 // session with a missing command is not an empty session to refill.
                 // One inspect covers the set; each row is still checked on its own.
+                // Briefs come from the plan the approval recorded.
+                let approved = crate::freeze::with_recorded_plan(&mission, &recorded);
                 let mut acknowledged = Vec::new();
                 for command in recorded
                     .iter()
@@ -1389,7 +1394,7 @@ impl Host {
                     acknowledged.push(crate::execution::AcknowledgedCheck {
                         request: attach_work_brief(
                             true,
-                            &mission,
+                            &approved,
                             &payload,
                             RuntimeRequest {
                                 binding: binding.clone(),
@@ -1514,9 +1519,10 @@ impl Host {
         };
         let payload: Value =
             serde_json::from_str(&command.payload_canonical).map_err(Error::storage)?;
+        // The replay must carry the bytes Pi acknowledged.
         let request = attach_work_brief(
             true,
-            mission,
+            &crate::freeze::with_recorded_plan(mission, &commands),
             &payload,
             RuntimeRequest {
                 binding,

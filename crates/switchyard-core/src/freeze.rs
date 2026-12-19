@@ -5,6 +5,8 @@
 use serde_json::{Value, json};
 
 use crate::canonical::{canonicalize, payload_hash};
+#[cfg(any(test, feature = "pi-contract"))]
+use crate::domain::CommandRecord;
 use crate::domain::{CommandKind, MissionRecord, Phase};
 use crate::error::{Error, Result};
 
@@ -295,6 +297,62 @@ pub(crate) fn optional_work_brief(
     Ok(Some(work_brief(frozen, plan, &digest, feedback)?))
 }
 
+/// The mission with the plan its admitted `approve_plan` recorded.
+///
+/// `attempts.plan_body` and `attempts.plan_digest` are mutable columns. The
+/// digest in the `approve_plan` payload binds the plan text and the freeze,
+/// and the `plan_completed` payload keeps that text. When the columns no
+/// longer bind to that digest, the copy returned here carries the recorded
+/// plan and digest, so a brief Pi already acknowledged is rebuilt byte for
+/// byte. Nothing is written, and Pi's recorded hash still decides the match.
+///
+/// The mission comes back unchanged when it has no freeze, no `approve_plan`
+/// row, or no plan text that binds. The comparison with Pi then fails closed.
+#[cfg(any(test, feature = "pi-contract"))]
+pub(crate) fn with_recorded_plan(
+    mission: &MissionRecord,
+    commands: &[CommandRecord],
+) -> MissionRecord {
+    let mut recorded = mission.clone();
+    let Some(frozen) = mission.attempt.frozen_inputs_json.as_deref() else {
+        return recorded;
+    };
+    let attempt = mission.attempt.id.as_str();
+    let newest = |kind: CommandKind| {
+        commands
+            .iter()
+            .rev()
+            .filter(move |command| command.kind == kind && command.attempt_id == attempt)
+    };
+    let text = |command: &CommandRecord, pointer: &str| {
+        serde_json::from_str::<Value>(&command.payload_canonical)
+            .ok()?
+            .pointer(pointer)?
+            .as_str()
+            .map(str::to_owned)
+    };
+    for approval in newest(CommandKind::ApprovePlan) {
+        let Some(digest) = text(approval, "/body/planDigest") else {
+            continue;
+        };
+        let binds = |plan: &String| {
+            bound_plan_digest(plan, attempt, frozen).is_ok_and(|bound| bound == digest)
+        };
+        // The stored text first, so an intact ledger reads no plan rows.
+        let plan = mission.plan_body.clone().filter(binds).or_else(|| {
+            newest(CommandKind::PlanCompleted)
+                .filter_map(|completed| text(completed, "/body/plan"))
+                .find(binds)
+        });
+        if let Some(plan) = plan {
+            recorded.plan_body = Some(plan);
+            recorded.plan_digest = Some(digest);
+            return recorded;
+        }
+    }
+    recorded
+}
+
 #[cfg(any(test, feature = "pi-contract"))]
 pub(crate) fn command_uses_work_brief(payload: &Value) -> bool {
     matches!(
@@ -346,7 +404,10 @@ fn require_text(value: &str, label: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{AttemptRecord, MissionRecord, Phase, RepoIdentity, SourceIssue};
+    use crate::domain::{
+        AttemptRecord, CommandBody, CommandOrigin, CommandRecord, CommandState, MissionRecord,
+        Phase, RepoIdentity, SourceIssue,
+    };
 
     fn mission() -> MissionRecord {
         MissionRecord {
@@ -542,6 +603,201 @@ mod tests {
         assert_ne!(params["content"], canonicalize(&payload).unwrap());
         assert!(command_uses_work_brief(&payload));
         assert!(!command_uses_work_brief(&json!({"kind": "start_planning"})));
+    }
+
+    /// A ledger row for `body`, as admission writes it for the test attempt.
+    fn row(seq: i64, state: CommandState, body: CommandBody) -> CommandRecord {
+        let payload = body.payload("m-test", "a-test");
+        CommandRecord {
+            payload_canonical: canonicalize(&payload).unwrap(),
+            id: format!("c-{seq}"),
+            mission_id: "m-test".into(),
+            attempt_id: "a-test".into(),
+            kind: body.kind(),
+            payload_hash: payload_hash(&payload).unwrap(),
+            expected_revision: 1,
+            resulting_revision: Some(2),
+            state,
+            request_id: format!("a-test:c-{seq}"),
+            origin: CommandOrigin::Operator,
+            runtime_receipt_json: None,
+            seq,
+        }
+    }
+
+    fn payload_of(command: &CommandRecord) -> Value {
+        serde_json::from_str(&command.payload_canonical).unwrap()
+    }
+
+    /// Frozen mission whose plan was completed, then approved and acknowledged.
+    fn approved(plan: &str) -> (MissionRecord, Vec<CommandRecord>) {
+        let mut stored = mission();
+        let frozen = frozen_canonical(&stored).unwrap();
+        let digest = bound_plan_digest(plan, "a-test", &frozen).unwrap();
+        stored.attempt.frozen_inputs_json = Some(frozen);
+        stored.plan_body = Some(plan.into());
+        stored.plan_digest = Some(digest.clone());
+        let commands = vec![
+            row(1, CommandState::Reconciled, CommandBody::StartPlanning),
+            row(
+                2,
+                CommandState::Reconciled,
+                CommandBody::PlanCompleted {
+                    plan: plan.into(),
+                    quiescent: true,
+                },
+            ),
+            row(
+                3,
+                CommandState::Acknowledged,
+                CommandBody::ApprovePlan {
+                    plan_digest: digest,
+                },
+            ),
+        ];
+        (stored, commands)
+    }
+
+    #[test]
+    fn acknowledged_brief_is_rebuilt_from_the_recorded_plan_after_plan_damage() {
+        let (stored, mut commands) = approved("do the work");
+        let approve = payload_of(&commands[2]);
+        let submitted = optional_work_brief(&stored, &approve).unwrap().unwrap();
+        commands.push(row(
+            4,
+            CommandState::Acknowledged,
+            CommandBody::AuthorizeBoundedRepair {
+                rationale: "try again".into(),
+            },
+        ));
+        let repair = payload_of(&commands[3]);
+        let repair_submitted = optional_work_brief(&stored, &repair).unwrap().unwrap();
+        assert_ne!(repair_submitted, submitted);
+
+        type Damage = fn(&mut MissionRecord);
+        let damage: [(&str, Damage); 5] = [
+            ("changed plan body", |m| {
+                m.plan_body = Some("a different plan".into())
+            }),
+            ("blank plan body", |m| m.plan_body = Some("   ".into())),
+            ("missing plan body", |m| m.plan_body = None),
+            ("changed plan digest", |m| {
+                m.plan_digest = Some("sha256:not-the-plan".into())
+            }),
+            ("changed body and digest", |m| {
+                m.plan_body = Some("a different plan".into());
+                m.plan_digest = Some("sha256:not-the-plan".into());
+            }),
+        ];
+        for (label, apply) in damage {
+            let mut damaged = stored.clone();
+            apply(&mut damaged);
+            // The stored columns alone no longer give the submitted bytes.
+            assert_ne!(
+                optional_work_brief(&damaged, &approve).ok().flatten(),
+                Some(submitted.clone()),
+                "{label}"
+            );
+            let recorded = with_recorded_plan(&damaged, &commands);
+            assert_eq!(
+                optional_work_brief(&recorded, &approve).unwrap(),
+                Some(submitted.clone()),
+                "{label}"
+            );
+            assert_eq!(
+                optional_work_brief(&recorded, &repair).unwrap(),
+                Some(repair_submitted.clone()),
+                "{label}"
+            );
+            // Only the plan and its digest differ from the stored mission.
+            assert_eq!(recorded.revision, damaged.revision, "{label}");
+            assert_eq!(recorded.phase, damaged.phase, "{label}");
+            assert_eq!(
+                recorded.attempt.frozen_inputs_json, damaged.attempt.frozen_inputs_json,
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn recorded_plan_picks_the_approved_revision() {
+        // A revised plan: the approval binds the second text, not the first.
+        let (stored, mut commands) = approved("second plan");
+        commands.insert(
+            1,
+            row(
+                0,
+                CommandState::Reconciled,
+                CommandBody::PlanCompleted {
+                    plan: "first plan".into(),
+                    quiescent: true,
+                },
+            ),
+        );
+        let approve = payload_of(commands.last().unwrap());
+        let submitted = optional_work_brief(&stored, &approve).unwrap().unwrap();
+        let mut damaged = stored.clone();
+        damaged.plan_body = Some("first plan".into());
+        let recorded = with_recorded_plan(&damaged, &commands);
+        assert_eq!(recorded.plan_body.as_deref(), Some("second plan"));
+        assert_eq!(
+            optional_work_brief(&recorded, &approve).unwrap(),
+            Some(submitted)
+        );
+    }
+
+    #[test]
+    fn recorded_plan_changes_nothing_it_cannot_bind() {
+        let (stored, commands) = approved("do the work");
+        // Intact columns: the same plan and digest come back.
+        let same = with_recorded_plan(&stored, &commands);
+        assert_eq!(same.plan_body, stored.plan_body);
+        assert_eq!(same.plan_digest, stored.plan_digest);
+
+        let mut damaged = stored.clone();
+        damaged.plan_body = Some("a different plan".into());
+        let unchanged = |recorded: MissionRecord, label: &str| {
+            assert_eq!(recorded.plan_body, damaged.plan_body, "{label}");
+            assert_eq!(recorded.plan_digest, damaged.plan_digest, "{label}");
+        };
+        // No admitted approve_plan: nothing names the approved digest.
+        unchanged(with_recorded_plan(&damaged, &commands[..2]), "no approval");
+        // No recorded plan text (a seeded ledger): nothing to restore.
+        let seeded = [commands[0].clone(), commands[2].clone()];
+        unchanged(with_recorded_plan(&damaged, &seeded), "no plan row");
+        // Rows of another attempt are not this attempt's plan.
+        let mut foreign = commands.clone();
+        foreign[1].attempt_id = "a-other".into();
+        unchanged(with_recorded_plan(&damaged, &foreign), "foreign plan row");
+        // A recorded text that does not bind to the approved digest is not used.
+        let mut wrong = commands.clone();
+        wrong[1] = row(
+            2,
+            CommandState::Reconciled,
+            CommandBody::PlanCompleted {
+                plan: "some other plan".into(),
+                quiescent: true,
+            },
+        );
+        unchanged(with_recorded_plan(&damaged, &wrong), "unbound plan row");
+        // A changed freeze binds nothing, so the comparison with Pi still fails closed.
+        let mut refrozen = damaged.clone();
+        refrozen.attempt.frozen_inputs_json = Some(
+            stored
+                .attempt
+                .frozen_inputs_json
+                .as_deref()
+                .unwrap()
+                .replace("Ship the freeze", "Ship something else"),
+        );
+        let recorded = with_recorded_plan(&refrozen, &commands);
+        assert_eq!(recorded.plan_body, refrozen.plan_body);
+        assert_eq!(recorded.plan_digest, refrozen.plan_digest);
+        // No freeze at all.
+        let mut unfrozen = damaged.clone();
+        unfrozen.attempt.frozen_inputs_json = None;
+        let recorded = with_recorded_plan(&unfrozen, &commands);
+        assert_eq!(recorded.plan_body, unfrozen.plan_body);
     }
 
     #[test]
