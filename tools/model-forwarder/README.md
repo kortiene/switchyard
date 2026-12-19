@@ -60,6 +60,13 @@ preserved. A close-delimited upstream body is re-framed as chunked. An
 upstream cut does not get a terminating `0` chunk, so the client can tell a
 truncated stream from a finished one. There is no SSE heartbeat.
 
+A chunked upstream body is forwarded as it is read, including part of a
+chunk whose payload has not all arrived. A chunk whose declared size would
+take the response past 1 MiB is cut at its size line, before any of its
+payload is forwarded, and logged `response_cap`. A chunk-size line longer
+than 4 KiB, or a trailer section longer than 64 KiB, is logged
+`upstream_error`.
+
 ```sh
 sudo -u model-forwarder python3 tools/model-forwarder/forwarder.py \
   --listen 127.0.0.1:8000 \
@@ -96,12 +103,18 @@ request and response body bytes. Chunk framing is not part of the hash, so
 the same payload has the same hash whether upstream used `Content-Length`
 or chunked encoding. Headers are not hashed, and the key is never hashed.
 
+`response_bytes` and `response_sha256` cover the payload bytes the client
+socket accepted, not what the client application read. If a client write
+fails after the response head, the exchange is logged with the upstream
+status, outcome `upstream_error`, and the bytes accepted before the failure.
+No second response follows a head that has been written.
+
 ## Receipt
 
 sha256 of `forwarder.py` at this revision:
 
 ```
-296061160ef9ef85d359a585383db43c692f4e80a808e785b657d5c25a6afb92
+01b53b3067030bd91045d3463d14d584ebe1362cfbe974fc55b92fd87bd664f8
 ```
 
 Confirm it on the host before the run:
