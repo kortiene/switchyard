@@ -953,15 +953,22 @@ def _relay_chunked(
                 state = "size"
                 continue
         else:
-            # The 0 line, any trailer fields, and the empty line that ends them.
-            end = pending.find(b"\r\n\r\n")
+            # The 0 line is still at the front of `pending`. The trailer
+            # section is what follows it: any trailer fields plus the empty
+            # line that ends them. It is measured on its own, so the 0 line's
+            # allowance is not lent to it, and it is measured before any of
+            # it is forwarded, so a section whose end arrives in the read
+            # that crosses the limit is still refused.
+            line_end = pending.find(b"\r\n") + 2
+            end = pending.find(b"\r\n\r\n", line_end - 2)
+            section = (end + 4 if end >= 0 else len(pending)) - line_end
+            if section > CHUNK_TRAILER_MAX:
+                sink.flush()
+                return "upstream_error"
             if end >= 0:
                 sink.frame(pending[: end + 4])
                 sink.flush()
                 return "ok"
-            if len(pending) > CHUNK_LINE_MAX + CHUNK_TRAILER_MAX:
-                sink.flush()
-                return "upstream_error"
         sink.flush()
         nxt = _recv_some(tls, client, half_closed, clock)
         if nxt is None or nxt == b"":

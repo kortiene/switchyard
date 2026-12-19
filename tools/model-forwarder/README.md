@@ -114,7 +114,7 @@ No second response follows a head that has been written.
 sha256 of `forwarder.py` at this revision:
 
 ```
-61a24f29167dfe000174c8cb30f5c67546d71a73c7d858b7bfe2b18aa7417706
+01b53b3067030bd91045d3463d14d584ebe1362cfbe974fc55b92fd87bd664f8
 ```
 
 Confirm it on the host before the run:

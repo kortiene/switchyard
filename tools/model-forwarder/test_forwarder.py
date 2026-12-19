@@ -1485,6 +1485,59 @@ class TestProxy(unittest.TestCase):
         self.assertEqual(row["outcome"], "upstream_error")
         self.assertEqual(row["response_bytes"], 0)
 
+    def _trailer_exchange(self, section: bytes) -> tuple[bytes, dict]:
+        # One small chunk, the last-chunk line, then `section` as the trailer
+        # section, all in one write so its terminator can share a read with
+        # the bytes that cross the limit.
+        def handler(tls):
+            read_request(tls)
+            try:
+                tls.sendall(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                    b"Transfer-Encoding: chunked\r\n\r\n"
+                    + chunk(b"data: small\n\n")
+                    + b"0\r\n"
+                    + section
+                )
+            except OSError:
+                return
+
+        self.h.stub.handler = handler
+        sock = self.h.connect()
+        sock.settimeout(8)
+        sock.sendall(http_request(chat_body()))
+        _head, body = split_http(read_all(sock))
+        return body, log_rows(self.h.log_path)[-1]
+
+    def test_trailer_section_over_the_limit_is_refused_with_its_terminator(self) -> None:
+        # The terminator arrives in the same read that crosses the limit. The
+        # section must still be measured before any of it is forwarded.
+        section = b"X-Pad: " + b"a" * 73000 + b"\r\n\r\n"
+        body, row = self._trailer_exchange(section)
+        self.assertNotIn(b"X-Pad", body)
+        decoded, complete = decode_chunked(body)
+        self.assertFalse(complete)
+        self.assertEqual(decoded, b"data: small\n\n")
+        self.assertEqual(row["outcome"], "upstream_error")
+        self.assertEqual(row["response_bytes"], len(b"data: small\n\n"))
+
+    def test_trailer_section_limit_is_exact(self) -> None:
+        # The section is the trailer fields plus the empty line that ends
+        # them. The last-chunk line's own allowance is not lent to it.
+        limit = forwarder.CHUNK_TRAILER_MAX
+        fits = b"X-Pad: " + b"a" * (limit - 11) + b"\r\n\r\n"
+        self.assertEqual(len(fits), limit)
+        body, row = self._trailer_exchange(fits)
+        self.assertEqual(row["outcome"], "ok")
+        self.assertTrue(body.endswith(b"0\r\n" + fits))
+
+        over = b"X-Pad: " + b"a" * (limit - 10) + b"\r\n\r\n"
+        self.assertEqual(len(over), limit + 1)
+        body, row = self._trailer_exchange(over)
+        self.assertEqual(row["outcome"], "upstream_error")
+        self.assertNotIn(b"X-Pad", body)
+        self.assertFalse(decode_chunked(body)[1])
+
     def test_partial_chunk_payload_streams_before_the_chunk_ends(self) -> None:
         # Half of one 32 KiB chunk, a pause, then the rest. The first half
         # must reach the client during the pause.
