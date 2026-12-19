@@ -1131,10 +1131,14 @@ impl Host {
         }
         let plan = policy::project(&mission, spec, &request.body, &facts)?;
         let mut state = initial_state(&request);
-        if matches!(request.body, CommandBody::StartPlanning)
-            && crate::freeze::planning_plan_source(&mission)? == crate::freeze::PlanSource::Operator
+        if matches!(
+            request.body,
+            CommandBody::StartPlanning | CommandBody::RequestRevisedPlan { .. }
+        ) && crate::freeze::planning_plan_source(&mission)?
+            == crate::freeze::PlanSource::Operator
         {
-            // The operator writes the plan. Freeze, and enqueue no runtime work.
+            // The operator writes the plan, and any revision of it. Freeze on
+            // start, and enqueue no runtime work for either.
             state = CommandState::Reconciled;
         }
         let mut command = new_command(
