@@ -1,5 +1,7 @@
 //! A repair admitted after the live bridge is proven stopped stays pending.
-//! Reopen can still deliver it. Cancel supersedes it.
+//! Reopen can still deliver it. A cancel on that stopped bridge does not
+//! supersede it: nothing was asked about it. The next owner generation asks
+//! Pi and closes it.
 use switchyard_core::{CommandBody, Host, Phase};
 
 use super::{World, admit, until};
@@ -67,10 +69,27 @@ fn repair_after_proven_stop_stays_pending_and_reopen_can_deliver_it() {
     );
 }
 
+/// A stopped bridge cannot be asked. Cancel there supersedes only work a
+/// live bridge was seen not to have. The repair was admitted after the stop,
+/// so it stays pending and the mission is cancelled all the same. The next
+/// owner generation opens a bridge for the cancelled mission, learns that Pi
+/// has no record of the repair, and supersedes it.
 #[test]
-fn cancel_supersedes_a_repair_left_pending_after_settle() {
+fn cancel_leaves_a_repair_admitted_after_settle_for_the_next_generation() {
     let (world, mut host) = proven_bridge_with_pending_repair();
     admit(&mut host, &world.mission, CommandBody::Cancel);
+    host.dispatch_pending(&world.mission).unwrap();
+    assert_eq!(
+        command_state(&host, &world.mission, "request_changes"),
+        "pending"
+    );
+    assert_eq!(
+        host.snapshot(&world.mission).unwrap().phase,
+        Phase::Cancelled
+    );
+    drop(host);
+
+    let mut host = world.reopen();
     host.dispatch_pending(&world.mission).unwrap();
     assert_eq!(
         command_state(&host, &world.mission, "request_changes"),
