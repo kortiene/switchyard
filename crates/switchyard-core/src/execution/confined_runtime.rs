@@ -18,6 +18,11 @@ pub(crate) struct ConfinedRuntime {
     /// Session ids proven stopped and removed in this owner generation.
     /// A later call must not launch a replacement at the same generation.
     released: BTreeSet<String>,
+    /// Pending work, as `(session id, request id)`, that a live bridge was
+    /// asked about in this owner generation and had no record of. An entry is
+    /// dropped before that request is sent. Not persisted: the next generation
+    /// asks its own bridge.
+    absent_work: BTreeSet<(String, String)>,
 }
 
 impl ConfinedRuntime {
@@ -45,6 +50,7 @@ impl ConfinedRuntime {
             runtime_digest,
             sessions: BTreeMap::new(),
             released: BTreeSet::new(),
+            absent_work: BTreeSet::new(),
         })
     }
 
@@ -65,6 +71,25 @@ impl ConfinedRuntime {
 
     pub(crate) fn mark_released(&mut self, session_id: &str) {
         self.released.insert(session_id.to_string());
+    }
+
+    /// Pi was asked while the bridge was live and has no record of this request.
+    pub(crate) fn note_work_absent(&mut self, session_id: &str, request_id: &str) {
+        self.absent_work
+            .insert((session_id.to_string(), request_id.to_string()));
+    }
+
+    /// A send of this request is about to start. Pi may accept it even when
+    /// the call fails, so an earlier absence no longer holds.
+    pub(crate) fn forget_work_absent(&mut self, session_id: &str, request_id: &str) {
+        self.absent_work
+            .remove(&(session_id.to_string(), request_id.to_string()));
+    }
+
+    /// Pi had no record of this request when last asked, and nothing was sent since.
+    pub(crate) fn work_observed_absent(&self, session_id: &str, request_id: &str) -> bool {
+        self.absent_work
+            .contains(&(session_id.to_string(), request_id.to_string()))
     }
 
     pub(crate) fn configuration(&self) -> Value {

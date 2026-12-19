@@ -952,6 +952,45 @@ fn pending_approve_plan_is_not_sent_for_a_plan_that_was_not_approved() {
     );
 }
 
+/// A stored plan that no longer binds stops the send. It does not stop a
+/// stop. Pi has no record of the unsent `approve_plan`, and learning that
+/// needs no brief, so the cancel closes that command and completes.
+#[test]
+fn cancel_closes_an_unsent_approve_plan_whose_plan_no_longer_binds() {
+    let (world, mut host) = World::new("answer");
+    let changed = rusqlite::Connection::open(world.db())
+        .unwrap()
+        .execute(
+            "UPDATE attempts SET plan_body='another plan' WHERE mission_id=?1",
+            [&world.mission],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    // The send fails closed and leaves a live bridge that holds nothing.
+    let error = host.dispatch_pending(&world.mission).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("no stored plan binds to the approved plan digest"),
+        "{error}"
+    );
+    assert_eq!(
+        host.snapshot(&world.mission).unwrap().phase,
+        Phase::Implementing
+    );
+    admit(&mut host, &world.mission, CommandBody::Cancel);
+    host.dispatch_stops(&world.mission).unwrap();
+    assert_eq!(
+        host.snapshot(&world.mission).unwrap().phase,
+        Phase::Cancelled
+    );
+    assert_eq!(stored_command(&world.db(), "approve_plan").0, "superseded");
+    let cancel = stored_command(&world.db(), "cancel");
+    assert_eq!(cancel.0, "acknowledged");
+    let receipt: Value = serde_json::from_str(cancel.2.as_deref().unwrap()).unwrap();
+    assert_eq!(receipt["adapter"], "pi-confined-v1", "{receipt}");
+}
+
 #[test]
 fn open_pi_probe_on_a_fresh_ledger_still_requires_fake_runtime() {
     let dir = tempfile::tempdir().unwrap();
