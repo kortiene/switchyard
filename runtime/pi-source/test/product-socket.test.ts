@@ -168,3 +168,91 @@ test('a socket reset mid-body makes read reject promptly', async () => {
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+async function settleWithin<T>(promise: Promise<T>, ms: number): Promise<{ value?: T; error?: unknown }> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('fetch stayed pending')), ms);
+  });
+  try {
+    return { value: await Promise.race([promise, timeout]) };
+  } catch (error) {
+    if (error instanceof Error && error.message === 'fetch stayed pending') throw error;
+    return { error };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function oneReply(head: string, hold: boolean): Promise<{ value?: Response; error?: unknown }> {
+  const directory = mkdtempSync(join(tmpdir(), 'sy-product-status-'));
+  const socketPath = join(directory, 'endpoint.sock');
+  const open = new Set<import('node:net').Socket>();
+  const server = createServer(socket => {
+    open.add(socket);
+    socket.on('data', () => {});
+    socket.on('end', () => {
+      // `hold` keeps the connection open after the head, as a keep-alive peer would.
+      if (hold) socket.write(head);
+      else socket.end(head);
+    });
+  });
+  await new Promise<void>(resolve => server.listen(socketPath, resolve));
+  try {
+    return await settleWithin(productSocketFetch(socketPath)('http://127.0.0.1/v1/chat/completions', {
+      method: 'POST', body: '{}', headers: { 'content-type': 'application/json' },
+    }), 1000);
+  } finally {
+    for (const socket of open) socket.destroy();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+test('a bodyless 204, 205 or 304 reply resolves fetch with a null body', async () => {
+  for (const [status, reason] of [[204, 'No Content'], [205, 'Reset Content'], [304, 'Not Modified']] as const) {
+    for (const hold of [false, true]) {
+      const { value, error } = await oneReply(`HTTP/1.1 ${status} ${reason}\r\nX-Stub: ${status}\r\n\r\n`, hold);
+      assert.equal(error, undefined, `${status} hold=${hold}: ${String(error)}`);
+      assert.ok(value);
+      assert.equal(value.status, status);
+      assert.equal(value.headers.get('x-stub'), String(status));
+      assert.equal(value.body, null);
+    }
+  }
+});
+
+test('a reply status Response cannot represent rejects fetch', async () => {
+  for (const head of ['HTTP/1.1 101 Switching Protocols\r\n\r\n', 'HTTP/1.1 600 Nope\r\nContent-Length: 0\r\n\r\n']) {
+    const { value, error } = await oneReply(head, true);
+    assert.equal(value, undefined, head);
+    assert.ok(error instanceof Error, head);
+  }
+});
+
+test('a 204 reply ends the model call with an error instead of a hang', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'sy-product-204-'));
+  const socketPath = join(directory, 'endpoint.sock');
+  const open = new Set<import('node:net').Socket>();
+  const server = createServer(socket => {
+    open.add(socket);
+    socket.on('data', () => {});
+    socket.on('end', () => socket.write('HTTP/1.1 204 No Content\r\n\r\n'));
+  });
+  await new Promise<void>(resolve => server.listen(socketPath, resolve));
+  try {
+    const models = createModels();
+    models.setProvider(productProvider(socketPath));
+    const model = models.getModel(PRODUCT_PROVIDER, PRODUCT_MODEL);
+    assert.ok(model);
+    const { value, error } = await settleWithin(models.completeSimple(model, {
+      messages: [{ role: 'user', content: 'switchyard.work-brief.v1 stub objective', timestamp: 1 }],
+    }), 2000);
+    assert.equal(error, undefined);
+    assert.equal(value?.stopReason, 'error');
+  } finally {
+    for (const socket of open) socket.destroy();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
