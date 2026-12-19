@@ -195,6 +195,96 @@ def decode_chunked(body: bytes) -> tuple[bytes, bool]:
         index += size + 2
 
 
+def deframe_partial(body: bytes) -> bytes:
+    """De-frame a chunked body that may stop anywhere, even inside a payload."""
+    out = bytearray()
+    index = 0
+    while True:
+        newline = body.find(b"\r\n", index)
+        if newline < 0:
+            return bytes(out)
+        size = int(body[index:newline], 16)
+        if size == 0:
+            return bytes(out)
+        index = newline + 2
+        out += body[index : index + size]
+        if index + size + 2 > len(body):
+            return bytes(out)
+        index += size + 2
+
+
+class BudgetClient:
+    """A client socket whose peer stops accepting after `budget` bytes.
+
+    send() accepts at most the remaining budget, then raises BrokenPipeError,
+    as a socket does once the peer has gone. Every other socket call goes to
+    a real AF_UNIX socket, so the forwarder's liveness checks see a live peer.
+    """
+
+    def __init__(self, budget: int) -> None:
+        self.sock, self.peer = socket.socketpair()
+        self.budget = budget
+        self.accepted = bytearray()
+        self.offered = bytearray()
+
+    def send(self, data, flags: int = 0) -> int:
+        data = bytes(data)
+        self.offered += data
+        if self.budget <= 0:
+            raise BrokenPipeError(32, "Broken pipe")
+        take = data[: self.budget]
+        self.budget -= len(take)
+        self.accepted += take
+        return len(take)
+
+    def sendall(self, data, flags: int = 0) -> None:
+        view = memoryview(bytes(data))
+        while view:
+            sent = self.send(view)
+            view = view[sent:]
+
+    def close(self) -> None:
+        self.sock.close()
+        self.peer.close()
+
+    def __getattr__(self, name):
+        return getattr(self.sock, name)
+
+
+class SendallWriter:
+    """What socketserver's unbuffered wfile does: write() is sendall()."""
+
+    def __init__(self, sock) -> None:
+        self.sock = sock
+
+    def write(self, data) -> int:
+        self.sock.sendall(data)
+        return len(data)
+
+    def flush(self) -> None:
+        return None
+
+
+def fake_handler(server, client: BudgetClient, body: bytes):
+    """The parts of a BaseHTTPRequestHandler that handle_exchange reads."""
+    from email.message import Message
+    from types import SimpleNamespace
+
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    headers["Content-Length"] = str(len(body))
+    return SimpleNamespace(
+        command="POST",
+        requestline=f"POST {PATH} HTTP/1.1",
+        path=PATH,
+        headers=headers,
+        rfile=io.BytesIO(body),
+        wfile=SendallWriter(client),
+        connection=client,
+        server=server,
+    )
+
+
 def split_http(raw: bytes) -> tuple[bytes, bytes]:
     head, _, body = raw.partition(b"\r\n\r\n")
     return head, body
@@ -1314,6 +1404,181 @@ class TestProxy(unittest.TestCase):
         self.assertEqual(exchanges[1]["response_sha256"], expect)
         self.assertEqual(exchanges[0]["response_bytes"], len(payload))
         self.assertEqual(exchanges[1]["response_bytes"], len(payload))
+
+    def test_chunk_declared_over_cap_is_cut_before_its_payload(self) -> None:
+        # One chunk declares 1 GiB, then upstream streams 1.5 MiB of it and
+        # stays open. The forwarder must cut at the size line, not buffer the
+        # payload while each read restarts the idle clock.
+        marker = b"OVERCAPCHUNK"
+        held = threading.Event()
+
+        def handler(tls):
+            read_request(tls)
+            try:
+                tls.sendall(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                    b"Transfer-Encoding: chunked\r\n\r\n"
+                    + chunk(b"data: small\n\n")
+                    + b"40000000\r\n"
+                )
+                for _ in range(24):
+                    tls.sendall(marker + b"A" * (64 * 1024 - len(marker)))
+            except OSError:
+                return
+            held.wait(8)
+
+        self.h.stub.handler = handler
+        sock = self.h.connect()
+        sock.settimeout(4)
+        started = time.monotonic()
+        try:
+            sock.sendall(http_request(chat_body()))
+            try:
+                data = read_all(sock)
+            except socket.timeout:
+                self.fail("forwarder kept buffering an over-cap chunk")
+            self.assertLess(time.monotonic() - started, 4)
+        finally:
+            held.set()
+        _head, body = split_http(data)
+        self.assertNotIn(marker, body)
+        decoded, complete = decode_chunked(body)
+        self.assertFalse(complete)
+        self.assertEqual(decoded, b"data: small\n\n")
+        row = log_rows(self.h.log_path)[-1]
+        self.assertEqual(row["outcome"], "response_cap")
+        self.assertEqual(row["response_bytes"], len(b"data: small\n\n"))
+        self.assertEqual(row["response_sha256"], hashlib.sha256(b"data: small\n\n").hexdigest())
+
+    def test_unterminated_chunk_size_line_is_bounded(self) -> None:
+        # A chunk-size line that never ends is bad framing, and it must not
+        # grow without bound while the idle clock keeps restarting.
+        held = threading.Event()
+
+        def handler(tls):
+            read_request(tls)
+            try:
+                tls.sendall(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                    b"Transfer-Encoding: chunked\r\n\r\n"
+                )
+                for _ in range(24):
+                    tls.sendall(b"f" * (64 * 1024))
+            except OSError:
+                return
+            held.wait(8)
+
+        self.h.stub.handler = handler
+        sock = self.h.connect()
+        sock.settimeout(4)
+        try:
+            sock.sendall(http_request(chat_body()))
+            try:
+                data = read_all(sock)
+            except socket.timeout:
+                self.fail("forwarder kept buffering an unterminated chunk-size line")
+        finally:
+            held.set()
+        _head, body = split_http(data)
+        self.assertEqual(body, b"")
+        row = log_rows(self.h.log_path)[-1]
+        self.assertEqual(row["outcome"], "upstream_error")
+        self.assertEqual(row["response_bytes"], 0)
+
+    def test_partial_chunk_payload_streams_before_the_chunk_ends(self) -> None:
+        # Half of one 32 KiB chunk, a pause, then the rest. The first half
+        # must reach the client during the pause.
+        first = b"F" * (16 * 1024)
+        second = b"S" * (16 * 1024)
+        state = {"second": False}
+
+        def handler(tls):
+            read_request(tls)
+            tls.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\n"
+                + f"{len(first) + len(second):x}\r\n".encode()
+                + first
+            )
+            time.sleep(1.5)
+            state["second"] = True
+            tls.sendall(second + b"\r\n0\r\n\r\n")
+            clean_close(tls)
+
+        self.h.stub.handler = handler
+        sock = self.h.connect()
+        sock.settimeout(5)
+        sock.sendall(http_request(chat_body()))
+        data = b""
+        while first not in data:
+            try:
+                piece = sock.recv(65536)
+            except socket.timeout:
+                self.fail("the first half of the chunk was held back")
+            if not piece:
+                self.fail(f"eof before the first half: {data[:80]!r}")
+            data += piece
+        self.assertFalse(state["second"])
+        data += read_all(sock)
+        _head, body = split_http(data)
+        decoded, complete = decode_chunked(body)
+        self.assertTrue(complete)
+        self.assertEqual(decoded, first + second)
+        row = log_rows(self.h.log_path)[-1]
+        self.assertEqual(row["outcome"], "ok")
+        self.assertEqual(row["response_bytes"], len(first) + len(second))
+        self.assertEqual(row["response_sha256"], hashlib.sha256(first + second).hexdigest())
+
+    def test_client_write_failure_keeps_relay_progress(self) -> None:
+        # The client stops accepting partway through the body. The receipt
+        # must count the payload bytes the client socket accepted, keep the
+        # upstream status, and no second HTTP response may follow the head.
+        part_a = b"a" * 4000
+        part_b = b"b" * 4000
+        upstream = {
+            "chunked": b"Transfer-Encoding: chunked\r\n\r\n" + chunk(part_a) + chunk(part_b) + b"0\r\n\r\n",
+            "content-length": b"Content-Length: 8000\r\n\r\n" + part_a + part_b,
+            "close": b"\r\n" + part_a + part_b,
+        }
+        for mode, budget in (
+            ("chunked", 6000),
+            ("content-length", 6000),
+            ("close", 6000),
+            ("chunked", 4150),
+            ("chunked", 20),
+        ):
+            with self.subTest(mode=mode, budget=budget):
+                tail = upstream[mode]
+
+                def handler(tls, tail=tail):
+                    read_request(tls)
+                    try:
+                        tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n" + tail)
+                        clean_close(tls)
+                    except OSError:
+                        pass
+
+                self.h.stub.handler = handler
+                client = BudgetClient(budget)
+                try:
+                    forwarder.handle_exchange(fake_handler(self.h.httpd, client, chat_body()))
+                finally:
+                    client.close()
+                accepted = bytes(client.accepted)
+                offered = bytes(client.offered)
+                self.assertEqual(offered.count(b"HTTP/1.1 "), 1, offered[:200])
+                self.assertNotIn(b"HTTP/1.1 502", offered)
+                head, sep, body = accepted.partition(b"\r\n\r\n")
+                if not sep:
+                    body = b""
+                expect = body if mode == "content-length" else deframe_partial(body)
+                self.assertLess(len(expect), len(part_a) + len(part_b))
+                row = log_rows(self.h.log_path)[-1]
+                self.assertEqual(row["kind"], "exchange")
+                self.assertEqual(row["status"], 200)
+                self.assertEqual(row["outcome"], "upstream_error")
+                self.assertEqual(row["response_bytes"], len(expect))
+                self.assertEqual(row["response_sha256"], hashlib.sha256(expect).hexdigest())
 
     def test_allowlist_drops_proxy_and_api_key_headers(self) -> None:
         captured = []
