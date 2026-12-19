@@ -1860,6 +1860,7 @@ fn simulated_no_row_error_is_transient(error: &Error) -> bool {
         | Error::VerifierIndexFlagsSet
         | Error::OperatorWriteUnavailable
         | Error::OperatorWritePhaseClosed { .. }
+        | Error::SettleNotProven
         | Error::ExportTargetExists
         | Error::ModelEndpointNotAllowed { .. }
         | Error::ModelAddressNotAllowed
@@ -1949,6 +1950,7 @@ fn execute_fake_operation_pins_is_transient_for_every_error_it_can_return() {
         Error::OperatorWritePhaseClosed {
             phase: "draft".into(),
         },
+        Error::SettleNotProven,
         Error::ExportTargetExists,
         Error::AdmissionRejected {
             category: "busy".into(),
