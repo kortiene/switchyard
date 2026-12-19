@@ -184,6 +184,96 @@ fn operator_start_planning_freezes_and_sends_nothing() {
     assert_eq!(command.origin, "operator");
 }
 
+fn plan_file(host: &mut Host, world: &super::fixtures::World, mission: &str, text: &str) {
+    let path = world._tmp.path().join("plan.txt");
+    fs::write(&path, text).unwrap();
+    host.apply_plan_file(mission, &path, true).unwrap();
+}
+
+fn request_revision(host: &mut Host, mission: &str) {
+    admit(
+        host,
+        mission,
+        CommandBody::RequestRevisedPlan {
+            feedback: "narrow the first step".into(),
+        },
+    );
+}
+
+#[test]
+fn operator_revision_request_sends_nothing_and_takes_the_next_plan_file() {
+    let world = open_world();
+    let mut host = Host::open(&world.db).unwrap();
+    let created = create(&mut host, &world.repo, 2);
+    host.set_plan_source(&created.mission_id, PlanSource::Operator)
+        .unwrap();
+    admit(&mut host, &created.mission_id, CommandBody::StartPlanning);
+    plan_file(&mut host, &world, &created.mission_id, "first plan\n");
+    let first = host.snapshot(&created.mission_id).unwrap();
+    assert_eq!(first.phase, Phase::AwaitingPlanApproval);
+
+    let before = host.runtime_mut().unwrap().submission_count();
+    request_revision(&mut host, &created.mission_id);
+    let dispatched = host.dispatch_pending(&created.mission_id).unwrap();
+    assert_eq!(dispatched, 0);
+    assert_eq!(host.runtime_mut().unwrap().submission_count(), before);
+    assert!(host.runtime_mut().unwrap().admission_order().is_empty());
+    let revised = host.snapshot(&created.mission_id).unwrap();
+    assert_eq!(revised.phase, Phase::Planning);
+    assert_eq!(revised.plan_revision_count, 1);
+    assert!(revised.plan_digest.is_none());
+    assert_eq!(revised.frozen_inputs_json, first.frozen_inputs_json);
+    let command = revised
+        .commands
+        .iter()
+        .find(|command| command.kind == "request_revised_plan")
+        .unwrap();
+    assert_eq!(command.state, "reconciled");
+    assert!(command.receipt_id.is_none());
+    assert_eq!(command.origin, "operator");
+
+    let text = "second plan\n";
+    plan_file(&mut host, &world, &created.mission_id, text);
+    let replaced = host.snapshot(&created.mission_id).unwrap();
+    assert_eq!(replaced.phase, Phase::AwaitingPlanApproval);
+    assert_eq!(replaced.plan_body.as_deref(), Some(text));
+    let digest = crate::bound_plan_digest(
+        text,
+        &replaced.attempt_id,
+        replaced.frozen_inputs_json.as_deref().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(replaced.plan_digest.as_deref(), Some(digest.as_str()));
+    assert_ne!(replaced.plan_digest, first.plan_digest);
+    assert_eq!(host.runtime_mut().unwrap().submission_count(), before);
+}
+
+#[test]
+fn runtime_revision_request_is_still_submitted() {
+    let world = open_world();
+    let mut host = Host::open(&world.db).unwrap();
+    let created = create(&mut host, &world.repo, 2);
+    admit(&mut host, &created.mission_id, CommandBody::StartPlanning);
+    host.dispatch_pending(&created.mission_id).unwrap();
+    plan_file(&mut host, &world, &created.mission_id, "first plan\n");
+    assert_eq!(
+        host.snapshot(&created.mission_id).unwrap().phase,
+        Phase::AwaitingPlanApproval
+    );
+
+    let before = host.runtime_mut().unwrap().submission_count();
+    request_revision(&mut host, &created.mission_id);
+    let pending = host.snapshot(&created.mission_id).unwrap();
+    let command = pending
+        .commands
+        .iter()
+        .find(|command| command.kind == "request_revised_plan")
+        .unwrap();
+    assert_eq!(command.state, "pending");
+    assert_eq!(host.dispatch_pending(&created.mission_id).unwrap(), 1);
+    assert_eq!(host.runtime_mut().unwrap().submission_count(), before + 1);
+}
+
 #[test]
 fn fake_plan_file_stays_a_runtime_observation_when_plan_source_is_operator() {
     let world = open_world();
@@ -379,6 +469,68 @@ fn confined_operator_plan_file_digest_equals_fake_path_for_the_same_bytes() {
         .unwrap()
         .actor;
     assert_eq!(actor, "operator-plan-file");
+}
+
+#[cfg(all(
+    feature = "pi-contract",
+    feature = "linux-execution",
+    target_os = "linux"
+))]
+#[test]
+fn confined_operator_revision_request_stays_off_the_runtime_outbox() {
+    let world = open_world();
+    let db = world._tmp.path().join("confined.sqlite");
+    let mut host = Host::open_confined_admission(&db).unwrap();
+    let created = create(&mut host, &world.repo, 2);
+    host.set_plan_source(&created.mission_id, PlanSource::Operator)
+        .unwrap();
+    admit(&mut host, &created.mission_id, CommandBody::StartPlanning);
+    plan_file(&mut host, &world, &created.mission_id, "first plan\n");
+    let first = host.snapshot(&created.mission_id).unwrap();
+    assert_eq!(first.phase, Phase::AwaitingPlanApproval);
+
+    request_revision(&mut host, &created.mission_id);
+    let revised = host.snapshot(&created.mission_id).unwrap();
+    assert_eq!(revised.phase, Phase::Planning);
+    assert!(revised.plan_digest.is_none());
+    let command = revised
+        .commands
+        .iter()
+        .find(|command| command.kind == "request_revised_plan")
+        .unwrap();
+    assert_eq!(command.state, "reconciled");
+    assert!(command.receipt_id.is_none());
+    assert!(
+        revised
+            .commands
+            .iter()
+            .all(|command| command.state != "pending"),
+        "no runtime work may be queued"
+    );
+
+    let text = "second plan\n";
+    plan_file(&mut host, &world, &created.mission_id, text);
+    let replaced = host.snapshot(&created.mission_id).unwrap();
+    assert_eq!(replaced.phase, Phase::AwaitingPlanApproval);
+    assert_eq!(
+        replaced.plan_digest.as_deref(),
+        Some(
+            crate::bound_plan_digest(
+                text,
+                &replaced.attempt_id,
+                replaced.frozen_inputs_json.as_deref().unwrap(),
+            )
+            .unwrap()
+            .as_str()
+        )
+    );
+    let origins: Vec<&str> = replaced
+        .commands
+        .iter()
+        .filter(|command| command.kind == "plan_completed")
+        .map(|command| command.origin.as_str())
+        .collect();
+    assert_eq!(origins, ["operator", "operator"]);
 }
 
 #[cfg(all(
