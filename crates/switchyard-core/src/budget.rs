@@ -487,6 +487,46 @@ mod tests {
         assert!(!call.contains("RequestVerification"));
     }
 
+    /// The live stop path writes the host marker in one place: after the
+    /// proof, and only for the stops it collected as never sent. Every other
+    /// stop is read from Pi before the bridge is stopped. A stop that is
+    /// still pending holds back the confirm fact. The confined tests that run
+    /// this path need Linux x86_64; this check runs everywhere.
+    #[test]
+    fn ctrl_c_stop_path_marks_only_the_stops_that_were_never_sent() {
+        let dispatch = include_str!("service/pi_dispatch.rs");
+        let stops = without_comments(slice_fn(
+            dispatch,
+            "fn dispatch_confined_stops",
+            "fn settle_unproven_bridge_for_test",
+        ));
+        let from = stops
+            .find("let interrupted = crate::operator_stop_requested()")
+            .expect("the live path reads the flag");
+        let live = &stops[from..];
+        let position = |needle: &str| {
+            live.find(needle)
+                .unwrap_or_else(|| panic!("missing {needle}"))
+        };
+        let never_sent = position("stop_never_sent");
+        let receipt = position("confined_stop_receipt");
+        let stop = position(".stop()");
+        let proven = position("proof[\"proven\"] == true");
+        let marked = position("for command in never_sent");
+        let marker = position("host_settle_acknowledgement");
+        let pending = position("let stop_pending");
+        let confirm = position("CommandBody::ConfirmCancelled");
+        assert!(never_sent < receipt && receipt < stop && stop < proven);
+        assert!(proven < marked && marked < marker && marker < pending && pending < confirm);
+        assert_eq!(live.matches("host_settle_acknowledgement").count(), 1);
+        assert!(live.contains("_ if stop_pending => None"));
+        // The one send in this function drops the "never sent" entry first.
+        let forget = stops.find("forget_stop_unsent").expect("send forgets");
+        let send = stops.find("confined_send").expect("the abort send");
+        assert!(forget < send);
+        assert_eq!(stops.matches("confined_send").count(), 1);
+    }
+
     fn slice_fn<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
         let from = source
             .find(start)

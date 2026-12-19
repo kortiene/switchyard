@@ -23,6 +23,11 @@ pub(crate) struct ConfinedRuntime {
     /// dropped before that request is sent. Not persisted: the next generation
     /// asks its own bridge.
     absent_work: BTreeSet<(String, String)>,
+    /// Request ids of stops this process admitted on Ctrl-C and has not tried
+    /// to send. The row did not exist before this process wrote it, so no
+    /// other process can have sent it either. An entry is dropped before an
+    /// abort for that request is sent. Not persisted.
+    unsent_stops: BTreeSet<String>,
 }
 
 impl ConfinedRuntime {
@@ -51,6 +56,7 @@ impl ConfinedRuntime {
             sessions: BTreeMap::new(),
             released: BTreeSet::new(),
             absent_work: BTreeSet::new(),
+            unsent_stops: BTreeSet::new(),
         })
     }
 
@@ -85,6 +91,23 @@ impl ConfinedRuntime {
 
     pub(crate) fn mark_released(&mut self, session_id: &str) {
         self.released.insert(session_id.to_string());
+    }
+
+    /// Ctrl-C admitted this stop in this process and nothing was sent for it.
+    pub(crate) fn note_stop_unsent(&mut self, request_id: &str) {
+        self.unsent_stops.insert(request_id.to_string());
+    }
+
+    /// An abort for this stop is about to be sent. Pi may accept it even when
+    /// the call fails, so "never sent" stops holding here.
+    pub(crate) fn forget_stop_unsent(&mut self, request_id: &str) {
+        self.unsent_stops.remove(request_id);
+    }
+
+    /// This process admitted the stop on Ctrl-C and has sent nothing for it,
+    /// so Pi cannot hold a record of it.
+    pub(crate) fn stop_never_sent(&self, request_id: &str) -> bool {
+        self.unsent_stops.contains(request_id)
     }
 
     /// Pi was asked while the bridge was live and has no record of this request.
@@ -141,6 +164,34 @@ fn host_fixture_allowed(fixture: &str, test_fixtures: bool) -> bool {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// A stop admitted on Ctrl-C counts as never sent until an abort for it
+    /// is about to be sent. No other stop is ever in that state.
+    #[test]
+    fn confined_pi_stop_admitted_on_ctrl_c_is_never_sent_until_a_send_begins() {
+        let path = || PathBuf::from("/uninstalled-conformance-fixture");
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = super::super::confined_pi::fixture_runtime(tmp.path(), "inert");
+        let config = ConfinedPiConfig {
+            root: path(),
+            cgroup_root: path(),
+            runtime,
+            node: path(),
+            bubblewrap: path(),
+            launcher: path(),
+            policy: path(),
+            model_endpoint: None,
+        };
+        let mut runtime = ConfinedRuntime::new(config, "product").unwrap();
+        assert!(!runtime.stop_never_sent("attempt:cancel"));
+        runtime.note_stop_unsent("attempt:cancel");
+        assert!(runtime.stop_never_sent("attempt:cancel"));
+        assert!(!runtime.stop_never_sent("attempt:pause"));
+        runtime.forget_stop_unsent("attempt:pause");
+        assert!(runtime.stop_never_sent("attempt:cancel"));
+        runtime.forget_stop_unsent("attempt:cancel");
+        assert!(!runtime.stop_never_sent("attempt:cancel"));
+    }
 
     #[test]
     fn confined_pi_host_acceptance_fixture_is_explicit_inert_and_credential_free() {

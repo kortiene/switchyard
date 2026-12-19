@@ -551,6 +551,38 @@ impl Host {
         }
     }
 
+    /// Pi's settled receipt for a Pause or Cancel, read without sending it.
+    /// `None` means Pi has no record, or holds an abort it has not finished.
+    fn confined_stop_receipt(
+        &mut self,
+        mission: &MissionRecord,
+        binding: &RuntimeBinding,
+        command: &crate::domain::CommandRecord,
+    ) -> Result<Option<RuntimeReceipt>> {
+        let payload = serde_json::from_str(&command.payload_canonical).map_err(Error::storage)?;
+        let request = super::attach_work_brief(
+            true,
+            mission,
+            &payload,
+            RuntimeRequest {
+                binding: binding.clone(),
+                request_id: command.request_id.clone(),
+                payload_hash: command.payload_hash.clone(),
+                method: "abort",
+                work_brief: None,
+            },
+        )?;
+        self.confined_receipt(&request, &payload)
+    }
+
+    /// Ctrl-C admitted this stop in this process just now. No abort for it
+    /// has been sent, here or by an earlier process.
+    pub(super) fn note_operator_stop_unsent(&mut self, request_id: &str) {
+        if let Ok(runtime) = self.confined_mut() {
+            runtime.note_stop_unsent(request_id);
+        }
+    }
+
     fn confined_send(
         &mut self,
         request: &RuntimeRequest,
@@ -1172,6 +1204,8 @@ impl Host {
         // `confirm_cancelled` is still admitted only when that proof is
         // `proven`.
         let interrupted = crate::operator_stop_requested();
+        // Stops that get the host marker once the stop below is proven.
+        let mut never_sent = Vec::new();
         if !interrupted {
             self.confined_history(&mission)?;
             for command in &stops {
@@ -1191,7 +1225,10 @@ impl Host {
                 )?;
                 let receipt = match self.confined_receipt(&request, &payload)? {
                     Some(r) => r,
-                    None => self.confined_send(&request, &payload)?,
+                    None => {
+                        self.confined_mut()?.forget_stop_unsent(&command.request_id);
+                        self.confined_send(&request, &payload)?
+                    }
                 };
                 self.store
                     .acknowledge(&command.id, &receipt_json(&receipt, "pi-confined-v1"))?;
@@ -1234,6 +1271,23 @@ impl Host {
                     Err(_) => {}
                 }
             }
+            // This path sends no abort. A stop this process admitted on
+            // Ctrl-C and never sent gets the host marker after the proof
+            // below. Any other pending stop may have been sent before, so Pi
+            // is asked. Pi's settled receipt is stored. With no receipt, or
+            // when Pi cannot be asked, the stop stays pending and gets no
+            // marker here.
+            for command in &stops {
+                if self.confined_mut()?.stop_never_sent(&command.request_id) {
+                    never_sent.push(command);
+                    continue;
+                }
+                if let Ok(Some(receipt)) = self.confined_stop_receipt(&mission, &binding, command) {
+                    self.store
+                        .acknowledge(&command.id, &receipt_json(&receipt, "pi-confined-v1"))?;
+                    count += 1;
+                }
+            }
         }
         // Fold bridge-alive time before `stop`. Proof stays `stop` then
         // `rekill_and_prove`, then reconcile and the ops_blocked check.
@@ -1266,17 +1320,23 @@ impl Host {
         let proof = stopped?;
         self.reconcile_execution(mission_id)?;
         if proof["proven"] == true && !self.store.ops_blocked(mission_id)? {
-            if interrupted {
-                for command in &stops {
-                    self.store.acknowledge(
-                        &command.id,
-                        &host_settle_acknowledgement(&command.request_id),
-                    )?;
-                    count += 1;
-                }
+            for command in never_sent {
+                self.store.acknowledge(
+                    &command.id,
+                    &host_settle_acknowledgement(&command.request_id),
+                )?;
+                count += 1;
             }
+            // A stop that is still pending may be held by Pi with no receipt
+            // read here. The confirm fact waits for it. The next dispatch
+            // settles that stop first.
+            let stop_pending = self.store.list_commands(mission_id)?.iter().any(|command| {
+                command.state == CommandState::Pending
+                    && matches!(command.kind, CommandKind::Pause | CommandKind::Cancel)
+            });
             let current = self.store.load_mission(mission_id)?;
             let body = match current.phase {
+                _ if stop_pending => None,
                 Phase::Pausing => Some(CommandBody::ConfirmStopped),
                 Phase::Cancelling => Some(CommandBody::ConfirmCancelled),
                 _ => None,

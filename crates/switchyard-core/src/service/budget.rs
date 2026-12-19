@@ -105,7 +105,7 @@ impl Host {
             return self.snapshot(mission_id);
         }
         if mission.phase != Phase::Cancelling {
-            self.admit(AdmitRequest {
+            let admitted = self.admit(AdmitRequest {
                 command_id: None,
                 mission_id: mission_id.to_string(),
                 attempt_id: Some(mission.attempt.id.clone()),
@@ -114,6 +114,22 @@ impl Host {
                 origin: CommandOrigin::Operator,
                 body: CommandBody::Cancel,
             })?;
+            // This process wrote the row just now and has sent nothing for
+            // it. The confined stop path may then prove it without asking Pi.
+            #[cfg(all(
+                feature = "pi-contract",
+                feature = "linux-execution",
+                target_os = "linux"
+            ))]
+            if !admitted.idempotent {
+                self.note_operator_stop_unsent(&admitted.request_id);
+            }
+            #[cfg(not(all(
+                feature = "pi-contract",
+                feature = "linux-execution",
+                target_os = "linux"
+            )))]
+            let _ = admitted;
         }
         self.dispatch_stops(mission_id)?;
         self.snapshot(mission_id)

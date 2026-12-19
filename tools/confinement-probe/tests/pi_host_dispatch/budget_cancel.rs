@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use switchyard_core::{CommandBody, Host, Phase};
 
-use super::{World, admit, bridge, linux};
+use super::{
+    World, admit, bridge, host_settle_marker, linux, lose_acknowledgement, stored_command, until,
+};
 
 static OPERATOR_STOP: AtomicBool = AtomicBool::new(false);
 
@@ -358,6 +360,140 @@ fn sigkill_next_open_proves_the_cgroup_then_cancel_settles() {
     let receipt = confirm_receipt(&world.db(), &world.mission);
     assert_eq!(receipt["proven"], true, "{receipt}");
     assert!(receipt["cgroup"].is_object(), "{receipt}");
+}
+
+/// The core Ctrl-C flag, set in this process. It is process-wide, so these
+/// tests need `--test-threads=1`, which the suite already runs with. Cleared
+/// on drop, so a failed assertion does not leave it set for the next test.
+struct CtrlC;
+
+impl CtrlC {
+    fn press() -> Self {
+        switchyard_core::request_operator_stop();
+        Self
+    }
+}
+
+impl Drop for CtrlC {
+    fn drop(&mut self) {
+        switchyard_core::clear_operator_stop();
+    }
+}
+
+fn idle_bridge(host: &mut Host, mission: &str) {
+    host.dispatch_pending(mission).unwrap();
+    until(host, mission, |value| {
+        value["piHost"]["observation"]["runtimeIdle"] == true
+    });
+}
+
+fn stored_receipt(db: &std::path::Path, kind: &str) -> (String, Value) {
+    let (state, _, receipt) = stored_command(db, kind);
+    (
+        state,
+        receipt
+            .map(|receipt| serde_json::from_str(&receipt).unwrap())
+            .unwrap_or(Value::Null),
+    )
+}
+
+/// Ctrl-C admits the cancel and sends no abort. That cancel was written by
+/// this process and never sent, so the proven stop acknowledges it with the
+/// host marker.
+#[test]
+fn ctrl_c_marks_the_cancel_it_admitted_and_never_sent() {
+    let (world, mut host) = World::new("answer");
+    idle_bridge(&mut host, &world.mission);
+    let ctrl_c = CtrlC::press();
+    let settled = host.interrupt_operator(&world.mission).unwrap();
+    drop(ctrl_c);
+    assert_eq!(settled.phase, Phase::Cancelled);
+    let request_id = stored_command(&world.db(), "cancel").1;
+    assert_eq!(
+        stored_receipt(&world.db(), "cancel"),
+        ("acknowledged".to_string(), host_settle_marker(&request_id))
+    );
+    let receipt = confirm_receipt(&world.db(), &world.mission);
+    assert_eq!(receipt["proven"], true, "{receipt}");
+}
+
+/// Pi accepted a Pause and the host acknowledgement was lost. Ctrl-C in a
+/// later owner generation finds that Pause pending. It did not write that
+/// row, so it asks Pi and stores Pi's receipt. Only its own cancel gets the
+/// host marker.
+#[test]
+fn ctrl_c_stores_pis_receipt_for_a_stop_pi_already_holds() {
+    let (world, mut host) = World::new("answer");
+    idle_bridge(&mut host, &world.mission);
+    admit(&mut host, &world.mission, CommandBody::Pause);
+    host.dispatch_stops(&world.mission).unwrap();
+    assert_eq!(host.snapshot(&world.mission).unwrap().phase, Phase::Paused);
+    let delivered = lose_acknowledgement(&world.db(), "pause");
+    drop(host);
+
+    let mut host = world.reopen();
+    // Ctrl-C reaches a bridge that is already open. Poll is that open.
+    host.poll_runtime(&world.mission).unwrap();
+    let ctrl_c = CtrlC::press();
+    let settled = host.interrupt_operator(&world.mission).unwrap();
+    drop(ctrl_c);
+    assert_eq!(settled.phase, Phase::Cancelled);
+    let pause = stored_command(&world.db(), "pause");
+    assert_eq!(
+        (pause.0.as_str(), pause.2.as_deref()),
+        ("acknowledged", Some(delivered.as_str()))
+    );
+    let request_id = stored_command(&world.db(), "cancel").1;
+    assert_eq!(
+        stored_receipt(&world.db(), "cancel"),
+        ("acknowledged".to_string(), host_settle_marker(&request_id))
+    );
+}
+
+/// A Pause that was admitted earlier and is still pending when Ctrl-C
+/// arrives was not written by the Ctrl-C handler. Pi has no receipt for it,
+/// so it stays pending, gets no marker from the Ctrl-C path, and holds back
+/// `confirm_cancelled`. The bridge is stopped under proof all the same. The
+/// next stop dispatch finds the stopped bridge, proves it again, and settles
+/// both.
+#[test]
+fn ctrl_c_leaves_a_stop_it_did_not_admit_pending_without_a_pi_receipt() {
+    let (world, mut host) = World::new("answer");
+    idle_bridge(&mut host, &world.mission);
+    admit(&mut host, &world.mission, CommandBody::Pause);
+    let ctrl_c = CtrlC::press();
+    let settled = host.interrupt_operator(&world.mission).unwrap();
+    drop(ctrl_c);
+    assert_eq!(settled.phase, Phase::Cancelling);
+    let value = settled.to_json();
+    assert_eq!(
+        value["piHost"]["lifecycle"]["termination"]["proven"], true,
+        "{value}"
+    );
+    assert!(
+        value["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|command| command["kind"] != "confirm_cancelled"),
+        "{value}"
+    );
+    assert_eq!(
+        stored_receipt(&world.db(), "pause"),
+        ("pending".to_string(), Value::Null)
+    );
+    let request_id = stored_command(&world.db(), "cancel").1;
+    assert_eq!(
+        stored_receipt(&world.db(), "cancel"),
+        ("acknowledged".to_string(), host_settle_marker(&request_id))
+    );
+
+    host.dispatch_stops(&world.mission).unwrap();
+    assert_eq!(
+        host.snapshot(&world.mission).unwrap().phase,
+        Phase::Cancelled
+    );
+    assert_eq!(stored_command(&world.db(), "pause").0, "acknowledged");
 }
 
 fn nix_signal(pid: u32, name: &str) {
