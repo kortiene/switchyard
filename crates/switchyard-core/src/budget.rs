@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::domain::Phase;
+
 /// Set from the CLI signal handler. The bridge read polls this so Ctrl-C is
 /// observed while a tool call is still in flight, before the foreground wait
 /// loop starts. An atomic store is async-signal-safe.
@@ -36,10 +38,8 @@ pub const BRIDGE_WALL_SECONDS: u64 = 20 * 60;
 pub const ATTEMPT_WALL_SECONDS: u64 = 45 * 60;
 /// Frozen per-mission model-request cap.
 ///
-/// Owner: "40 requests is the frozen per-mission cap".
-/// `ConfinedPiSession::model_request_cap` carries the frozen value to
-/// `start_model_proxy`. Branch `d1b-splice-timeout-connection-cap` passes it
-/// into `ModelProxy::start`. This slice does not edit `egress.rs`.
+/// Owner: "40 requests is the frozen per-mission cap". The host splice
+/// enforces it as a connection allowance: [`model_connection_allowance`].
 pub const MAX_MODEL_REQUESTS: u64 = 40;
 pub const MAX_REQUEST_BYTES: u64 = 256 * 1024;
 pub const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
@@ -206,9 +206,9 @@ impl AttemptClock {
 
 /// Budgets read back from a frozen document.
 ///
-/// A missing key is absent, not an error. Absence is the pre-#218 ledger:
-/// that cap is not enforced. The 40 model-request cap is frozen here and
-/// enforced only by the splice allowance after #226 and #229 land.
+/// A missing key is absent, not an error. Absence is the pre-#218 ledger.
+/// The walls and the CPU cap are then not enforced. The model-request cap is
+/// the opposite: without it [`model_connection_allowance`] is 0.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrozenBudgets {
     pub bridge_wall: Option<Duration>,
@@ -249,6 +249,115 @@ pub struct BudgetUsage {
     pub bridge_outside_verify: Duration,
     pub verifier: Duration,
     pub bridge_cpu: Duration,
+}
+
+/// Model connections the earlier bridge generations of one attempt recorded.
+///
+/// A session record and its `pi_host_sessions` lifecycle row are overwritten
+/// by every generation, so neither keeps one generation's count. Each open
+/// reads the previous session record, adds that generation's
+/// `modelEgress.accepted` to the running total, and writes the result into
+/// the new record as `modelEgressHistory`. The lifecycle row is a copy of that
+/// record and is never read for the allowance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EgressHistory {
+    /// Connections spliced by every earlier generation that left a count.
+    pub accepted: u64,
+    /// An earlier generation had a splice and left no count. Never cleared.
+    pub unknown: bool,
+}
+
+impl EgressHistory {
+    /// History for the generation that replaces `previous`.
+    ///
+    /// No previous record is a first open: nothing was spliced. A previous
+    /// record without a readable `modelEgressHistory` predates this field, so
+    /// its total is unknown. A previous generation that had a splice and has
+    /// no `modelEgress` was killed before `stop` could count, so its total is
+    /// unknown as well. One exception: `"prepared"` is written before the
+    /// launcher is released, so that bridge never ran and owes no count.
+    pub fn fold(previous: Option<&Value>) -> Self {
+        let Some(previous) = previous else {
+            return Self {
+                accepted: 0,
+                unknown: false,
+            };
+        };
+        let stored = &previous["modelEgressHistory"];
+        let (Some(accepted), Some(unknown), Some(splice)) = (
+            stored["accepted"].as_u64(),
+            stored["unknown"].as_bool(),
+            stored["splice"].as_bool(),
+        ) else {
+            return Self {
+                accepted: 0,
+                unknown: true,
+            };
+        };
+        let mut history = Self { accepted, unknown };
+        match previous.get("modelEgress") {
+            Some(counts) => {
+                match counts["accepted"]
+                    .as_u64()
+                    .and_then(|count| history.accepted.checked_add(count))
+                {
+                    Some(total) => history.accepted = total,
+                    None => history.unknown = true,
+                }
+            }
+            None => {
+                if splice && previous["phase"] != "prepared" {
+                    history.unknown = true;
+                }
+            }
+        }
+        history
+    }
+
+    /// The `modelEgressHistory` value for a new session record. `splice` says
+    /// this generation has a model splice, so it owes a `modelEgress` count.
+    pub fn record(&self, splice: bool) -> Value {
+        serde_json::json!({
+            "accepted": self.accepted,
+            "unknown": self.unknown,
+            "splice": splice,
+        })
+    }
+}
+
+/// Connections one bridge open may splice to the model endpoint.
+///
+/// The frozen per-mission cap minus every connection earlier generations
+/// recorded. It is 0 when the attempt has no frozen cap, when an earlier
+/// count is unknown, when the open sends no work
+/// ([`opens_without_work`]), and when the remainder does not fit the
+/// splice's `u32`.
+pub fn model_connection_allowance(
+    frozen_cap: Option<u64>,
+    history: EgressHistory,
+    no_work: bool,
+) -> u32 {
+    if no_work || history.unknown {
+        return 0;
+    }
+    let Some(cap) = frozen_cap else {
+        return 0;
+    };
+    u32::try_from(cap.saturating_sub(history.accepted)).unwrap_or(0)
+}
+
+/// `true` when a bridge opened while the mission is in `phase` sends no
+/// work. The host opens it only to deliver a cancel or pause, to release it,
+/// or to ask Pi about commands it has not acknowledged. Such an open gets no
+/// model connections.
+pub fn opens_without_work(phase: Phase) -> bool {
+    phase.is_terminal() || matches!(phase, Phase::Cancelling | Phase::Pausing | Phase::Paused)
+}
+
+/// `true` when a session record says the splice refused a connection at its
+/// allowance. `stop` writes that reason with the final count.
+pub fn model_egress_exhausted(lifecycle: &Value) -> bool {
+    lifecycle["modelEgress"]["reason"] == "runtime_budget_exhausted"
 }
 
 fn seconds(limits: Option<&Value>, key: &str) -> Option<Duration> {
@@ -337,6 +446,47 @@ mod tests {
         assert_local(cancel);
     }
 
+    /// The settle path reads the splice count after the stop and before the
+    /// only `RequestVerification` it can admit. The confined tests that run
+    /// this path need Linux x86_64; this check runs everywhere.
+    #[test]
+    fn settle_reads_the_splice_count_before_it_admits_verification() {
+        let dispatch = include_str!("service/pi_dispatch.rs");
+        let settle = without_comments(slice_fn(
+            dispatch,
+            "fn settle_confined_under_proof",
+            "fn confined_egress_exhausted",
+        ));
+        let stop = settle.find("abort_stop_and_prove").expect("settle stops");
+        let check = settle
+            .find("confined_egress_exhausted")
+            .expect("settle reads the splice count");
+        let raise = settle
+            .find("exhaust_runtime_budget")
+            .expect("settle records the exhaustion");
+        let refuse = settle
+            .find("Error::RuntimeBudgetExhausted")
+            .expect("settle returns the exhaustion");
+        let admit = settle
+            .find("RequestVerification { quiescent: true }")
+            .expect("settle admits the host fact");
+        assert_eq!(
+            settle.matches("RequestVerification {").count(),
+            1,
+            "one admission site"
+        );
+        assert!(stop < check && check < raise && raise < refuse && refuse < admit);
+        // Every bridge call raises the same exhaustion, the poll included.
+        let call = without_comments(slice_fn(
+            dispatch,
+            "fn confined_call",
+            "fn confined_inspect",
+        ));
+        assert!(call.contains("model_egress_exhausted"));
+        assert!(call.contains("exhaust_runtime_budget"));
+        assert!(!call.contains("RequestVerification"));
+    }
+
     fn slice_fn<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
         let from = source
             .find(start)
@@ -346,10 +496,349 @@ mod tests {
         &rest[..to]
     }
 
+    /// Code only. A comment may name what the code must not do. A `//`
+    /// inside a string literal is code, so the rest of that line is kept.
+    fn without_comments(body: &str) -> String {
+        body.lines()
+            .map(code_of_line)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn code_of_line(line: &str) -> &str {
+        let bytes = line.as_bytes();
+        let mut in_string = false;
+        let mut index = 0;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'\\' if in_string => index += 1,
+                b'"' => in_string = !in_string,
+                b'/' if !in_string && bytes.get(index + 1) == Some(&b'/') => {
+                    return &line[..index];
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        line
+    }
+
     fn assert_local(body: &str) {
-        assert!(!body.contains("to_socket_addrs"), "{body}");
-        assert!(!body.contains("getaddrinfo"), "{body}");
-        assert!(!body.contains("credential"), "{body}");
-        assert!(!body.contains("TcpStream"), "{body}");
+        let code = without_comments(body);
+        assert!(!code.contains("to_socket_addrs"), "{code}");
+        assert!(!code.contains("getaddrinfo"), "{code}");
+        assert!(!code.contains("credential"), "{code}");
+        assert!(!code.contains("TcpStream"), "{code}");
+    }
+
+    #[test]
+    fn source_check_reads_code_and_skips_comments() {
+        let code = without_comments(
+            "let a = 1; // never a credential file\n/// no TcpStream here\nlet b = 2;",
+        );
+        assert_eq!(code, "let a = 1; \n\nlet b = 2;");
+        assert_local("stop(); // reads no credential and opens no TcpStream");
+        // A URL in a string does not start a comment.
+        assert_eq!(
+            code_of_line(r#"let url = "http://host"; connect(url); // note"#),
+            r#"let url = "http://host"; connect(url); "#
+        );
+        assert_eq!(
+            code_of_line(r#"let quote = "a \" // b"; done();"#),
+            r#"let quote = "a \" // b"; done();"#
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    fn source_check_still_fails_on_code() {
+        assert_local("let stream = TcpStream::connect(address); // comment");
+    }
+
+    #[test]
+    #[should_panic]
+    fn source_check_still_fails_after_a_url_string() {
+        assert_local(r#"let url = "http://host"; TcpStream::connect(url);"#);
+    }
+
+    fn history(accepted: u64, unknown: bool) -> EgressHistory {
+        EgressHistory { accepted, unknown }
+    }
+
+    #[test]
+    fn allowance_is_the_frozen_cap_minus_recorded_connections() {
+        assert_eq!(
+            model_connection_allowance(Some(40), history(0, false), false),
+            40
+        );
+        assert_eq!(
+            model_connection_allowance(Some(40), history(12, false), false),
+            28
+        );
+        assert_eq!(
+            model_connection_allowance(Some(40), history(39, false), false),
+            1
+        );
+        assert_eq!(
+            model_connection_allowance(Some(40), history(40, false), false),
+            0
+        );
+        // More recorded than the cap saturates. It does not wrap.
+        assert_eq!(
+            model_connection_allowance(Some(40), history(41, false), false),
+            0
+        );
+        assert_eq!(
+            model_connection_allowance(Some(40), history(u64::MAX, false), false),
+            0
+        );
+        // A frozen cap of 0 is a cap, not an absent one.
+        assert_eq!(
+            model_connection_allowance(Some(0), history(0, false), false),
+            0
+        );
+    }
+
+    #[test]
+    fn allowance_that_overflows_the_splice_counter_is_zero() {
+        let limit = u64::from(u32::MAX);
+        assert_eq!(
+            model_connection_allowance(Some(limit), history(0, false), false),
+            u32::MAX
+        );
+        assert_eq!(
+            model_connection_allowance(Some(limit + 1), history(0, false), false),
+            0
+        );
+        assert_eq!(
+            model_connection_allowance(Some(u64::MAX), history(0, false), false),
+            0
+        );
+        // The remainder is what must fit, not the cap.
+        assert_eq!(
+            model_connection_allowance(Some(limit + 5), history(5, false), false),
+            u32::MAX
+        );
+    }
+
+    #[test]
+    fn allowance_without_a_frozen_budget_is_zero() {
+        assert_eq!(
+            model_connection_allowance(None, history(0, false), false),
+            0
+        );
+        // A pre-#218 freeze has no budget keys.
+        let old = FrozenBudgets::parse(&serde_json::json!({
+            "executionLimits": {"maxPlanRevisions": 2, "maxRepairs": 1}
+        }));
+        assert_eq!(old.max_model_requests, None);
+        assert_eq!(
+            model_connection_allowance(old.max_model_requests, history(0, false), false),
+            0
+        );
+        let frozen = FrozenBudgets::parse(&serde_json::json!({
+            "executionLimits": {"maxModelRequests": MAX_MODEL_REQUESTS}
+        }));
+        assert_eq!(
+            model_connection_allowance(frozen.max_model_requests, history(0, false), false),
+            40
+        );
+    }
+
+    #[test]
+    fn allowance_with_an_unknown_count_is_zero() {
+        assert_eq!(
+            model_connection_allowance(Some(40), history(0, true), false),
+            0
+        );
+        assert_eq!(
+            model_connection_allowance(Some(40), history(3, true), false),
+            0
+        );
+    }
+
+    #[test]
+    fn allowance_for_an_open_that_sends_no_work_is_zero() {
+        assert_eq!(
+            model_connection_allowance(Some(40), history(0, false), true),
+            0
+        );
+        assert_eq!(model_connection_allowance(None, history(0, false), true), 0);
+        assert_eq!(
+            model_connection_allowance(Some(40), history(0, true), true),
+            0
+        );
+    }
+
+    /// Cancel-only and pause-only opens, and an open that only asks Pi about
+    /// unacknowledged work on a paused or terminal mission, get 0. Every
+    /// phase that can send work gets the frozen remainder.
+    #[test]
+    fn allowance_follows_the_phase_the_bridge_was_opened_in() {
+        for phase in Phase::all() {
+            let no_work = matches!(
+                phase,
+                Phase::Pausing
+                    | Phase::Paused
+                    | Phase::Cancelling
+                    | Phase::Published
+                    | Phase::Rejected
+                    | Phase::Cancelled
+            );
+            assert_eq!(opens_without_work(phase), no_work, "{phase}");
+            assert_eq!(
+                model_connection_allowance(Some(40), history(7, false), opens_without_work(phase)),
+                if no_work { 0 } else { 33 },
+                "{phase}"
+            );
+        }
+    }
+
+    fn generation(history: EgressHistory, splice: bool, phase: &str) -> Value {
+        serde_json::json!({
+            "version": 1,
+            "generation": 3,
+            "phase": phase,
+            "modelEgressHistory": history.record(splice),
+        })
+    }
+
+    fn counted(mut record: Value, accepted: u64) -> Value {
+        record["modelEgress"] = serde_json::json!({
+            "allowance": 40, "accepted": accepted, "refused": 0, "scope": "mission",
+        });
+        record
+    }
+
+    #[test]
+    fn history_of_a_first_open_is_empty() {
+        assert_eq!(EgressHistory::fold(None), history(0, false));
+    }
+
+    #[test]
+    fn history_adds_the_count_stop_recorded() {
+        for phase in ["stopped", "uncertain", "opened", "released"] {
+            let previous = counted(generation(history(5, false), true, phase), 7);
+            assert_eq!(
+                EgressHistory::fold(Some(&previous)),
+                history(12, false),
+                "{phase}"
+            );
+        }
+        // A generation that used nothing still closes its count.
+        let idle = counted(generation(history(5, false), true, "stopped"), 0);
+        assert_eq!(EgressHistory::fold(Some(&idle)), history(5, false));
+        // Refused connections were never spliced.
+        let mut refused = counted(generation(history(0, false), true, "stopped"), 40);
+        refused["modelEgress"]["refused"] = serde_json::json!(3);
+        refused["modelEgress"]["reason"] = serde_json::json!("runtime_budget_exhausted");
+        assert_eq!(EgressHistory::fold(Some(&refused)), history(40, false));
+    }
+
+    #[test]
+    fn history_survives_two_generations_through_the_overwritten_record() {
+        let first = counted(generation(EgressHistory::fold(None), true, "stopped"), 9);
+        let second_open = EgressHistory::fold(Some(&first));
+        assert_eq!(second_open, history(9, false));
+        let second = counted(generation(second_open, true, "uncertain"), 4);
+        let third_open = EgressHistory::fold(Some(&second));
+        assert_eq!(third_open, history(13, false));
+        assert_eq!(model_connection_allowance(Some(40), third_open, false), 27);
+    }
+
+    #[test]
+    fn history_is_unknown_after_a_generation_that_left_no_count() {
+        for phase in ["released", "opened", "stopped", "uncertain"] {
+            let killed = generation(history(5, false), true, phase);
+            assert_eq!(
+                EgressHistory::fold(Some(&killed)),
+                history(5, true),
+                "{phase}"
+            );
+        }
+    }
+
+    #[test]
+    fn history_keeps_the_count_when_the_bridge_was_never_released() {
+        // `"prepared"` is on disk until `"released"` replaces it, and the
+        // launcher is released only after that write.
+        let prepared = generation(history(5, false), true, "prepared");
+        assert_eq!(EgressHistory::fold(Some(&prepared)), history(5, false));
+    }
+
+    #[test]
+    fn history_without_a_splice_owes_no_count() {
+        for phase in ["prepared", "released", "opened", "stopped", "uncertain"] {
+            let denied = generation(history(5, false), false, phase);
+            assert_eq!(
+                EgressHistory::fold(Some(&denied)),
+                history(5, false),
+                "{phase}"
+            );
+        }
+    }
+
+    #[test]
+    fn history_unknown_is_never_cleared() {
+        let counted_later = counted(generation(history(5, true), true, "stopped"), 2);
+        let next = EgressHistory::fold(Some(&counted_later));
+        assert_eq!(next, history(7, true));
+        let prepared = generation(next, true, "prepared");
+        assert!(EgressHistory::fold(Some(&prepared)).unknown);
+        let denied = generation(next, false, "stopped");
+        assert!(EgressHistory::fold(Some(&denied)).unknown);
+        assert_eq!(model_connection_allowance(Some(40), next, false), 0);
+    }
+
+    #[test]
+    fn history_is_unknown_when_the_previous_record_cannot_be_read() {
+        let absent = serde_json::json!({"version": 1, "generation": 2, "phase": "stopped"});
+        assert_eq!(EgressHistory::fold(Some(&absent)), history(0, true));
+        // #229 records carry a generation count and no history.
+        let interim = serde_json::json!({
+            "phase": "stopped",
+            "modelEgress": {"allowance": 40, "accepted": 2, "refused": 0, "scope": "generation"},
+        });
+        assert!(EgressHistory::fold(Some(&interim)).unknown);
+        for damaged in [
+            serde_json::json!({"accepted": "5", "unknown": false, "splice": true}),
+            serde_json::json!({"accepted": -1, "unknown": false, "splice": true}),
+            serde_json::json!({"accepted": 5, "unknown": "no", "splice": true}),
+            serde_json::json!({"accepted": 5, "unknown": false}),
+            serde_json::json!([5, false, true]),
+            Value::Null,
+        ] {
+            let record = serde_json::json!({"phase": "stopped", "modelEgressHistory": damaged});
+            assert!(EgressHistory::fold(Some(&record)).unknown, "{record}");
+        }
+        for count in [
+            serde_json::json!({"allowance": 40, "refused": 0}),
+            serde_json::json!({"accepted": "7"}),
+            serde_json::json!({"accepted": -7}),
+            Value::Null,
+        ] {
+            let mut record = generation(history(5, false), true, "stopped");
+            record["modelEgress"] = count;
+            assert!(EgressHistory::fold(Some(&record)).unknown, "{record}");
+        }
+        // A total that no longer fits is not a smaller total.
+        let overflow = counted(generation(history(u64::MAX, false), true, "stopped"), 1);
+        assert!(EgressHistory::fold(Some(&overflow)).unknown);
+    }
+
+    #[test]
+    fn exhaustion_is_read_from_the_recorded_reason() {
+        let open = counted(generation(history(0, false), true, "stopped"), 40);
+        assert!(!model_egress_exhausted(&open));
+        let mut refused = open.clone();
+        refused["modelEgress"]["refused"] = serde_json::json!(1);
+        refused["modelEgress"]["reason"] = serde_json::json!("runtime_budget_exhausted");
+        assert!(model_egress_exhausted(&refused));
+        assert!(!model_egress_exhausted(&Value::Null));
+        assert!(!model_egress_exhausted(&generation(
+            history(0, false),
+            false,
+            "stopped"
+        )));
     }
 }

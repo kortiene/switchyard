@@ -1,0 +1,426 @@
+//! Mission allowance on the host model splice. The frozen cap is 40
+//! connections for the whole mission. A refused connection is
+//! `detect_uncertainty` / `runtime_budget_exhausted` and never a verification
+//! request. Each generation's count reaches the next open, also when the
+//! stop was not proven. A bridge opened while the mission sends no work gets
+//! no connections and takes no work.
+//!
+//! The `answer` fixture never calls the model. The test connects to the
+//! splice socket itself, so every count here is exact.
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use switchyard_core::{CommandBody, Host, ModelEndpoint, Phase};
+
+use super::{
+    World, admit, bridge, linux, lose_acknowledgement, request_verification, stored_command, until,
+    verification_commands,
+};
+
+const FIXTURE: &str = "answer";
+const FROZEN_CAP: usize = 40;
+
+/// Loopback endpoint that answers every connection and counts it.
+struct Endpoint {
+    url: String,
+    count: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Endpoint {
+    fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let count = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let connections = Arc::clone(&count);
+        let flag = Arc::clone(&stop);
+        let thread = thread::spawn(move || {
+            while !flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        // Counted before the reply, so a caller that has the
+                        // reply also sees the count.
+                        connections.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let mut request = Vec::new();
+                        let mut buffer = [0u8; 256];
+                        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                            match stream.read(&mut buffer) {
+                                Ok(0) | Err(_) => break,
+                                Ok(size) => request.extend_from_slice(&buffer[..size]),
+                            }
+                        }
+                        let _ = stream.write_all(
+                            b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        );
+                        let _ = stream.shutdown(Shutdown::Both);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            url,
+            count,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.count.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn configured(endpoint: &Endpoint) -> (World, Host) {
+    let url = endpoint.url.clone();
+    World::configured(FIXTURE, |_, config| {
+        config.model_endpoint = Some(ModelEndpoint::parse(&url).unwrap());
+    })
+}
+
+fn reopen(world: &World, endpoint: &Endpoint) -> Host {
+    let mut config = bridge(&world.dir.path().join("bridge"));
+    config.model_endpoint = Some(ModelEndpoint::parse(&endpoint.url).unwrap());
+    Host::open_confined_pi(&world.db(), config, linux(None), FIXTURE).unwrap()
+}
+
+fn lifecycle(host: &Host, mission: &str) -> Value {
+    host.snapshot(mission).unwrap().to_json()["piHost"]["lifecycle"].clone()
+}
+
+/// Host path of the splice socket of the generation that is open now.
+fn splice_socket(host: &Host, mission: &str) -> PathBuf {
+    let lifecycle = lifecycle(host, mission);
+    PathBuf::from(
+        lifecycle["proxyDirectory"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no model splice: {lifecycle}")),
+    )
+    .join("endpoint.sock")
+}
+
+/// One connection through the splice. Returns what came back: the endpoint's
+/// reply, or nothing when the splice closed the connection without dialing.
+fn exchange(socket: &Path) -> Vec<u8> {
+    let mut stream = UnixStream::connect(socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    // The splice may already have closed a refused connection.
+    let _ = stream.write_all(b"GET /v1/models HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n");
+    let _ = stream.shutdown(Shutdown::Write);
+    let mut reply = Vec::new();
+    let _ = stream.read_to_end(&mut reply);
+    reply
+}
+
+/// Splice exactly `wanted` more connections. A connection the splice drops
+/// because its in-flight table is briefly full is not counted and is retried.
+fn splice(socket: &Path, endpoint: &Endpoint, wanted: usize) {
+    let target = endpoint.count() + wanted;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while endpoint.count() < target {
+        assert!(
+            Instant::now() < deadline,
+            "only {} of {target} connections reached the endpoint",
+            endpoint.count()
+        );
+        if exchange(socket).is_empty() {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    assert_eq!(endpoint.count(), target);
+}
+
+/// The splice closes this connection without dialing the endpoint.
+fn refused(socket: &Path, endpoint: &Endpoint) {
+    let before = endpoint.count();
+    assert!(
+        exchange(socket).is_empty(),
+        "a connection past the allowance got a reply"
+    );
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        endpoint.count(),
+        before,
+        "a connection past the allowance reached the endpoint"
+    );
+}
+
+fn idle(host: &mut Host, mission: &str) {
+    host.dispatch_pending(mission).unwrap();
+    until(host, mission, |value| {
+        value["piHost"]["observation"]["runtimeIdle"] == true
+    });
+    assert_eq!(host.snapshot(mission).unwrap().phase, Phase::Implementing);
+}
+
+fn session_record(world: &World) -> Value {
+    let directory = std::fs::read_dir(world.dir.path().join("bridge"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("session-")
+        })
+        .unwrap();
+    serde_json::from_slice(&std::fs::read(directory.join("current.json")).unwrap()).unwrap()
+}
+
+/// 40 connections are the frozen cap and are not exhaustion. The 41st is
+/// refused without a dial. The next bridge call records
+/// `runtime_budget_exhausted`. Cancel is the way out and keeps its proof.
+#[test]
+fn the_41st_model_connection_is_refused_and_recorded_as_budget_exhaustion() {
+    let endpoint = Endpoint::new();
+    let (world, mut host) = configured(&endpoint);
+    idle(&mut host, &world.mission);
+    let opened = lifecycle(&host, &world.mission);
+    assert_eq!(
+        opened["modelEgressHistory"],
+        json!({"accepted": 0, "unknown": false, "splice": true}),
+        "{opened}"
+    );
+    let socket = splice_socket(&host, &world.mission);
+    splice(&socket, &endpoint, FROZEN_CAP);
+    host.poll_runtime(&world.mission).unwrap();
+    assert_eq!(
+        host.snapshot(&world.mission).unwrap().phase,
+        Phase::Implementing,
+        "the 40th connection is inside the frozen cap"
+    );
+    refused(&socket, &endpoint);
+    let exhausted = until(&mut host, &world.mission, |value| {
+        value["phase"] == "needs_attention"
+    });
+    assert_eq!(
+        exhausted["attentionReason"], "runtime_budget_exhausted",
+        "{exhausted}"
+    );
+    assert!(request_verification(&mut host, &world.mission, false).is_err());
+    assert!(verification_commands(&world.db(), &world.mission).is_empty());
+    admit(&mut host, &world.mission, CommandBody::Cancel);
+    host.dispatch_pending(&world.mission).unwrap();
+    let cancelled = host.snapshot(&world.mission).unwrap();
+    assert_eq!(cancelled.phase, Phase::Cancelled);
+    let closed = lifecycle(&host, &world.mission);
+    assert_eq!(closed["termination"]["proven"], true, "{closed}");
+    assert_eq!(
+        closed["modelEgress"],
+        json!({
+            "allowance": 40, "accepted": 40, "refused": 1, "scope": "mission",
+            "reason": "runtime_budget_exhausted",
+        }),
+        "{closed}"
+    );
+    assert_eq!(endpoint.count(), FROZEN_CAP);
+}
+
+/// The refusal has not been seen by any bridge call when the operator asks
+/// for verification. Settle records `runtime_budget_exhausted`, from the
+/// first bridge call it makes or from the final count after the stop. It
+/// stops the bridge either way. No `request_verification` row exists.
+#[test]
+fn settle_after_a_refused_connection_does_not_admit_verification() {
+    let endpoint = Endpoint::new();
+    let (world, mut host) = configured(&endpoint);
+    idle(&mut host, &world.mission);
+    let socket = splice_socket(&host, &world.mission);
+    splice(&socket, &endpoint, FROZEN_CAP);
+    refused(&socket, &endpoint);
+    assert_eq!(
+        host.snapshot(&world.mission).unwrap().phase,
+        Phase::Implementing,
+        "no bridge call has run since the refusal"
+    );
+    let error = request_verification(&mut host, &world.mission, false).unwrap_err();
+    assert_eq!(error.category(), "runtime_budget_exhausted", "{error}");
+    let settled = host.snapshot(&world.mission).unwrap();
+    assert_eq!(settled.phase, Phase::NeedsAttention);
+    assert_eq!(
+        settled.to_json()["attentionReason"],
+        "runtime_budget_exhausted"
+    );
+    assert!(verification_commands(&world.db(), &world.mission).is_empty());
+    let stopped = lifecycle(&host, &world.mission);
+    assert_eq!(stopped["modelEgress"]["accepted"], 40, "{stopped}");
+    assert_eq!(stopped["modelEgress"]["refused"], 1, "{stopped}");
+    assert_eq!(
+        stopped["modelEgress"]["reason"], "runtime_budget_exhausted",
+        "{stopped}"
+    );
+    // A second request is refused the same way. It is still not admitted.
+    assert!(request_verification(&mut host, &world.mission, false).is_err());
+    assert!(verification_commands(&world.db(), &world.mission).is_empty());
+    admit(&mut host, &world.mission, CommandBody::Cancel);
+    host.dispatch_pending(&world.mission).unwrap();
+    assert_eq!(
+        host.snapshot(&world.mission).unwrap().phase,
+        Phase::Cancelled
+    );
+    assert_eq!(endpoint.count(), FROZEN_CAP);
+}
+
+/// The stop proof fails, so `stop` returns an error. The count is in the
+/// session record and in the host row anyway. The next generation adds it to
+/// its history instead of marking the history unknown. That generation opens
+/// while the mission is cancelling, so its own allowance is 0.
+#[test]
+fn the_connection_count_survives_an_unproven_stop() {
+    let endpoint = Endpoint::new();
+    let (world, mut host) = configured(&endpoint);
+    idle(&mut host, &world.mission);
+    let socket = splice_socket(&host, &world.mission);
+    splice(&socket, &endpoint, 3);
+    host.miss_bridge_leaf_for_test(&world.mission).unwrap();
+    admit(&mut host, &world.mission, CommandBody::Cancel);
+    let error = host.dispatch_pending(&world.mission).unwrap_err();
+    assert!(error.to_string().contains("unproven"), "{error}");
+    assert_eq!(
+        host.snapshot(&world.mission).unwrap().phase,
+        Phase::Cancelling
+    );
+    let counted = json!({"allowance": 40, "accepted": 3, "refused": 0, "scope": "mission"});
+    let row = lifecycle(&host, &world.mission);
+    assert_eq!(row["termination"]["proven"], false, "{row}");
+    assert_eq!(row["modelEgress"], counted, "{row}");
+    assert_eq!(
+        row["modelEgressHistory"],
+        json!({"accepted": 0, "unknown": false, "splice": true}),
+        "{row}"
+    );
+    let record = session_record(&world);
+    assert_eq!(record["modelEgress"], counted, "{record}");
+    drop(host);
+
+    let mut host = reopen(&world, &endpoint);
+    host.poll_runtime(&world.mission).unwrap();
+    let next = lifecycle(&host, &world.mission);
+    assert_eq!(
+        next["modelEgressHistory"],
+        json!({"accepted": 3, "unknown": false, "splice": true}),
+        "{next}"
+    );
+    assert!(next.get("modelEgress").is_none(), "{next}");
+    let socket = splice_socket(&host, &world.mission);
+    refused(&socket, &endpoint);
+    host.poll_runtime(&world.mission).unwrap();
+    assert_eq!(
+        host.snapshot(&world.mission).unwrap().phase,
+        Phase::Cancelling
+    );
+    drop(host);
+    let record = session_record(&world);
+    assert_eq!(
+        record["modelEgress"],
+        json!({
+            "allowance": 0, "accepted": 0, "refused": 1, "scope": "mission",
+            "reason": "runtime_budget_exhausted",
+        }),
+        "{record}"
+    );
+    assert_eq!(
+        record["modelEgressHistory"],
+        json!({"accepted": 3, "unknown": false, "splice": true}),
+        "{record}"
+    );
+    assert_eq!(endpoint.count(), 3);
+}
+
+/// A paused mission with a command Pi never acknowledged to the host opens a
+/// bridge only to ask Pi about it. That bridge gets allowance 0. The mission
+/// is then resumed in the same owner generation. The resume is not sent on
+/// that bridge, where the splice would refuse the model and the refusal would
+/// read as budget exhaustion. The next owner generation opens with the frozen
+/// allowance and sends it.
+#[test]
+fn a_bridge_opened_only_to_ask_gets_no_model_connections_and_no_work() {
+    let endpoint = Endpoint::new();
+    let (world, mut host) = configured(&endpoint);
+    idle(&mut host, &world.mission);
+    request_verification(&mut host, &world.mission, true).unwrap();
+    let receipt = lose_acknowledgement(&world.db(), "approve_plan");
+    admit(&mut host, &world.mission, CommandBody::Pause);
+    host.dispatch_stops(&world.mission).unwrap();
+    assert_eq!(host.snapshot(&world.mission).unwrap().phase, Phase::Paused);
+    drop(host);
+
+    let mut host = reopen(&world, &endpoint);
+    host.dispatch_pending(&world.mission).unwrap();
+    let asked = stored_command(&world.db(), "approve_plan");
+    assert_eq!(
+        (asked.0.as_str(), asked.2.as_deref()),
+        ("acknowledged", Some(receipt.as_str())),
+        "the bridge was opened and asked"
+    );
+    assert_eq!(host.snapshot(&world.mission).unwrap().phase, Phase::Paused);
+    admit(
+        &mut host,
+        &world.mission,
+        CommandBody::Resume { authorized: true },
+    );
+    host.dispatch_reconciled(&world.mission).unwrap();
+    let resumed = host.snapshot(&world.mission).unwrap();
+    assert_eq!(resumed.phase, Phase::Verifying);
+    assert!(
+        resumed.to_json()["attentionReason"].is_null(),
+        "{}",
+        resumed.to_json()
+    );
+    assert_eq!(stored_command(&world.db(), "resume").0, "pending");
+    drop(host);
+    let record = session_record(&world);
+    assert_eq!(
+        record["modelEgress"],
+        json!({"allowance": 0, "accepted": 0, "refused": 0, "scope": "mission"}),
+        "{record}"
+    );
+
+    let mut host = reopen(&world, &endpoint);
+    host.dispatch_pending(&world.mission).unwrap();
+    assert_eq!(stored_command(&world.db(), "resume").0, "acknowledged");
+    let after = host.snapshot(&world.mission).unwrap();
+    assert_eq!(after.phase, Phase::Verifying);
+    assert!(
+        after.to_json()["attentionReason"].is_null(),
+        "{}",
+        after.to_json()
+    );
+    drop(host);
+    let record = session_record(&world);
+    assert_eq!(
+        record["modelEgress"],
+        json!({"allowance": 40, "accepted": 0, "refused": 0, "scope": "mission"}),
+        "{record}"
+    );
+    assert_eq!(endpoint.count(), 0);
+}

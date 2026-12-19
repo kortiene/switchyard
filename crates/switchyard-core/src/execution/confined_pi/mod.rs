@@ -82,51 +82,64 @@ pub struct ConfinedPiSession {
     stopped: bool,
     opened_at: Instant,
     wall_exhausted: Arc<AtomicBool>,
-    /// Frozen per-mission model-request cap. Held for `ModelProxy::start`.
-    model_request_cap: u64,
+    /// This bridge has a model splice that was opened with allowance 0
+    /// because the mission was sending no work.
+    splice_closed_to_work: bool,
 }
 
-/// Wall and the frozen per-mission model-request cap for one bridge open.
+/// Wall and the model-splice allowance rule for one bridge open.
 pub(crate) struct OpenLimits {
     pub wall: Duration,
-    /// Owner: "40 requests is the frozen per-mission cap".
-    pub model_request_cap: u64,
+    pub model_egress: ModelEgress,
 }
 
-/// Construction site for the host splice. Does not count connections.
+/// Who decides how many connections the model splice accepts.
+pub(crate) enum ModelEgress {
+    /// No mission ledger decides. The splice keeps #229's allowance for one
+    /// generation and records `"scope":"generation"`.
+    Conformance,
+    /// The mission's frozen cap decides, through
+    /// [`crate::budget::model_connection_allowance`]. The record says
+    /// `"scope":"mission"`.
+    Mission {
+        /// Frozen `maxModelRequests`. `None` when the attempt froze no budget.
+        frozen_cap: Option<u64>,
+        /// The mission is cancelling, pausing, paused, or terminal
+        /// ([`crate::budget::opens_without_work`]). This open exists to stop
+        /// or release the bridge, or to ask Pi about unacknowledged commands.
+        no_work: bool,
+    },
+}
+
+/// Construction site for the host splice. The splice counts connections and
+/// refuses past `allowance`. This function only chooses that number.
 ///
-/// `d1b-splice-timeout-connection-cap` merges first and changes
-/// `ModelProxy::start` to `start(endpoint, allowance: u32)`. That PR passes
-/// `egress::UNWIRED_CONNECTION_ALLOWANCE` (40) and labels the record
-/// `"scope":"generation"`. The proxy counts a connection once the upstream
-/// dial succeeds, and sets `exhausted()` past the allowance.
+/// A mission open gets the frozen per-mission cap minus every connection
+/// earlier generations recorded, saturating at 0. It gets 0 with no frozen
+/// budget, with an earlier count that is unknown, and when the open sends no
+/// work. Old ledgers keep cancel and get no model egress.
 ///
-/// TODO(d1b-splice-timeout-connection-cap): when #229 is on main, this
-/// interim call is `ModelProxy::start(endpoint, egress::UNWIRED_CONNECTION_ALLOWANCE)`.
-/// Scope is a constructor input; pass `"mission"`. Wiring that replaces the
-/// constant, due before GA:
-/// allowance = frozen cap minus every recorded connection across prior
-/// generations, saturating at 0. `u64` to `u32` via `try_from`, and 0 on
-/// overflow. Persist each generation's final `modelEgress` durably before the
-/// next generation opens. `current.json` and the `pi_host_sessions` row are
-/// overwritten, so they are not that record. Fail closed at allowance 0, not
-/// 40, when a prior generation had egress but no recorded count, and when the
-/// mission has no frozen budget. Old ledgers keep cancel and get no new model
-/// egress. After wiring, `UNWIRED_CONNECTION_ALLOWANCE` has zero uses. Freeze
-/// `maxRetries` 0. Endpoint missions already open the harness with
-/// `retry: { enabled: false, maxRetries: 0 }` and `stream.maxRetries: 0`, and
-/// freeze `modelHarness`. pi-durable 1.4.0 treats `restartLimit` below 1 as
-/// the default 5 (`agent.ts` `restartLimit`), so it is not set. Retries off
-/// is what stops a cut-off model request from being sent again.
-/// No-endpoint missions keep every default. The product wait does not treat
-/// an unanswered or failed run as complete. Do not edit `egress.rs`.
+/// A conformance open has no ledger, and its fixtures need a connection in
+/// every generation. It keeps the one use of
+/// `egress::UNWIRED_CONNECTION_ALLOWANCE`.
 fn start_model_proxy(
     endpoint: &egress::ModelEndpoint,
-    model_request_cap: u64,
+    limit: &ModelEgress,
+    history: crate::budget::EgressHistory,
 ) -> Result<egress::ModelProxy> {
-    // Held until the allowance is wired. #229's interim arguments, unchanged.
-    let _frozen_per_mission_cap = model_request_cap;
-    egress::ModelProxy::start(endpoint, egress::UNWIRED_CONNECTION_ALLOWANCE, "generation")
+    match limit {
+        ModelEgress::Conformance => {
+            egress::ModelProxy::start(endpoint, egress::UNWIRED_CONNECTION_ALLOWANCE, "generation")
+        }
+        ModelEgress::Mission {
+            frozen_cap,
+            no_work,
+        } => egress::ModelProxy::start(
+            endpoint,
+            crate::budget::model_connection_allowance(*frozen_cap, history, *no_work),
+            "mission",
+        ),
+    }
 }
 
 impl ConfinedPiSession {
@@ -148,7 +161,7 @@ impl ConfinedPiSession {
             cfg!(test),
             OpenLimits {
                 wall: BRIDGE_WALL,
-                model_request_cap: crate::budget::MAX_MODEL_REQUESTS,
+                model_egress: ModelEgress::Conformance,
             },
         )
     }
@@ -250,8 +263,15 @@ impl ConfinedPiSession {
         }
         retention::recover(&control, &cgroup_root, &binding, previous.as_ref())?;
         state.inspect_state(require_existing)?;
+        // Connections the earlier generations of this attempt recorded. Read
+        // from the record this open is about to replace.
+        let egress_history = crate::budget::EgressHistory::fold(previous.as_ref());
         let proxy = match &config.model_endpoint {
-            Some(endpoint) => Some(start_model_proxy(endpoint, limits.model_request_cap)?),
+            Some(endpoint) => Some(start_model_proxy(
+                endpoint,
+                &limits.model_egress,
+                egress_history,
+            )?),
             None => None,
         };
         let argv = policy::argv(
@@ -265,6 +285,15 @@ impl ConfinedPiSession {
         let mut record = json!({"version":1,"identity":identity(&binding),"generation":binding.generation,
             "configuration":installed,"phase":"prepared","recovered":recovered,"requiresExisting":require_existing,
             "cgroup":{"path":leaf.path,"dev":leaf.dev,"ino":leaf.ino,"boot":leaf.boot_id}});
+        let splice_closed_to_work = proxy.is_some()
+            && matches!(
+                limits.model_egress,
+                ModelEgress::Mission { no_work: true, .. }
+            );
+        // The running total goes into the first write of the new record, so
+        // replacing the old record cannot drop it. `splice` marks that this
+        // generation owes a `modelEgress` count of its own.
+        record["modelEgressHistory"] = egress_history.record(proxy.is_some());
         if let Some(proxy) = &proxy {
             // Host path of the model-proxy directory. `stop` drops the proxy
             // and removes this directory. The field stays on the lifecycle
@@ -337,7 +366,7 @@ impl ConfinedPiSession {
             stopped: false,
             opened_at: Instant::now(),
             wall_exhausted,
-            model_request_cap: limits.model_request_cap,
+            splice_closed_to_work,
         };
         session.bridge.hello()?;
         let opened = session.bridge.call(
@@ -369,13 +398,21 @@ impl ConfinedPiSession {
         self.wall_exhausted.load(Ordering::SeqCst)
     }
 
-    /// Frozen per-mission model-request cap for this generation.
-    ///
-    /// Owner: "40 requests is the frozen per-mission cap".
-    /// [`start_model_proxy`] holds it until `d1b-splice-timeout-connection-cap`
-    /// passes the remaining mission allowance into `ModelProxy::start`.
-    pub fn model_request_cap(&self) -> u64 {
-        self.model_request_cap
+    /// This bridge was opened while the mission was sending no work, so its
+    /// model splice accepts no connection. Work sent on it would be refused
+    /// at the splice, and that refusal would read as budget exhaustion. A
+    /// bridge with no splice has no model egress to budget and is not this.
+    pub fn splice_closed_to_work(&self) -> bool {
+        self.splice_closed_to_work
+    }
+
+    /// The splice refused a connection at its allowance. Read from the live
+    /// splice, and from the recorded count once `stop` has taken it.
+    pub fn model_egress_exhausted(&self) -> bool {
+        self.proxy
+            .as_ref()
+            .is_some_and(egress::ModelProxy::exhausted)
+            || crate::budget::model_egress_exhausted(&self.record)
     }
 
     /// A protocol abort receipt is not a bridge termination proof. `stop` owns
@@ -440,7 +477,9 @@ impl ConfinedPiSession {
             let _ = watchdog.join();
         }
         self.bridge.terminate();
-        self.proxy.take();
+        if let Some(proxy) = self.proxy.take() {
+            self.record["modelEgress"] = proxy.finish();
+        }
         self.record["phase"] = json!("uncertain");
         self.record["termination"] = json!({
             "proven": false,
@@ -484,10 +523,15 @@ impl ConfinedPiSession {
         // Drop the proxy only after the bridge is dead so an in-flight splice
         // is not the thing that decides termination. `finish` joins the
         // accept thread before reading the counts, so a connection still in
-        // the poll cannot be missed. #218 raises `detect_uncertainty` from
-        // `reason`.
+        // the poll cannot be missed. The host raises `detect_uncertainty`
+        // from `reason`.
         if let Some(proxy) = self.proxy.take() {
             self.record["modelEgress"] = proxy.finish();
+            // Put the count on disk before the proof starts. The proof can
+            // take seconds and can fail, and the next open needs the count
+            // either way. A failed write here must not skip the kill below;
+            // the write after the proof stores the same count again.
+            let _ = self.control.write("current.json", &self.record);
         }
         let proof = cgroup::rekill_and_prove(&self.leaf, Duration::from_secs(5))?;
         self.record["phase"] = json!(if proof.proven { "stopped" } else { "uncertain" });

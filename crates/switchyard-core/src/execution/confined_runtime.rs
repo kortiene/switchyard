@@ -58,6 +58,20 @@ impl ConfinedRuntime {
         self.allow_test_fixtures
     }
 
+    /// `true` for the composed S3 acceptance replay.
+    ///
+    /// That fixture answers from a faux provider. With an endpoint, its model
+    /// socket carries one connection per generation, from the acceptance
+    /// probe, and the accepted scenario needs that connection in the
+    /// generation reopened after SIGKILL too. A mission allowance is 0 there,
+    /// so this fixture keeps #229's per-generation allowance. Every other
+    /// fixture gets the mission allowance. The CLI never opens this fixture
+    /// with an endpoint: an endpoint selects `product`, and the fixture
+    /// override is refused next to one.
+    pub(crate) fn conformance_egress(&self) -> bool {
+        self.fixture == "s3-acceptance"
+    }
+
     pub(crate) fn open_bindings(&self) -> Vec<RuntimeBinding> {
         self.sessions
             .values()
@@ -159,6 +173,8 @@ mod tests {
             } else {
                 ConfinedRuntime::new(config.clone(), fixture).unwrap()
             };
+            // Only the composed replay keeps the per-generation allowance.
+            assert_eq!(runtime.conformance_egress(), fixture == "s3-acceptance");
             assert!(runtime.sessions.is_empty());
             assert!(runtime.config.model_endpoint.is_none());
             let saved = runtime.configuration();
@@ -175,6 +191,23 @@ mod tests {
                     .is_some_and(|digest| digest.starts_with("sha256:")),
                 "{saved}"
             );
+        }
+        for mission in [
+            "product",
+            "answer",
+            "tools",
+            "file-write",
+            "process-fast",
+            "process-hold",
+            "process-cancel",
+            "ignore-abort",
+        ] {
+            let runtime = ConfinedRuntime::new(config.clone(), mission).unwrap();
+            assert!(!runtime.conformance_egress(), "{mission}");
+        }
+        for harness in ["slow-stream", "write-then-hold"] {
+            let runtime = ConfinedRuntime::new_for_harness(config.clone(), harness).unwrap();
+            assert!(!runtime.conformance_egress(), "{harness}");
         }
         for forbidden in ["live", "https://model.example/v1", "../repo/extension"] {
             assert!(ConfinedRuntime::new(config.clone(), forbidden).is_err());

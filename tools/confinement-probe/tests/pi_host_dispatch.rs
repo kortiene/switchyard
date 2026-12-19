@@ -18,6 +18,8 @@ use switchyard_core::{
 mod budget_cancel;
 #[path = "pi_host_dispatch/composed.rs"]
 mod composed;
+#[path = "pi_host_dispatch/egress_allowance.rs"]
+mod egress_allowance;
 #[path = "pi_host_dispatch/held_tool.rs"]
 mod held_tool;
 #[path = "pi_host_dispatch/repair_after_settle.rs"]

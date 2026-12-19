@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::*;
-use crate::execution::confined_pi::BRIDGE_WALL;
+use crate::execution::confined_pi::{BRIDGE_WALL, ModelEgress, OpenLimits};
 use crate::execution::confined_runtime::ConfinedRuntime;
 use crate::execution::pi_runtime::{mapped, receipt_from_row};
 use crate::linux_execution::MAX_DEADLINE_MS;
@@ -202,7 +202,28 @@ impl Host {
                 .and_then(|budgets| budgets.bridge_wall)
                 .unwrap_or(BRIDGE_WALL)
         };
-        let model_request_cap = crate::budget::MAX_MODEL_REQUESTS;
+        // Model-splice allowance. The freeze is the gate here too: no frozen
+        // cap is allowance 0, not the old 40. A mission that is cancelling,
+        // pausing, paused, or terminal sends no work. A bridge opened then
+        // exists to stop or release it, or to ask Pi about unacknowledged
+        // commands (`close_confined_work`). It gets 0 and does not parse
+        // budgets. The session subtracts what earlier generations recorded.
+        let no_work = crate::budget::opens_without_work(mission.phase);
+        let model_egress = if self.confined_mut()?.conformance_egress() {
+            ModelEgress::Conformance
+        } else {
+            ModelEgress::Mission {
+                frozen_cap: if no_work {
+                    None
+                } else {
+                    self.frozen_budgets(mission_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|budgets| budgets.max_model_requests)
+                },
+                no_work,
+            }
+        };
         let digest = self.confined_mut()?.runtime_digest.clone();
         let runtime = self.confined_mut()?;
         let test_fixtures = runtime.allow_test_fixtures();
@@ -213,10 +234,7 @@ impl Host {
             initialized,
             Some(&digest),
             test_fixtures,
-            crate::execution::confined_pi::OpenLimits {
-                wall,
-                model_request_cap,
-            },
+            OpenLimits { wall, model_egress },
         );
         let session = match opened {
             Ok(session) => session,
@@ -383,6 +401,7 @@ impl Host {
             }
         });
         let wall_hit = session.wall_exhausted();
+        let egress_exhausted = session.model_egress_exhausted();
         let mut lifecycle = session.lifecycle();
         self.stamp_attempt_clock(&mut lifecycle);
         self.confined_mut()?
@@ -427,6 +446,13 @@ impl Host {
                 self.uncertainty(&mission, AttentionReason::ExecutionUncertain)?;
             }
         }
+        if egress_exhausted {
+            // The splice refused a connection at the frozen allowance. Every
+            // bridge call lands here, the foreground poll included. This is
+            // `detect_uncertainty` only. It writes nothing once the mission
+            // is in `needs_attention`, stopping, or terminal.
+            self.exhaust_runtime_budget(&binding.mission_id)?;
+        }
         result
     }
 
@@ -465,7 +491,8 @@ impl Host {
     }
 
     /// Bridge wall, attempt wall, and bridge CPU from the freeze. The frozen
-    /// 40 is not counted here; the splice allowance enforces that cap.
+    /// 40 is not counted here. The splice allowance enforces that cap, and
+    /// [`Self::confined_call`] raises its exhaustion.
     fn enforce_observed(&mut self, binding: &RuntimeBinding) -> Result<()> {
         let (bridge, verifier) = self.attempt_clock.components();
         let (generation, cpu, wall_hit) = self.confined_generation_usage(&binding.session_id);
@@ -620,6 +647,8 @@ impl Host {
     /// `rekill_and_prove`), `reconcile_execution`, then `ops_blocked`. Only a
     /// proven empty bridge with reconciled effects admits
     /// `RequestVerification{quiescent:true}` through [`Host::admit_host_fact`].
+    /// A bridge whose splice refused a connection at the frozen allowance
+    /// admits `detect_uncertainty` / `runtime_budget_exhausted` instead.
     pub(super) fn settle_confined_under_proof(
         &mut self,
         request: AdmitRequest,
@@ -652,6 +681,13 @@ impl Host {
         }
         let proof = self.abort_stop_and_prove(&binding)?;
         self.reconcile_execution(&mission.id)?;
+        // `stop` has written the final connection count. A connection the
+        // splice refused at the frozen allowance is budget exhaustion. It is
+        // recorded as `detect_uncertainty` and verification is not admitted.
+        if self.confined_egress_exhausted(&binding.session_id) {
+            self.exhaust_runtime_budget(&mission.id)?;
+            return Err(Error::RuntimeBudgetExhausted);
+        }
         let current = self.store.load_mission(&mission.id)?;
         if current.phase != Phase::Implementing {
             return Err(Error::SettleNotProven);
@@ -666,6 +702,24 @@ impl Host {
             &current,
             CommandBody::RequestVerification { quiescent: true },
         )
+    }
+
+    /// The model splice of this session refused a connection at its
+    /// allowance. A session that is not in the map has nothing to report.
+    fn confined_egress_exhausted(&mut self, session_id: &str) -> bool {
+        self.confined_mut()
+            .ok()
+            .and_then(|runtime| runtime.sessions.get(session_id))
+            .is_some_and(ConfinedPiSession::model_egress_exhausted)
+    }
+
+    /// The live bridge of this session has a model splice opened with
+    /// allowance 0 because the mission was sending no work.
+    fn splice_closed_to_work(&mut self, session_id: &str) -> bool {
+        self.confined_mut()
+            .ok()
+            .and_then(|runtime| runtime.sessions.get(session_id))
+            .is_some_and(ConfinedPiSession::splice_closed_to_work)
     }
 
     fn settle_blocked(&self, mission_id: &str) -> Result<bool> {
@@ -813,7 +867,8 @@ impl Host {
 
     /// Abort, then `stop`. `stop` drops the model proxy after the bridge dies
     /// and runs `rekill_and_prove`. A retry calls `reprove` so an unproven
-    /// leaf is proved again. This does not record `needs_attention`.
+    /// leaf is proved again. This does not record `needs_attention`. The
+    /// attempt clock is stamped on the stored lifecycle.
     fn abort_stop_and_prove(&mut self, binding: &RuntimeBinding) -> Result<Value> {
         let session_id = binding.session_id.clone();
         let mut session = self
@@ -837,6 +892,8 @@ impl Host {
                 &mut |_| PiEffectOutcome::Rejected,
             );
         }
+        // Fold bridge-alive time before the bridge goes down.
+        self.note_bridge_down();
         // A retry on a stopped or uncertain bridge must prove again. `stop`
         // would return the recorded proof and would not re-read the leaf.
         let proof = if phase == "stopped" || phase == "uncertain" {
@@ -859,7 +916,8 @@ impl Host {
                 },
             }
         };
-        let lifecycle = session.lifecycle();
+        let mut lifecycle = session.lifecycle();
+        self.stamp_attempt_clock(&mut lifecycle);
         let observation = match self.store.pi_host_view(&binding.attempt_id) {
             Ok(view) => view
                 .map(|view| view["observation"].clone())
@@ -925,6 +983,15 @@ impl Host {
                 return Err(Error::RepairAfterSettle);
             }
             self.supersede_work_observed_absent(&binding)?;
+            return Ok(count);
+        }
+        if self.splice_closed_to_work(&binding.session_id) {
+            // This bridge was opened while the mission was paused, and the
+            // mission was resumed in the same owner generation. Its model
+            // splice accepts no connection, so work sent here would be
+            // refused at the splice and read as budget exhaustion. The work
+            // stays pending. The next owner generation opens with the frozen
+            // allowance and sends it.
             return Ok(count);
         }
         self.confined_history(&mission)?;
@@ -1171,21 +1238,18 @@ impl Host {
         // Fold bridge-alive time before `stop`. Proof stays `stop` then
         // `rekill_and_prove`, then reconcile and the ops_blocked check.
         self.note_bridge_down();
-        let proof = self
+        let stopped = self
             .confined_mut()?
             .sessions
             .get_mut(&binding.session_id)
             .ok_or(Error::NotFound)?
-            .stop()?;
-        // TODO(d1b-splice-timeout-connection-cap): after #229 is on main, if
-        // `modelEgress` says the proxy was exhausted, call
-        // `exhaust_runtime_budget`. Do not admit `request_verification`.
-        // The allowance is the frozen cap minus recorded connections across
-        // prior generations, saturating at 0 (`try_from`, 0 on overflow).
-        // No frozen budget, or a prior generation with egress and no recorded
-        // count, is allowance 0. Persist that generation's `modelEgress`
-        // before the next open. Endpoint missions already freeze `modelHarness`
-        // and open with retries off. `restartLimit` is not set. No second counter.
+            .stop();
+        // Store the lifecycle before the proof result is read. `stop` writes
+        // this generation's connection count into it whether or not the leaf
+        // was proved empty, and an unproven stop returns an error. The
+        // session record already has the count; this keeps the host row the
+        // same. A refused connection is not raised here: the mission is
+        // already pausing or cancelling, and that stop is the way out.
         let mut lifecycle = self
             .confined_mut()?
             .sessions
@@ -1199,6 +1263,7 @@ impl Host {
             &lifecycle,
             &Value::Null,
         )?;
+        let proof = stopped?;
         self.reconcile_execution(mission_id)?;
         if proof["proven"] == true && !self.store.ops_blocked(mission_id)? {
             if interrupted {

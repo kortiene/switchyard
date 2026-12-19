@@ -335,7 +335,7 @@ fn confined_pi_mismatched_runtime_digest_is_refused_before_recovery() {
         false,
         super::OpenLimits {
             wall: super::BRIDGE_WALL,
-            model_request_cap: crate::budget::MAX_MODEL_REQUESTS,
+            model_egress: super::ModelEgress::Conformance,
         },
     ) {
         Ok(_) => panic!("a mismatched runtime digest must be refused"),

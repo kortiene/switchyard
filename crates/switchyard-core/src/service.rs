@@ -1695,25 +1695,28 @@ impl Host {
             _ => return Ok(()),
         };
         self.note_bridge_down();
-        if let Err(error) = session.stop() {
-            if let RuntimeAdapter::Confined(runtime) = &mut self.runtime {
-                runtime.sessions.insert(binding.session_id.clone(), session);
-            }
-            return Err(error);
-        }
+        let stopped = session.stop();
+        // Store the lifecycle whether or not the stop was proven. `stop`
+        // writes this generation's model connection count into it either way.
         let mut lifecycle = session.lifecycle();
         self.stamp_attempt_clock(&mut lifecycle);
-        let observation = self
+        let saved = self
             .store
-            .pi_host_view(&binding.attempt_id)?
-            .map(|view| view["observation"].clone())
-            .unwrap_or(Value::Null);
-        if let Err(error) = self.store.save_pi_host(
-            &binding.attempt_id,
-            binding.generation,
-            &lifecycle,
-            &observation,
-        ) {
+            .pi_host_view(&binding.attempt_id)
+            .and_then(|view| {
+                let observation = view
+                    .map(|view| view["observation"].clone())
+                    .unwrap_or(Value::Null);
+                self.store.save_pi_host(
+                    &binding.attempt_id,
+                    binding.generation,
+                    &lifecycle,
+                    &observation,
+                )
+            });
+        // The stop error is reported first. On either error the session goes
+        // back into the map.
+        if let Err(error) = stopped.and(saved) {
             if let RuntimeAdapter::Confined(runtime) = &mut self.runtime {
                 runtime.sessions.insert(binding.session_id.clone(), session);
             }
