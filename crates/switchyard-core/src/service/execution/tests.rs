@@ -1852,7 +1852,6 @@ fn simulated_no_row_error_is_transient(error: &Error) -> bool {
         | Error::PlanRevisionLimitReached { .. }
         | Error::RuntimeBudgetExhausted
         | Error::RepairAfterSettle
-        | Error::SettleNotProven
         | Error::SuccessorSourceNotTerminal
         | Error::SuccessorExists { .. }
         | Error::SourceChangedDuringCreate

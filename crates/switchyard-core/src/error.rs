@@ -239,7 +239,6 @@ impl Error {
             Self::PlanRevisionLimitReached { .. } => "plan_revision_limit_reached",
             Self::RuntimeBudgetExhausted => "runtime_budget_exhausted",
             Self::RepairAfterSettle => "repair_after_settle",
-            Self::SettleNotProven => "settle_not_proven",
             Self::SuccessorSourceNotTerminal => "successor_source_not_terminal",
             Self::SuccessorExists { .. } => "successor_exists",
             Self::SourceChangedDuringCreate => "source_changed_during_create",
