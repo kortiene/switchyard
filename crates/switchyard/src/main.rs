@@ -682,10 +682,13 @@ fn confined_fixture(default: &'static str) -> switchyard_core::Result<String> {
 /// The override names a faux-provider fixture. `product` is the one fixture
 /// that talks to the model socket, so the override never replaces it and is
 /// never dropped silently: the two together are refused.
-#[cfg(all(
-    feature = "pi-contract",
-    feature = "linux-execution",
-    target_os = "linux"
+#[cfg(any(
+    test,
+    all(
+        feature = "pi-contract",
+        feature = "linux-execution",
+        target_os = "linux"
+    )
 ))]
 fn choose_confined_fixture(
     default: &'static str,
@@ -1350,6 +1353,41 @@ mod operator_stop_tests {
             None => unsafe { std::env::remove_var("SWITCHYARD_CONFINED_FIXTURE") },
         }
         assert!(error.to_string().contains("not a CLI fixture"), "{error}");
+    }
+
+    #[test]
+    fn confined_fixture_follows_the_flags_when_no_override_is_set() {
+        assert_eq!(
+            super::choose_confined_fixture("s3-acceptance", None).unwrap(),
+            "s3-acceptance"
+        );
+        assert_eq!(
+            super::choose_confined_fixture("product", None).unwrap(),
+            "product"
+        );
+    }
+
+    #[test]
+    fn confined_fixture_override_applies_only_without_a_model_endpoint() {
+        assert_eq!(
+            super::choose_confined_fixture("s3-acceptance", Some("process-hold")).unwrap(),
+            "process-hold"
+        );
+        // `product` is not an override. It is selected by `--model-endpoint`.
+        let error = super::choose_confined_fixture("s3-acceptance", Some("product")).unwrap_err();
+        assert!(error.to_string().contains("not a CLI fixture"), "{error}");
+        // An endpoint mission refuses every override, including the two
+        // values that would otherwise be accepted or would name `product`.
+        for value in ["process-hold", "s3-acceptance", "product", "not-a-fixture"] {
+            let error = super::choose_confined_fixture("product", Some(value)).unwrap_err();
+            assert_eq!(error.category(), "guard_failed", "{value}: {error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("cannot be combined with --model-endpoint"),
+                "{value}: {error}"
+            );
+        }
     }
 
     #[test]
