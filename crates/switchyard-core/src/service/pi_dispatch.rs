@@ -338,9 +338,12 @@ impl Host {
 
     fn check_confined_history(&mut self, mission: &MissionRecord) -> Result<()> {
         let binding = self.binding(mission);
-        for command in self
-            .store
-            .list_commands(&mission.id)?
+        let commands = self.store.list_commands(&mission.id)?;
+        // Acknowledged briefs are rebuilt from the plan the approval recorded.
+        // A later change to the stored plan must not fail this check, which
+        // also runs before an abort is sent.
+        let recorded = crate::freeze::with_recorded_plan(mission, &commands);
+        for command in commands
             .iter()
             .filter(|c| c.state == CommandState::Acknowledged && c.kind.is_runtime_bound())
         {
@@ -348,7 +351,7 @@ impl Host {
                 serde_json::from_str(&command.payload_canonical).map_err(Error::storage)?;
             let request = super::attach_work_brief(
                 true,
-                mission,
+                &recorded,
                 &payload,
                 RuntimeRequest {
                     binding: binding.clone(),
@@ -491,7 +494,11 @@ impl Host {
             {
                 let payload =
                     serde_json::from_str(&command.payload_canonical).map_err(Error::storage)?;
-                let current = self.store.load_mission(mission_id)?;
+                // The replay must carry the bytes Pi acknowledged.
+                let current = crate::freeze::with_recorded_plan(
+                    &self.store.load_mission(mission_id)?,
+                    &commands,
+                );
                 let request = super::attach_work_brief(
                     true,
                     &current,

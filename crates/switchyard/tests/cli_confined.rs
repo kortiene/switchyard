@@ -9,7 +9,7 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -475,60 +475,158 @@ fn sse_reply() -> Vec<u8> {
     bytes
 }
 
-#[test]
-fn product_fixture_sends_the_work_brief_and_cancel_returns_while_the_stub_holds() {
-    for key in [
-        "SWITCHYARD_PI_RUNTIME",
-        "SWITCHYARD_BWRAP",
-        "SWITCHYARD_CGROUP_ROOT",
-        "SWITCHYARD_PI_NODE",
-        "SWITCHYARD_BRIDGE_LAUNCHER",
-        "SWITCHYARD_BRIDGE_POLICY",
-        "SWITCHYARD_EXECUTION_HELPER",
-    ] {
-        require_env(key);
-    }
-    let secret = "sk-real-key-must-not-appear";
-    // SAFETY: test-only sentinel. Rust 1.99 makes env mutation unsafe because
-    // it races other threads. execution-confinement runs this suite on one thread.
-    unsafe {
-        std::env::set_var("OPENAI_API_KEY", secret);
-    }
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let endpoint = format!("http://127.0.0.1:{port}/v1");
-    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
-    let stop = Arc::new(AtomicBool::new(false));
-    let server_seen = Arc::clone(&seen);
-    let server_stop = Arc::clone(&stop);
-    listener.set_nonblocking(true).unwrap();
-    let server = std::thread::spawn(move || {
-        while !server_stop.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let raw = read_http_request(&mut stream).unwrap_or_default();
-                    let text = String::from_utf8_lossy(&raw).into_owned();
-                    let hold = text.contains("switchyard.work-brief.v1");
-                    server_seen.lock().unwrap().push(text);
-                    if hold {
-                        // Longer than the cancel bound, so a cancel that waits
-                        // for this body fails the bound instead of the job.
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-                        let mut byte = [0_u8; 1];
-                        let _ = stream.read(&mut byte);
-                    } else {
-                        let _ = stream.write_all(&sse_reply());
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => break,
-            }
-        }
-    });
+const CONFINED_ENV: [&str; 7] = [
+    "SWITCHYARD_PI_RUNTIME",
+    "SWITCHYARD_BWRAP",
+    "SWITCHYARD_CGROUP_ROOT",
+    "SWITCHYARD_PI_NODE",
+    "SWITCHYARD_BRIDGE_LAUNCHER",
+    "SWITCHYARD_BRIDGE_POLICY",
+    "SWITCHYARD_EXECUTION_HELPER",
+];
 
+/// Longest a brief request stays parked. Longer than every wait in these
+/// tests, so a hold ends early only when the test releases it.
+const STUB_HOLD: Duration = Duration::from_secs(120);
+
+/// What the stub does with a request that carries the work brief.
+#[derive(Clone, Copy)]
+enum BriefReply {
+    /// Keep the socket open and unanswered until [`ModelStub::finish`].
+    Hold,
+    /// Close the socket without a response, as a failed provider would.
+    Close,
+}
+
+/// Local model stub on a loopback port. A request that carries the work brief
+/// never gets a response: [`BriefReply`] says whether its socket is held open
+/// or closed. Every other request gets one SSE reply.
+struct ModelStub {
+    endpoint: String,
+    seen: Arc<Mutex<Vec<String>>>,
+    /// True from before a brief request is published in `seen` until its
+    /// socket has been dropped.
+    holding: Arc<AtomicBool>,
+    release: mpsc::Sender<()>,
+    stop: Arc<AtomicBool>,
+    server: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ModelStub {
+    fn start(reply: BriefReply) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let holding = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (release, released) = mpsc::channel::<()>();
+        let server_seen = Arc::clone(&seen);
+        let server_holding = Arc::clone(&holding);
+        let server_stop = Arc::clone(&stop);
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            while !server_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let raw = read_http_request(&mut stream).unwrap_or_default();
+                        let text = String::from_utf8_lossy(&raw).into_owned();
+                        let brief = text.contains("switchyard.work-brief.v1");
+                        let hold = brief && matches!(reply, BriefReply::Hold);
+                        if hold {
+                            // Before the request is published, so a test that
+                            // has seen the brief also sees the hold.
+                            server_holding.store(true, Ordering::SeqCst);
+                        }
+                        server_seen.lock().unwrap().push(text);
+                        if hold {
+                            // The child half-closes after the request body and
+                            // the model proxy forwards that, so a read here
+                            // returns end-of-stream at once and holds nothing.
+                            // Park on the channel with the socket open and
+                            // unanswered instead.
+                            let _ = released.recv_timeout(STUB_HOLD);
+                            drop(stream);
+                            server_holding.store(false, Ordering::SeqCst);
+                        } else if !brief {
+                            let _ = stream.write_all(&sse_reply());
+                        }
+                        // `BriefReply::Close` drops the socket here, unanswered.
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            endpoint: format!("http://127.0.0.1:{port}/v1"),
+            seen,
+            holding,
+            release,
+            stop,
+            server: Some(server),
+        }
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    /// The stub still owns the brief request's socket and has sent nothing on it.
+    fn holding(&self) -> bool {
+        self.holding.load(Ordering::SeqCst)
+    }
+
+    /// Wait for the request that carries the work brief.
+    fn brief_request(&self) -> String {
+        let started = Instant::now();
+        loop {
+            let hit = self
+                .requests()
+                .into_iter()
+                .find(|raw| raw.contains("switchyard.work-brief.v1"));
+            if let Some(hit) = hit {
+                return hit;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "approve_plan did not reach the stub"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Release a held socket, stop accepting, and join the server thread.
+    fn finish(mut self) {
+        let _ = self.release.send(());
+        self.stop.store(true, Ordering::Relaxed);
+        self.server.take().unwrap().join().unwrap();
+    }
+}
+
+impl Drop for ModelStub {
+    fn drop(&mut self) {
+        // A failed assertion must not leave the accept loop running.
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A product mission at `awaiting_plan_approval` through the operator path.
+struct ProductMission {
+    _tmp: tempfile::TempDir,
+    db: std::path::PathBuf,
+    mission: String,
+    attempt: String,
+    digest: String,
+    brief: String,
+}
+
+/// `mission create --plan-source operator`, `start_planning`, then
+/// `mission plan --file`. None of them calls the model.
+fn product_mission(stub: &ModelStub) -> ProductMission {
+    let endpoint = stub.endpoint.as_str();
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     let db = tmp.path().join("mission.sqlite");
@@ -540,7 +638,7 @@ fn product_fixture_sends_the_work_brief_and_cancel_returns_while_the_stub_holds(
         "--runtime",
         "confined-pi",
         "--model-endpoint",
-        &endpoint,
+        endpoint,
         "--plan-source",
         "operator",
         "--db",
@@ -570,7 +668,7 @@ fn product_fixture_sends_the_work_brief_and_cancel_returns_while_the_stub_holds(
         "--runtime",
         "confined-pi",
         "--model-endpoint",
-        &endpoint,
+        endpoint,
         "--db",
         db_arg,
         "--mission",
@@ -586,9 +684,9 @@ fn product_fixture_sends_the_work_brief_and_cancel_returns_while_the_stub_holds(
     assert_eq!(planned["commandState"], "reconciled", "{planned}");
     assert_eq!(planned["dispatched"], false, "{planned}");
     assert!(
-        seen.lock().unwrap().is_empty(),
+        stub.requests().is_empty(),
         "operator start_planning enqueues no model turn: {:?}",
-        seen.lock().unwrap()
+        stub.requests()
     );
     let plan = "fixture plan\n";
     let plan_path = tmp.path().join("plan.txt");
@@ -599,7 +697,7 @@ fn product_fixture_sends_the_work_brief_and_cancel_returns_while_the_stub_holds(
         "--runtime",
         "confined-pi",
         "--model-endpoint",
-        &endpoint,
+        endpoint,
         "--db",
         db_arg,
         "--mission",
@@ -616,18 +714,30 @@ fn product_fixture_sends_the_work_brief_and_cancel_returns_while_the_stub_holds(
     let brief = switchyard_core::work_brief(&frozen, plan, &digest, None).unwrap();
     assert_eq!(filed["mission"]["planDigest"], digest, "{filed}");
     assert!(
-        seen.lock().unwrap().is_empty(),
+        stub.requests().is_empty(),
         "plan --file does not call the model: {:?}",
-        seen.lock().unwrap()
+        stub.requests()
     );
+    ProductMission {
+        _tmp: tmp,
+        db,
+        mission,
+        attempt,
+        digest,
+        brief,
+    }
+}
 
+/// In-process confined host on the `product` fixture, so a test can time a
+/// cancel while the stub in the same process holds the model response.
+fn product_host(db: &Path, endpoint: &str) -> switchyard_core::Host {
     let bridge = {
         let name = db.file_name().unwrap().to_str().unwrap();
         std::fs::canonicalize(db.parent().unwrap().join(format!("{name}.pi-bridge"))).unwrap()
     };
-    let model = switchyard_core::ModelEndpoint::parse(&endpoint).unwrap();
-    let mut host = switchyard_core::Host::open_confined_pi(
-        Path::new(db_arg),
+    let model = switchyard_core::ModelEndpoint::parse(endpoint).unwrap();
+    switchyard_core::Host::open_confined_pi(
+        db,
         switchyard_core::ConfinedPiConfig {
             root: bridge,
             cgroup_root: require_env("SWITCHYARD_CGROUP_ROOT").into(),
@@ -648,38 +758,57 @@ fn product_fixture_sends_the_work_brief_and_cancel_returns_while_the_stub_holds(
         },
         "product",
     )
-    .unwrap();
-    let expected_revision = host.snapshot(&mission).unwrap().revision;
+    .unwrap()
+}
+
+fn admit(host: &mut switchyard_core::Host, mission: &str, body: switchyard_core::CommandBody) {
+    let expected_revision = host.snapshot(mission).unwrap().revision;
     host.admit(switchyard_core::AdmitRequest {
         command_id: None,
-        mission_id: mission.clone(),
+        mission_id: mission.to_string(),
         attempt_id: None,
         expected_revision,
         actor: "operator".into(),
         origin: switchyard_core::CommandOrigin::Operator,
-        body: switchyard_core::CommandBody::ApprovePlan {
-            plan_digest: digest,
-        },
+        body,
     })
     .unwrap();
-    host.dispatch_pending(&mission).unwrap();
-    let started_wait = Instant::now();
-    let request = loop {
-        let hit = seen
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|raw| raw.contains("switchyard.work-brief.v1"))
-            .cloned();
-        if let Some(hit) = hit {
-            break hit;
-        }
-        assert!(
-            started_wait.elapsed() < Duration::from_secs(20),
-            "approve_plan did not reach the stub"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    };
+}
+
+fn command_state(host: &switchyard_core::Host, mission: &str, kind: &str) -> String {
+    let snapshot = host.snapshot(mission).unwrap();
+    let command = snapshot
+        .commands
+        .iter()
+        .find(|command| command.kind == kind)
+        .unwrap_or_else(|| panic!("no {kind} command"));
+    command.state.clone()
+}
+
+#[test]
+fn product_fixture_sends_the_work_brief_and_cancel_returns_while_the_stub_holds() {
+    for key in CONFINED_ENV {
+        require_env(key);
+    }
+    let secret = "sk-real-key-must-not-appear";
+    // SAFETY: test-only sentinel. Rust 1.99 makes env mutation unsafe because
+    // it races other threads. execution-confinement runs this suite on one thread.
+    unsafe {
+        std::env::set_var("OPENAI_API_KEY", secret);
+    }
+    let stub = ModelStub::start(BriefReply::Hold);
+    let product = product_mission(&stub);
+    let mission = product.mission.as_str();
+    let mut host = product_host(&product.db, &stub.endpoint);
+    admit(
+        &mut host,
+        mission,
+        switchyard_core::CommandBody::ApprovePlan {
+            plan_digest: product.digest.clone(),
+        },
+    );
+    host.dispatch_pending(mission).unwrap();
+    let request = stub.brief_request();
     assert!(
         request.starts_with("POST /v1/chat/completions "),
         "{request}"
@@ -704,29 +833,80 @@ fn product_fixture_sends_the_work_brief_and_cancel_returns_while_the_stub_holds(
         .filter_map(|message| message["content"].as_str())
         .find(|content| content.contains("switchyard.work-brief.v1"))
         .unwrap_or("");
-    assert_eq!(content, brief);
+    assert_eq!(content, product.brief);
 
-    let started = Instant::now();
-    host.admit(switchyard_core::AdmitRequest {
-        command_id: None,
-        mission_id: mission.clone(),
-        attempt_id: None,
-        expected_revision: host.snapshot(&mission).unwrap().revision,
-        actor: "operator".into(),
-        origin: switchyard_core::CommandOrigin::Operator,
-        body: switchyard_core::CommandBody::Cancel,
-    })
-    .unwrap();
-    host.dispatch_stops(&mission).unwrap();
+    // The model call is still pending: the stub has neither answered nor
+    // closed the brief request's socket.
     assert!(
-        started.elapsed() < CANCEL_BOUND,
-        "cancel took {:?}, bound is {CANCEL_BOUND:?}",
-        started.elapsed()
+        stub.holding(),
+        "the stub is not holding the model response when cancel starts"
     );
-    stop.store(true, Ordering::Relaxed);
-    server.join().unwrap();
+    let started = Instant::now();
+    admit(&mut host, mission, switchyard_core::CommandBody::Cancel);
+    host.dispatch_stops(mission).unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        stub.holding(),
+        "the stub let go of the model response before cancel returned"
+    );
+    assert!(
+        elapsed < CANCEL_BOUND,
+        "cancel took {elapsed:?}, bound is {CANCEL_BOUND:?}"
+    );
+    stub.finish();
     // SAFETY: clears the sentinel set above. Same single-threaded suite.
     unsafe {
         std::env::remove_var("OPENAI_API_KEY");
     }
+}
+
+/// The history check that runs before the abort rebuilds the acknowledged
+/// `approve_plan` brief. It must use the plan the approval recorded, so a
+/// later change to `attempts.plan_body` cannot keep an admitted cancel from
+/// completing.
+#[test]
+fn product_cancel_completes_after_the_stored_plan_is_damaged() {
+    for key in CONFINED_ENV {
+        require_env(key);
+    }
+    // The model call is not the subject here, so the stub fails it at once.
+    let stub = ModelStub::start(BriefReply::Close);
+    let product = product_mission(&stub);
+    let mission = product.mission.as_str();
+    let mut host = product_host(&product.db, &stub.endpoint);
+    admit(
+        &mut host,
+        mission,
+        switchyard_core::CommandBody::ApprovePlan {
+            plan_digest: product.digest.clone(),
+        },
+    );
+    host.dispatch_pending(mission).unwrap();
+    stub.brief_request();
+    assert_eq!(
+        command_state(&host, mission, "approve_plan"),
+        "acknowledged"
+    );
+
+    let changed = rusqlite::Connection::open(&product.db)
+        .unwrap()
+        .execute(
+            "UPDATE attempts SET plan_body = 'tampered plan' WHERE id = ?1",
+            [product.attempt.as_str()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+
+    admit(&mut host, mission, switchyard_core::CommandBody::Cancel);
+    host.dispatch_stops(mission).unwrap();
+    let after = host.snapshot(mission).unwrap();
+    assert_eq!(after.phase, switchyard_core::Phase::Cancelled);
+    assert_eq!(command_state(&host, mission, "cancel"), "acknowledged");
+    // The approval keeps its Pi receipt, and the ledger was not repaired.
+    assert_eq!(
+        command_state(&host, mission, "approve_plan"),
+        "acknowledged"
+    );
+    assert_eq!(after.plan_body.as_deref(), Some("tampered plan"));
+    stub.finish();
 }

@@ -716,6 +716,87 @@ fn tampered_plan_body_routes_to_plan_digest_mismatch_and_cancel_still_works() {
     );
 }
 
+/// A real ledger keeps what the history check needs after the plan column is
+/// tampered: the text on the `plan_completed` row and the bound digest on the
+/// acknowledged `approve_plan` row. The Pi history checks rebuild the brief
+/// from those rows, so a cancel after this tampering is not blocked by them.
+#[test]
+fn acknowledged_approval_brief_survives_a_tampered_plan_body() {
+    use crate::domain::{CommandKind, CommandState};
+    use crate::freeze::{optional_work_brief, with_recorded_plan};
+
+    let world = open_world();
+    let mut host = crate::Host::open(&world.db).unwrap();
+    let created = create(&mut host, &world.repo, 2);
+    let stored = awaiting_plan(&mut host, &created.mission_id);
+    approve(
+        &mut host,
+        &created.mission_id,
+        stored.plan_digest.as_deref().unwrap(),
+        "operator",
+    )
+    .unwrap();
+    deliver(&mut host, &created.mission_id);
+    drop(host);
+    let read = || {
+        let store = crate::persistence::Store::open_reader(&world.db).unwrap();
+        (
+            store.load_mission(&created.mission_id).unwrap(),
+            store.list_commands(&created.mission_id).unwrap(),
+        )
+    };
+    let (before, commands) = read();
+    let approval = commands
+        .iter()
+        .find(|command| command.kind == CommandKind::ApprovePlan)
+        .unwrap();
+    assert_eq!(approval.state, CommandState::Acknowledged);
+    let payload: Value = serde_json::from_str(&approval.payload_canonical).unwrap();
+    let submitted = optional_work_brief(&before, &payload).unwrap().unwrap();
+    assert_eq!(
+        optional_work_brief(&with_recorded_plan(&before, &commands), &payload).unwrap(),
+        Some(submitted.clone()),
+        "an intact ledger gives the same bytes"
+    );
+
+    for tampered in ["   ", "tampered plan"] {
+        rusqlite::Connection::open(&world.db)
+            .unwrap()
+            .execute(
+                "UPDATE attempts SET plan_body = ?1 WHERE id = ?2",
+                [tampered, stored.attempt_id.as_str()],
+            )
+            .unwrap();
+        let (after, commands) = read();
+        assert_eq!(after.plan_body.as_deref(), Some(tampered));
+        // The stored column alone gives other bytes, or no brief at all.
+        assert_ne!(
+            optional_work_brief(&after, &payload).ok().flatten(),
+            Some(submitted.clone()),
+            "{tampered:?}"
+        );
+        assert_eq!(
+            optional_work_brief(&with_recorded_plan(&after, &commands), &payload).unwrap(),
+            Some(submitted.clone()),
+            "{tampered:?}"
+        );
+    }
+    // Nothing was repaired in the ledger. Admission still reports the mismatch.
+    let mut host = crate::Host::open(&world.db).unwrap();
+    assert_eq!(
+        host.snapshot(&created.mission_id)
+            .unwrap()
+            .plan_body
+            .as_deref(),
+        Some("tampered plan")
+    );
+    admit(&mut host, &created.mission_id, CommandBody::Cancel);
+    assert_eq!(
+        host.snapshot(&created.mission_id).unwrap().phase,
+        Phase::Cancelling
+    );
+}
+
 fn awaiting_plan(host: &mut crate::Host, mission: &str) -> crate::MissionSnapshot {
     admit(host, mission, CommandBody::StartPlanning);
     deliver(host, mission);
