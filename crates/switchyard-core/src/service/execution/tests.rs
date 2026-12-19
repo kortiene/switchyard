@@ -1863,6 +1863,7 @@ fn simulated_no_row_error_is_transient(error: &Error) -> bool {
         | Error::VerifierIndexFlagsSet
         | Error::OperatorWriteUnavailable
         | Error::OperatorWritePhaseClosed { .. }
+        | Error::SettleNotProven
         | Error::ExportTargetExists
         | Error::ModelEndpointNotAllowed { .. }
         | Error::ModelAddressNotAllowed

@@ -26,3 +26,7 @@ batch-artifacts-*/
 
 # S3-A3 CI diagnostic artifacts
 /confinement-evidence/
+
+# Python bytecode
+__pycache__/
+*.pyc

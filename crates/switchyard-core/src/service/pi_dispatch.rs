@@ -512,15 +512,121 @@ impl Host {
         result
     }
 
-    fn session_is_stopped(&mut self, binding: &RuntimeBinding) -> Result<bool> {
-        Ok(self
-            .confined_mut()?
-            .sessions
-            .get(&binding.session_id)
-            .is_some_and(|session| session.is_stopped()))
+    fn check_confined_history(&mut self, mission: &MissionRecord) -> Result<()> {
+        let binding = self.binding(mission);
+        let commands = self.store.list_commands(&mission.id)?;
+        // Acknowledged briefs are rebuilt from the plan the approval recorded.
+        // A later change to the stored plan must not fail this check, which
+        // also runs before an abort is sent.
+        let recorded = crate::freeze::with_recorded_plan(mission, &commands);
+        for command in commands
+            .iter()
+            .filter(|c| c.state == CommandState::Acknowledged && c.kind.is_runtime_bound())
+        {
+            let payload =
+                serde_json::from_str(&command.payload_canonical).map_err(Error::storage)?;
+            let request = super::attach_work_brief(
+                true,
+                &recorded,
+                &payload,
+                RuntimeRequest {
+                    binding: binding.clone(),
+                    request_id: command.request_id.clone(),
+                    payload_hash: command.payload_hash.clone(),
+                    method: RuntimeAdapter::runtime_method(command.kind),
+                    work_brief: None,
+                },
+            )?;
+            let receipt = self
+                .confined_receipt(&request, &payload)?
+                .ok_or_else(|| Error::guard("acknowledged confined command is missing"))?;
+            let stored: Value = serde_json::from_str(
+                command
+                    .runtime_receipt_json
+                    .as_deref()
+                    .ok_or_else(|| Error::guard("missing Host receipt"))?,
+            )
+            .map_err(Error::storage)?;
+            if stored
+                != serde_json::from_str::<Value>(&receipt_json(&receipt, "pi-confined-v1"))
+                    .map_err(Error::storage)?
+            {
+                return Err(Error::guard("Host/Pi receipt disagreement"));
+            }
+        }
+        Ok(())
     }
 
-    /// Fresh `reprove` for a bridge settle already stopped, then store it.
+    /// Operator `request_verification` on a host whose profile sets
+    /// `host_proves_settle`. The operator body is not a ledger command.
+    ///
+    /// Order: abort the session, `stop` (which drops the model proxy and runs
+    /// `rekill_and_prove`), `reconcile_execution`, then `ops_blocked`. Only a
+    /// proven empty bridge with reconciled effects admits
+    /// `RequestVerification{quiescent:true}` through [`Host::admit_host_fact`].
+    pub(super) fn settle_confined_under_proof(
+        &mut self,
+        request: AdmitRequest,
+    ) -> Result<AdmitResult> {
+        let mission = self.store.load_mission(&request.mission_id)?;
+        // Same gates as [`Host::admit_checked`]. The operator body is still
+        // not admitted; only the host fact is, after the proof.
+        let _attempt = require_active_attempt(&mission, &request)?;
+        self.refuse_terminal_or_stale(&mission, request.expected_revision)?;
+        if mission.phase != Phase::Implementing {
+            return Err(Error::IllegalTransition {
+                from: mission.phase.to_string(),
+                command: "request_verification".into(),
+            });
+        }
+        self.refuse_drift_or_plan_mismatch(&mission, CommandKind::RequestVerification)?;
+        self.ensure_confined_session(&mission.id)?;
+        let binding = self.binding(&mission);
+        if self.confined_mut()?.is_released(&binding.session_id) {
+            return Err(Error::SettleNotProven);
+        }
+        let proof = self.abort_stop_and_prove(&binding)?;
+        self.reconcile_execution(&mission.id)?;
+        let current = self.store.load_mission(&mission.id)?;
+        if current.phase != Phase::Implementing {
+            return Err(Error::SettleNotProven);
+        }
+        if proof.get("proven").and_then(Value::as_bool) != Some(true)
+            || self.settle_blocked(&mission.id)?
+        {
+            return Err(Error::SettleNotProven);
+        }
+        let current = self.store.load_mission(&mission.id)?;
+        self.admit_host_fact(
+            &current,
+            CommandBody::RequestVerification { quiescent: true },
+        )
+    }
+
+    fn settle_blocked(&self, mission_id: &str) -> Result<bool> {
+        if self.store.ops_blocked(mission_id)? {
+            return Ok(true);
+        }
+        Ok(self.store.linux_views(mission_id)?.iter().any(|view| {
+            !view.superseded && !matches!(view.state.as_str(), "completed" | "not_applied")
+        }))
+    }
+
+    /// The bridge was already stopped. `stop` kills and reaps the direct child
+    /// before it records `uncertain`, so that phase is never written while the
+    /// direct child is alive. `uncertain` means the leaf was not proven empty,
+    /// so descendants such as tool processes may still be running. A later
+    /// stop must `reprove` instead of sending another abort.
+    fn bridge_already_stopped(&mut self, binding: &RuntimeBinding) -> Result<bool> {
+        let Some(session) = self.confined_mut()?.sessions.get(&binding.session_id) else {
+            return Ok(false);
+        };
+        let lifecycle = session.lifecycle();
+        let phase = lifecycle["phase"].as_str().unwrap_or("");
+        Ok(phase == "stopped" || phase == "uncertain")
+    }
+
+    /// Re-run the cgroup proof on a bridge settle already stopped, and store it.
     /// The session goes back in the map before any error returns. The attempt
     /// clock is stamped on the stored lifecycle.
     fn reprove_and_store(&mut self, binding: &RuntimeBinding) -> Result<Value> {
@@ -559,46 +665,72 @@ impl Host {
         Ok(proof)
     }
 
-    fn check_confined_history(&mut self, mission: &MissionRecord) -> Result<()> {
-        let binding = self.binding(mission);
-        for command in self
-            .store
-            .list_commands(&mission.id)?
-            .iter()
-            .filter(|c| c.state == CommandState::Acknowledged && c.kind.is_runtime_bound())
-        {
-            let payload =
-                serde_json::from_str(&command.payload_canonical).map_err(Error::storage)?;
-            let request = super::attach_work_brief(
-                true,
-                mission,
-                &payload,
-                RuntimeRequest {
-                    binding: binding.clone(),
-                    request_id: command.request_id.clone(),
-                    payload_hash: command.payload_hash.clone(),
-                    method: RuntimeAdapter::runtime_method(command.kind),
-                    work_brief: None,
-                },
-            )?;
-            let receipt = self
-                .confined_receipt(&request, &payload)?
-                .ok_or_else(|| Error::guard("acknowledged confined command is missing"))?;
-            let stored: Value = serde_json::from_str(
-                command
-                    .runtime_receipt_json
-                    .as_deref()
-                    .ok_or_else(|| Error::guard("missing Host receipt"))?,
-            )
-            .map_err(Error::storage)?;
-            if stored
-                != serde_json::from_str::<Value>(&receipt_json(&receipt, "pi-confined-v1"))
-                    .map_err(Error::storage)?
-            {
-                return Err(Error::guard("Host/Pi receipt disagreement"));
-            }
+    /// Abort, then `stop`. `stop` drops the model proxy after the bridge dies
+    /// and runs `rekill_and_prove`. A retry calls `reprove` so an unproven
+    /// leaf is proved again. This does not record `needs_attention`.
+    fn abort_stop_and_prove(&mut self, binding: &RuntimeBinding) -> Result<Value> {
+        let session_id = binding.session_id.clone();
+        let mut session = self
+            .confined_mut()?
+            .sessions
+            .remove(&session_id)
+            .ok_or_else(|| Error::guard("confined session is unavailable"))?;
+        let phase = session.lifecycle()["phase"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        if phase != "stopped" && phase != "uncertain" {
+            let abort_id = format!("settle-abort-{}", binding.generation);
+            // The operator command is not admitted. This abort is the session
+            // stop, not a ledger row. `stop` then proves the cgroup.
+            let _ = session.call(
+                binding,
+                "runtime.abort",
+                Some(&abort_id),
+                json!({}),
+                &mut |_| PiEffectOutcome::Rejected,
+            );
         }
-        Ok(())
+        // A retry on a stopped or uncertain bridge must prove again. `stop`
+        // would return the recorded proof and would not re-read the leaf.
+        let proof = if phase == "stopped" || phase == "uncertain" {
+            match session.reprove() {
+                Ok(evidence) => evidence,
+                Err(error) => {
+                    self.confined_mut()?.sessions.insert(session_id, session);
+                    return Err(error);
+                }
+            }
+        } else {
+            match session.stop() {
+                Ok(evidence) => evidence,
+                Err(stop_error) => match session.reprove() {
+                    Ok(evidence) => evidence,
+                    Err(reprove_error) => {
+                        self.confined_mut()?.sessions.insert(session_id, session);
+                        return Err(stop_error.with_context(reprove_error.to_string()));
+                    }
+                },
+            }
+        };
+        let lifecycle = session.lifecycle();
+        let observation = match self.store.pi_host_view(&binding.attempt_id) {
+            Ok(view) => view
+                .map(|view| view["observation"].clone())
+                .unwrap_or(Value::Null),
+            Err(error) => {
+                self.confined_mut()?.sessions.insert(session_id, session);
+                return Err(error);
+            }
+        };
+        self.confined_mut()?.sessions.insert(session_id, session);
+        self.store.save_pi_host(
+            &binding.attempt_id,
+            binding.generation,
+            &lifecycle,
+            &observation,
+        )?;
+        Ok(proof)
     }
 
     pub(super) fn dispatch_confined_work(&mut self, mission_id: &str) -> Result<usize> {
@@ -635,7 +767,7 @@ impl Host {
         if self.store.load_mission(mission_id)?.phase == Phase::NeedsAttention {
             return Ok(count);
         }
-        if self.session_is_stopped(&binding)? {
+        if self.bridge_already_stopped(&binding)? {
             // Do not send on a stopped bridge. A fresh proof that is still
             // unproven leaves the work pending. A proven stop keeps a repair
             // pending and supersedes other runtime work.
@@ -753,7 +885,11 @@ impl Host {
             {
                 let payload =
                     serde_json::from_str(&command.payload_canonical).map_err(Error::storage)?;
-                let current = self.store.load_mission(mission_id)?;
+                // The replay must carry the bytes Pi acknowledged.
+                let current = crate::freeze::with_recorded_plan(
+                    &self.store.load_mission(mission_id)?,
+                    &commands,
+                );
                 let request = super::attach_work_brief(
                     true,
                     &current,
@@ -798,16 +934,16 @@ impl Host {
         }
         self.stop_confined_linux_writers(mission_id)?;
         self.reconcile_execution(mission_id)?;
+        let mut count = 0;
         // One branch for a bridge that is already stopped. `reprove` always
         // runs `rekill_and_prove`. Ack the host marker only when that fresh
         // proof is `proven`. An unproven result leaves the stop pending.
-        if self.session_is_stopped(&binding)? {
+        if self.bridge_already_stopped(&binding)? {
             let proof = self.reprove_and_store(&binding)?;
             self.reconcile_execution(mission_id)?;
             if proof.get("proven").and_then(Value::as_bool) == Some(true)
                 && !self.store.ops_blocked(mission_id)?
             {
-                let mut count = 0;
                 for command in &stops {
                     self.store.acknowledge(
                         &command.id,
@@ -835,9 +971,8 @@ impl Host {
                         .record_supervisor_receipt(&admitted.command_id, &proof.to_string())?;
                 }
                 self.release_finished_sessions()?;
-                return Ok(count);
             }
-            return Ok(0);
+            return Ok(count);
         }
         // Ctrl-C abandoned the in-flight tool call. Another bridge request
         // returns immediately while that flag is set, so it cannot deliver
@@ -845,7 +980,6 @@ impl Host {
         // `confirm_cancelled` is still admitted only when that proof is
         // `proven`.
         let interrupted = crate::operator_stop_requested();
-        let mut count = 0;
         if !interrupted {
             self.confined_history(&mission)?;
             for command in &stops {
@@ -1098,8 +1232,8 @@ impl Host {
     }
 }
 
-/// Stop acknowledgement used when the bridge is already stopped. Not a Pi
-/// receipt. Written only after a fresh proof with `proven: true`.
+/// Host record that a stop was proved here, not delivered to the runtime.
+/// This is not a `RuntimeReceipt` and must not use the runtime adapter name.
 fn host_settle_acknowledgement(request_id: &str) -> String {
     json!({
         "adapter": "host-settle-proof",

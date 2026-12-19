@@ -124,9 +124,9 @@ fn start_model_proxy(
     endpoint: &egress::ModelEndpoint,
     model_request_cap: u64,
 ) -> Result<egress::ModelProxy> {
-    // Held for the post-merge call `ModelProxy::start(endpoint, allowance)`.
+    // Held until the allowance is wired. #229's interim arguments, unchanged.
     let _frozen_per_mission_cap = model_request_cap;
-    egress::ModelProxy::start(endpoint)
+    egress::ModelProxy::start(endpoint, egress::UNWIRED_CONNECTION_ALLOWANCE, "generation")
 }
 
 impl ConfinedPiSession {
@@ -265,6 +265,12 @@ impl ConfinedPiSession {
         let mut record = json!({"version":1,"identity":identity(&binding),"generation":binding.generation,
             "configuration":installed,"phase":"prepared","recovered":recovered,"requiresExisting":require_existing,
             "cgroup":{"path":leaf.path,"dev":leaf.dev,"ino":leaf.ino,"boot":leaf.boot_id}});
+        if let Some(proxy) = &proxy {
+            // Host path of the model-proxy directory. `stop` drops the proxy
+            // and removes this directory. The field stays on the lifecycle
+            // record so a later reader can see which socket was closed.
+            record["proxyDirectory"] = json!(proxy.directory().display().to_string());
+        }
         control.write("current.json", &record)?;
         // Only this durable handoff makes the former current leaf obsolete.
         // Settle allocation/retirement journals before any launcher can start.
@@ -460,22 +466,6 @@ impl ConfinedPiSession {
         self.leaf.boot_id = "missing".into();
     }
 
-    /// Run the cgroup proof again after [`Self::stop`]. The bridge stays stopped.
-    /// A later settle uses this instead of the recorded `proven` flag.
-    /// Returns the new evidence even when it is still unproven.
-    pub fn reprove(&mut self) -> Result<Value> {
-        if !self.stopped {
-            return self.stop();
-        }
-        let proof = cgroup::rekill_and_prove(&self.leaf, Duration::from_secs(5))?;
-        self.record["phase"] = json!(if proof.proven { "stopped" } else { "uncertain" });
-        let evidence = json!({"proven":proof.proven,"reason":proof.reason,"events":proof.events,
-            "generation":self.binding().generation,"cgroup":self.record["cgroup"]});
-        self.record["termination"] = evidence.clone();
-        self.control.write("current.json", &self.record)?;
-        Ok(evidence)
-    }
-
     /// Reap the direct child and prove the recorded leaf empty.
     ///
     /// A later call runs [`Self::reprove`]. The fresh result decides; a stored
@@ -491,18 +481,14 @@ impl ConfinedPiSession {
                 .map_err(|_| Error::guard("bridge watchdog failed"))?;
         }
         self.bridge.terminate();
-        // TODO(d1b-splice-timeout-connection-cap): #229 writes `modelEgress`
-        // after the accept thread joins and before this drop. Keep that copy.
-        // Delete this TODO in the merge. Pass scope `"mission"`. Counts are
-        // allowance, accepted, refused, scope, and reason
-        // `runtime_budget_exhausted` when `exhausted()`. No new Error variant.
-        // Exhaustion admits `detect_uncertainty` and does not admit
-        // `request_verification`. The `modelEgress` object has to be stored
-        // somewhere `current.json` and `pi_host_sessions` cannot overwrite
-        // before the next generation opens.
         // Drop the proxy only after the bridge is dead so an in-flight splice
-        // is not the thing that decides termination.
-        self.proxy.take();
+        // is not the thing that decides termination. `finish` joins the
+        // accept thread before reading the counts, so a connection still in
+        // the poll cannot be missed. #218 raises `detect_uncertainty` from
+        // `reason`.
+        if let Some(proxy) = self.proxy.take() {
+            self.record["modelEgress"] = proxy.finish();
+        }
         let proof = cgroup::rekill_and_prove(&self.leaf, Duration::from_secs(5))?;
         self.record["phase"] = json!(if proof.proven { "stopped" } else { "uncertain" });
         let evidence = json!({"proven":proof.proven,"reason":proof.reason,"events":proof.events,
@@ -521,6 +507,21 @@ impl ConfinedPiSession {
         if !proof.proven {
             return Err(Error::guard("confined bridge termination remains unproven"));
         }
+        Ok(evidence)
+    }
+
+    /// Run the cgroup proof again after [`Self::stop`]. The bridge stays stopped.
+    /// A later settle uses this when the first proof was not empty yet.
+    pub fn reprove(&mut self) -> Result<Value> {
+        if !self.stopped {
+            return self.stop();
+        }
+        let proof = cgroup::rekill_and_prove(&self.leaf, Duration::from_secs(5))?;
+        self.record["phase"] = json!(if proof.proven { "stopped" } else { "uncertain" });
+        let evidence = json!({"proven":proof.proven,"reason":proof.reason,"events":proof.events,
+            "generation":self.binding().generation,"cgroup":self.record["cgroup"]});
+        self.record["termination"] = evidence.clone();
+        self.control.write("current.json", &self.record)?;
         Ok(evidence)
     }
 

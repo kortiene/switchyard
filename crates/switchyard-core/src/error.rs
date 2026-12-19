@@ -250,6 +250,7 @@ impl Error {
             Self::VerifierIndexFlagsSet => "verifier_index_flags_set",
             Self::OperatorWriteUnavailable => "operator_write_unavailable",
             Self::OperatorWritePhaseClosed { .. } => "operator_write_phase_closed",
+            Self::SettleNotProven => "settle_not_proven",
             Self::ExportTargetExists => "export_target_exists",
             Self::ModelEndpointNotAllowed { .. } => "model_endpoint_not_allowed",
             Self::ModelAddressNotAllowed => "model_address_not_allowed",

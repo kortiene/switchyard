@@ -37,6 +37,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 LABEL = "egress pinned by an operator forwarder, not by Switchyard"
 MAX_REQUEST_BYTES = 256 * 1024
 MAX_RESPONSE_BYTES = 1024 * 1024
+# Chunked upstream bodies: the longest chunk-size line (with extensions),
+# and the longest trailer section after the 0 chunk.
+CHUNK_LINE_MAX = 4096
+CHUNK_TRAILER_MAX = 64 * 1024
+_HEX_DIGITS = frozenset(b"0123456789abcdefABCDEF")
 MAX_REQUESTS = 40
 CONNECT_TIMEOUT_S = 10
 # Idle time between upstream reads. Each read that returns data starts it again.
@@ -97,6 +102,14 @@ class _UpstreamCut(Exception):
 
 class _ClientGone(Exception):
     """The client disconnected while upstream was still open."""
+
+
+class _ClientWriteFailed(Exception):
+    """A client write failed. `accepted` bytes of it reached the client socket."""
+
+    def __init__(self, accepted: int) -> None:
+        super().__init__(accepted)
+        self.accepted = accepted
 
 
 @dataclass
@@ -632,25 +645,34 @@ def _response_head(status_line: str, pairs: list[tuple[str, str]], mode: str, le
     return ("\r\n".join(lines) + "\r\n\r\n").encode("iso-8859-1")
 
 
-def _write_local(wfile, status: int, outcome: str) -> bytes:
-    reason = {
-        400: "Bad Request",
-        404: "Not Found",
-        405: "Method Not Allowed",
-        411: "Length Required",
-        413: "Payload Too Large",
-        429: "Too Many Requests",
-        502: "Bad Gateway",
-    }[status]
-    body = json.dumps({"outcome": outcome}, separators=(",", ":")).encode("ascii")
-    head = (
-        f"HTTP/1.1 {status} {reason}\r\n"
+_LOCAL_REASONS = {
+    400: "Bad Request",
+    404: "Not Found",
+    405: "Method Not Allowed",
+    411: "Length Required",
+    413: "Payload Too Large",
+    429: "Too Many Requests",
+    502: "Bad Gateway",
+}
+
+
+def _local_body(outcome: str) -> bytes:
+    return json.dumps({"outcome": outcome}, separators=(",", ":")).encode("ascii")
+
+
+def _local_head(status: int, length: int) -> bytes:
+    return (
+        f"HTTP/1.1 {status} {_LOCAL_REASONS[status]}\r\n"
         "Content-Type: application/json\r\n"
-        f"Content-Length: {len(body)}\r\n"
+        f"Content-Length: {length}\r\n"
         "Connection: close\r\n"
         "\r\n"
     ).encode("ascii")
-    wfile.write(head)
+
+
+def _write_local(wfile, status: int, outcome: str) -> bytes:
+    body = _local_body(outcome)
+    wfile.write(_local_head(status, len(body)))
     wfile.write(body)
     wfile.flush()
     return body
@@ -785,97 +807,246 @@ def _recv_some(
         return data
 
 
-def _take_chunk_frames(buf: bytes) -> tuple[bytes, bytes, bool, bool, bytes]:
-    """Split complete chunk frames out of buf.
+class _ClientOut:
+    """Every byte of a relayed response goes to the client through write().
 
-    Returns forwardable bytes, the unparsed tail, whether the 0-chunk
-    finished the message, whether the framing is invalid, and the de-framed
-    payload inside those frames.
+    write() uses send(), not sendall(), so a failed write still says how
+    many of its bytes the client socket accepted. `started` is set by the
+    first write attempt: after that, the client may hold part of a response,
+    and a second local reply must not follow it.
     """
-    frames: list[bytes] = []
-    payload = bytearray()
-    index = 0
-    while True:
-        newline = buf.find(b"\r\n", index)
-        if newline < 0:
-            break
-        size_token = buf[index:newline].split(b";", 1)[0].strip()
+
+    def __init__(self, sock) -> None:
+        self.sock = sock
+        self.started = False
+
+    def write(self, data: bytes) -> None:
+        self.started = True
+        view = memoryview(data)
+        sent = 0
+        while sent < len(view):
+            try:
+                count = self.sock.send(view[sent:])
+            except OSError as exc:
+                raise _ClientWriteFailed(sent) from exc
+            if count <= 0:
+                raise _ClientWriteFailed(sent)
+            sent += count
+
+
+class _Sink:
+    """Batches client bytes and counts the de-framed payload the client accepted.
+
+    Framing and payload are queued separately and sent in one write per
+    flush. If the write fails, only the payload bytes inside the accepted
+    prefix are counted and hashed, so a receipt never claims more or less
+    than the client socket took.
+    """
+
+    def __init__(self, out: _ClientOut) -> None:
+        self.out = out
+        self.parts: list[tuple[bytes, bool]] = []
+        self.digest = hashlib.sha256()
+        self.count = 0
+        self.queued = 0
+
+    def frame(self, data: bytes) -> None:
+        if data:
+            self.parts.append((data, False))
+
+    def payload(self, data: bytes) -> None:
+        if data:
+            self.parts.append((data, True))
+            self.queued += len(data)
+
+    def planned(self) -> int:
+        return self.count + self.queued
+
+    def flush(self) -> None:
+        parts, self.parts, self.queued = self.parts, [], 0
+        if not parts:
+            return
+        failure: _ClientWriteFailed | None = None
         try:
-            size = int(size_token, 16)
-        except ValueError:
-            return b"".join(frames), buf[index:], False, True, bytes(payload)
-        data_at = newline + 2
-        if size == 0:
-            if buf[data_at : data_at + 2] == b"\r\n":
-                end = data_at + 2
-            else:
-                end_rel = buf.find(b"\r\n\r\n", newline)
-                if end_rel < 0:
-                    break
-                end = end_rel + 4
-            frames.append(buf[index:end])
-            return b"".join(frames), buf[end:], True, False, bytes(payload)
-        end = data_at + size + 2
-        if len(buf) < end:
-            break
-        if buf[end - 2 : end] != b"\r\n":
-            return b"".join(frames), buf[index:], False, True, bytes(payload)
-        frames.append(buf[index:end])
-        payload += buf[data_at : data_at + size]
-        index = end
-    return b"".join(frames), buf[index:], False, False, bytes(payload)
+            self.out.write(b"".join(data for data, _is_payload in parts))
+        except _ClientWriteFailed as exc:
+            failure = exc
+        left = None if failure is None else failure.accepted
+        for data, is_payload in parts:
+            if left is not None:
+                data = data[:left]
+                left -= len(data)
+            if is_payload and data:
+                self.digest.update(data)
+                self.count += len(data)
+        if failure is not None:
+            raise failure
+
+    def hexdigest(self) -> str:
+        return self.digest.hexdigest()
 
 
-def _wire_reframe(
+def _chunk_size(line: bytes) -> int | None:
+    """chunk-size [ chunk-ext ]. The size is 1 to 16 hex digits, nothing else."""
+    token = line.split(b";", 1)[0].strip(b" \t")
+    if not token or len(token) > 16 or any(byte not in _HEX_DIGITS for byte in token):
+        return None
+    return int(token, 16)
+
+
+def _relay_chunked(
     tls: ssl.SSLSocket,
-    wfile,
-    rest: bytes,
-    code: int,
+    sink: _Sink,
+    pending: bytes,
     client: socket.socket | None,
     half_closed: bool,
     clock: _IdleClock,
-) -> tuple[int, str, int, str]:
+) -> str:
+    """Relay a chunked upstream body as it arrives.
+
+    Chunk payload is forwarded as soon as it is read, not when the chunk is
+    complete. A chunk whose declared size would pass the response cap is cut
+    at its size line, before any of its payload is read. The size line and
+    the trailer section are bounded, so nothing upstream sends is held
+    beyond those bounds plus one read.
+    """
+    state = "size"
+    left = 0
+    while True:
+        if state == "size":
+            newline = pending.find(b"\r\n")
+            if newline > CHUNK_LINE_MAX or (newline < 0 and len(pending) > CHUNK_LINE_MAX):
+                sink.flush()
+                return "upstream_error"
+            if newline >= 0:
+                size = _chunk_size(pending[:newline])
+                if size is None:
+                    sink.flush()
+                    return "upstream_error"
+                if size == 0:
+                    state = "last"
+                    continue
+                if size > MAX_RESPONSE_BYTES - sink.planned():
+                    sink.flush()
+                    return "response_cap"
+                sink.frame(pending[: newline + 2])
+                pending = pending[newline + 2 :]
+                left = size
+                state = "data"
+                continue
+        elif state == "data":
+            if pending:
+                piece = pending[:left]
+                sink.payload(piece)
+                pending = pending[len(piece) :]
+                left -= len(piece)
+                if left == 0:
+                    state = "crlf"
+                continue
+        elif state == "crlf":
+            if len(pending) >= 2:
+                if pending[:2] != b"\r\n":
+                    sink.flush()
+                    return "upstream_error"
+                sink.frame(b"\r\n")
+                pending = pending[2:]
+                state = "size"
+                continue
+        else:
+            # The 0 line is still at the front of `pending`. The trailer
+            # section is what follows it: any trailer fields plus the empty
+            # line that ends them. It is measured on its own, so the 0 line's
+            # allowance is not lent to it, and it is measured before any of
+            # it is forwarded, so a section whose end arrives in the read
+            # that crosses the limit is still refused.
+            line_end = pending.find(b"\r\n") + 2
+            end = pending.find(b"\r\n\r\n", line_end - 2)
+            section = (end + 4 if end >= 0 else len(pending)) - line_end
+            if section > CHUNK_TRAILER_MAX:
+                sink.flush()
+                return "upstream_error"
+            if end >= 0:
+                sink.frame(pending[: end + 4])
+                sink.flush()
+                return "ok"
+        sink.flush()
+        nxt = _recv_some(tls, client, half_closed, clock)
+        if nxt is None or nxt == b"":
+            return "upstream_error"
+        pending += nxt
+
+
+def _relay_content_length(
+    tls: ssl.SSLSocket,
+    sink: _Sink,
+    pending: bytes,
+    length: int,
+    client: socket.socket | None,
+    half_closed: bool,
+    clock: _IdleClock,
+) -> str:
+    while sink.count < length:
+        if not pending:
+            pending = _recv_some(tls, client, half_closed, clock)
+            if not pending:
+                return "upstream_error"
+        take = pending[: length - sink.count]
+        sink.payload(take)
+        sink.flush()
+        pending = pending[len(take) :]
+    return "ok"
+
+
+def _relay_close_delimited(
+    tls: ssl.SSLSocket,
+    sink: _Sink,
+    pending: bytes,
+    client: socket.socket | None,
+    half_closed: bool,
+    clock: _IdleClock,
+) -> str:
     """Re-frame a close-delimited upstream body as chunked, unbuffered.
 
     The hash and byte count are the de-framed payload, not the chunk framing.
     """
-    digest = hashlib.sha256()
-    payload = 0
-    pending = rest
+    while True:
+        if not pending:
+            nxt = _recv_some(tls, client, half_closed, clock)
+            if nxt is None:
+                return "upstream_error"
+            if nxt == b"":
+                sink.frame(b"0\r\n\r\n")
+                sink.flush()
+                return "ok"
+            pending = nxt
+        room = MAX_RESPONSE_BYTES - sink.count
+        if room <= 0:
+            return "response_cap"
+        piece = pending[:room]
+        sink.frame(f"{len(piece):x}\r\n".encode("ascii"))
+        sink.payload(piece)
+        sink.frame(b"\r\n")
+        sink.flush()
+        pending = pending[len(piece) :]
+        if sink.count >= MAX_RESPONSE_BYTES and pending:
+            return "response_cap"
 
-    def write_out(frame: bytes, piece: bytes) -> None:
-        nonlocal payload
-        wfile.write(frame)
-        wfile.flush()
-        if piece:
-            digest.update(piece)
-            payload += len(piece)
 
+def _relay_local(out: _ClientOut, status: int, outcome: str) -> tuple[int, str, int, str]:
+    """A local reply. The receipt counts the body bytes the client accepted."""
+    body = _local_body(outcome)
+    sink = _Sink(out)
+    sink.frame(_local_head(status, len(body)))
+    sink.payload(body)
     try:
-        while True:
-            if not pending:
-                nxt = _recv_some(tls, client, half_closed, clock)
-                if nxt is None:
-                    return code, "upstream_error", payload, digest.hexdigest()
-                if nxt == b"":
-                    write_out(b"0\r\n\r\n", b"")
-                    return code, "ok", payload, digest.hexdigest()
-                pending = nxt
-            room = MAX_RESPONSE_BYTES - payload
-            if room <= 0:
-                return code, "response_cap", payload, digest.hexdigest()
-            piece = pending[:room]
-            frame = f"{len(piece):x}\r\n".encode("ascii") + piece + b"\r\n"
-            write_out(frame, piece)
-            pending = pending[len(piece) :]
-            if payload >= MAX_RESPONSE_BYTES and pending:
-                return code, "response_cap", payload, digest.hexdigest()
-    except _ClientGone:
-        return code, "upstream_error", payload, digest.hexdigest()
+        sink.flush()
+    except _ClientWriteFailed:
+        pass
+    return status, outcome, sink.count, sink.hexdigest()
 
 
 def relay_response(
-    tls: ssl.SSLSocket, wfile, client: socket.socket | None = None
+    tls: ssl.SSLSocket, out: _ClientOut, client: socket.socket | None = None
 ) -> tuple[int, str, int, str]:
     """Forward one upstream response. Never close-delimit the body.
 
@@ -885,6 +1056,10 @@ def relay_response(
     get a terminating 0-chunk. request_sha256 and response_sha256 are the
     de-framed body bytes only, so a chunked body and a Content-Length body
     of the same payload hash the same.
+
+    Once the response head is written, a failed client write or a dead
+    client ends the relay with the upstream status, outcome upstream_error,
+    and the payload the client socket accepted. Nothing else is written.
     """
     half_closed = bool(client is not None and _write_side_closed(client))
     clock = _IdleClock()
@@ -893,18 +1068,14 @@ def relay_response(
     status_line, pairs = _split_head(head)
     code = _status_code(status_line)
     if 100 <= code <= 199:
-        body = _write_local(wfile, 502, "502")
-        return 502, "502", len(body), sha256_bytes(body)
+        return _relay_local(out, 502, "502")
     if 300 <= code <= 399:
-        body = _write_local(wfile, 502, "redirect_refused")
-        return 502, "redirect_refused", len(body), sha256_bytes(body)
+        return _relay_local(out, 502, "redirect_refused")
     length = _content_length(pairs)
     if length == "bad":
-        body = _write_local(wfile, 502, "502")
-        return 502, "502", len(body), sha256_bytes(body)
+        return _relay_local(out, 502, "502")
     if isinstance(length, int) and length > MAX_RESPONSE_BYTES:
-        body = _write_local(wfile, 502, "response_cap")
-        return 502, "response_cap", len(body), sha256_bytes(body)
+        return _relay_local(out, 502, "response_cap")
     chunked = _is_chunked(pairs)
     if chunked:
         mode = "chunked"
@@ -913,59 +1084,25 @@ def relay_response(
     else:
         mode = "close"
     framed = "content-length" if mode == "content-length" else "chunked"
-    wfile.write(_response_head(status_line, pairs, framed, length if isinstance(length, int) else 0))
-    wfile.flush()
-    if mode == "close":
-        return _wire_reframe(tls, wfile, rest, code, client, half_closed, clock)
-    digest = hashlib.sha256()
-    sent = 0
+    sink = _Sink(out)
     try:
-        if mode == "content-length":
+        sink.frame(_response_head(status_line, pairs, framed, length if isinstance(length, int) else 0))
+        sink.flush()
+        if mode == "close":
+            outcome = _relay_close_delimited(tls, sink, rest, client, half_closed, clock)
+        elif mode == "content-length":
             assert isinstance(length, int)
-            pending = rest
-            while sent < length:
-                if not pending:
-                    pending = _recv_some(tls, client, half_closed, clock)
-                    if pending is None or pending == b"":
-                        return code, "upstream_error", sent, digest.hexdigest()
-                take = pending[: length - sent]
-                wfile.write(take)
-                wfile.flush()
-                digest.update(take)
-                sent += len(take)
-                pending = pending[len(take) :]
-            try:
-                tls.close()
-            except OSError:
-                pass
-            return code, "ok", sent, digest.hexdigest()
-        pending = rest
-        payload = 0
-        while True:
-            frames, pending, finished, invalid, payload_bytes = _take_chunk_frames(pending)
-            if invalid:
-                return code, "upstream_error", payload, digest.hexdigest()
-            if payload_bytes or frames:
-                if payload + len(payload_bytes) > MAX_RESPONSE_BYTES:
-                    return code, "response_cap", payload, digest.hexdigest()
-                wfile.write(frames)
-                wfile.flush()
-                if payload_bytes:
-                    digest.update(payload_bytes)
-                    payload += len(payload_bytes)
-            if finished:
-                try:
-                    tls.close()
-                except OSError:
-                    pass
-                return code, "ok", payload, digest.hexdigest()
-            nxt = _recv_some(tls, client, half_closed, clock)
-            if nxt is None or nxt == b"":
-                return code, "upstream_error", payload, digest.hexdigest()
-            pending += nxt
-    except _ClientGone:
-        counted = payload if mode == "chunked" else sent
-        return code, "upstream_error", counted, digest.hexdigest()
+            outcome = _relay_content_length(tls, sink, rest, length, client, half_closed, clock)
+        else:
+            outcome = _relay_chunked(tls, sink, rest, client, half_closed, clock)
+    except (_ClientGone, _ClientWriteFailed):
+        return code, "upstream_error", sink.count, sink.hexdigest()
+    if outcome == "ok" and mode != "close":
+        try:
+            tls.close()
+        except OSError:
+            pass
+    return code, outcome, sink.count, sink.hexdigest()
 
 
 def _target_path(handler: BaseHTTPRequestHandler) -> str:
@@ -1110,21 +1247,23 @@ def handle_exchange(handler: BaseHTTPRequestHandler) -> None:
     outcome = "upstream_error"
     response_len = 0
     response_hash = sha256_bytes(b"")
+    out = _ClientOut(handler.connection)
     try:
         tls = connect_upstream(handler.server.upstream_ip, handler.server.ssl_context)
         handler.server.register_socket(tls)
         cert = cert_fingerprint(tls)
         tls.sendall(upstream)
         status, outcome, response_len, response_hash = relay_response(
-            tls, handler.wfile, handler.connection
+            tls, out, handler.connection
         )
     except Exception:
-        if response_len == 0 and outcome == "upstream_error":
+        # A local 502 only if no byte of a response has been written. Once
+        # a head has gone out, a second response would corrupt the stream.
+        if not out.started:
             try:
-                response = _write_local(handler.wfile, 502, "upstream_error")
-                response_len = len(response)
-                response_hash = sha256_bytes(response)
-                status = 502
+                status, outcome, response_len, response_hash = _relay_local(
+                    out, 502, "upstream_error"
+                )
             except Exception:
                 pass
     finally:

@@ -27,6 +27,9 @@ export const PRODUCT_PROVIDER = 'switchyard';
 export const PRODUCT_MODEL = 'grok-4.7';
 const KEYLESS = 'unused';
 
+/** Statuses whose reply has no body (Fetch "null body status", 200 and up). */
+const BODYLESS = new Set([204, 205, 304]);
+
 type Head = { status: number; headers: Headers; mode: 'length' | 'chunked' | 'close'; length: number };
 
 function parseHead(buffer: Buffer): { head: Head; rest: Buffer } | null {
@@ -96,6 +99,8 @@ export function productSocketFetch(socketPath: string): typeof globalThis.fetch 
       let head: Head | null = null;
       let received = 0;
       let settled = false;
+      // Separate from `head`: building the Response can throw after the head parses.
+      let resolved = false;
       const chunked = { buffer: Buffer.alloc(0), done: false };
       let controller!: ReadableStreamDefaultController<Uint8Array>;
       const fail = (error: unknown) => {
@@ -107,9 +112,9 @@ export function productSocketFetch(socketPath: string): typeof globalThis.fetch 
         settled = true;
         request.signal.removeEventListener('abort', onAbort);
         socket.destroy();
-        // The fetch promise is already resolved once the head is parsed.
-        // A later cut or reset must fail the body, or read() waits forever.
-        if (head) controller.error(err);
+        // Once the fetch promise has resolved, a later cut or reset must fail
+        // the body, or read() waits forever. Before that, reject the fetch.
+        if (resolved) controller.error(err);
         else reject(err);
       };
       const onAbort = () => fail(new Error('model socket request aborted'));
@@ -135,7 +140,21 @@ export function productSocketFetch(socketPath: string): typeof globalThis.fetch 
           if (!parsed) return;
           head = parsed.head;
           buffer = Buffer.from(parsed.rest);
-          resolve(new Response(stream, { status: head.status, headers: head.headers }));
+          if (BODYLESS.has(head.status)) {
+            // The reply ends at the head. A Response with these statuses must
+            // have a null body, so do not wait for one.
+            const response = new Response(null, { status: head.status, headers: head.headers });
+            settled = true;
+            resolved = true;
+            request.signal.removeEventListener('abort', onAbort);
+            socket.destroy();
+            resolve(response);
+            return;
+          }
+          // Throws for a status outside 200-599. That rejects the fetch via fail().
+          const response = new Response(stream, { status: head.status, headers: head.headers });
+          resolved = true;
+          resolve(response);
         }
         if (head.mode === 'chunked') {
           chunked.buffer = Buffer.concat([chunked.buffer, buffer]);
