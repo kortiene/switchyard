@@ -2539,11 +2539,12 @@ mod os {
         );
     }
 
-    /// #244. The helper writes `result.json`, removes its cargo home scratch
-    /// directory and only then prints `DONE`. In between, its supervisor is
-    /// alive and has announced nothing, so the poll leaves the writer and
-    /// the stop takes it. The stop used to record it as `cancelled` over the
-    /// result it had written.
+    /// #244. The helper writes `result.json` and only then prints `DONE`.
+    /// In between, its supervisor is alive and has announced nothing, so the
+    /// poll leaves the writer and the stop takes it. The stop used to record
+    /// it as `cancelled` over the result it had written. For a writer that
+    /// time is short: the cargo home scratch directory the helper removes
+    /// between the two steps exists only for a verifier run.
     #[cfg(all(test, feature = "pi-contract"))]
     #[test]
     fn pi_linux_stop_records_the_result_a_live_supervisor_wrote_before_done() {
