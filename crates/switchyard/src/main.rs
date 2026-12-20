@@ -155,55 +155,187 @@ fn stopped_before_admission(host: &mut Host, mission: &str) -> Error {
     }
 }
 
-fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match run(cli) {
-        Ok(value) => {
-            println!("{value}");
-            // The handler is still installed here. The default disposition
-            // is restored before the last check, so a stop that arrives
-            // after that check ends the process and is not swallowed.
-            #[cfg(all(
-                feature = "pi-contract",
-                feature = "linux-execution",
-                target_os = "linux"
-            ))]
-            disarm_operator_stop();
-            // A stop that arrived after the last check in `run` was caught by
-            // the handler and nothing acted on it. The result above stands,
-            // and the exit says that no cancel was admitted for that stop.
-            if operator_stop_unhandled() {
-                let body = json!({
-                    "ok": false,
-                    "error": {
-                        "category": "guard_failed",
-                        "message": "operator stop arrived after the command finished; no cancel was admitted for it",
-                    }
-                });
-                eprintln!("{body}");
-                return ExitCode::from(2);
-            }
-            // Exit 3: workspace remains blocked; inspect `dispatched` and the receipt.
-            // Exit 0 is success (including persist-only). Exit 2 is rejection
-            // or failure and does not prove that admission did not occur.
-            if value.get("workspaceError").is_some() {
-                ExitCode::from(3)
+/// What this process knows about Ctrl-C when it is about to exit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopAtExit {
+    /// No stop was seen.
+    None,
+    /// A stop was seen and this process acted on it: it admitted cancel and
+    /// tried to deliver it.
+    Handled,
+    /// A stop was seen and nothing acted on it.
+    Unhandled,
+}
+
+fn stop_at_exit() -> StopAtExit {
+    if STOP_HANDLED.load(std::sync::atomic::Ordering::SeqCst) {
+        StopAtExit::Handled
+    } else if operator_stop_unhandled() {
+        StopAtExit::Unhandled
+    } else {
+        StopAtExit::None
+    }
+}
+
+/// How the process ends: its exit code, and the body for stderr if any.
+#[derive(Debug)]
+struct Exit {
+    code: u8,
+    error: Option<Value>,
+}
+
+/// The end of the command, on either result.
+///
+/// `run` has returned and dropped its host, which stops an open bridge under
+/// proof and can take a while. The handler is still installed during that,
+/// so a stop that arrived there, or after the last check in `run`, was
+/// caught and nothing acted on it. A result is printed first. Then `disarm`
+/// restores the default disposition, and only then is the stop read, so a
+/// stop that arrives after this read ends the process and is not swallowed.
+/// This happens on both results. A failed command used to skip both steps:
+/// a stop during its cleanup was caught, and the exit said nothing about it.
+///
+/// An error is reported as it is. `operatorStop` is added to it when a stop
+/// was seen, and says whether a cancel was attempted for it.
+///
+/// Exit 3: the workspace remains blocked; inspect `dispatched` and the
+/// receipt. Exit 0 is success, `--persist-only` included. Exit 2 is
+/// rejection or failure and does not prove that admission did not occur.
+fn finish(
+    result: switchyard_core::Result<Value>,
+    print: impl FnOnce(&Value),
+    disarm: impl FnOnce(),
+    stop: impl FnOnce() -> StopAtExit,
+) -> Exit {
+    if let Ok(value) = &result {
+        print(value);
+    }
+    disarm();
+    let stop = stop();
+    match result {
+        // The result above stands, and the exit says that no cancel was
+        // admitted for that stop.
+        Ok(_) if stop == StopAtExit::Unhandled => Exit {
+            code: 2,
+            error: Some(json!({
+                "ok": false,
+                "error": {
+                    "category": "guard_failed",
+                    "message": "operator stop arrived after the command finished; no cancel was admitted for it",
+                }
+            })),
+        },
+        Ok(value) => Exit {
+            code: if value.get("workspaceError").is_some() {
+                3
             } else {
-                ExitCode::SUCCESS
-            }
-        }
+                0
+            },
+            error: None,
+        },
         Err(error) => {
-            let body = json!({
+            let mut body = json!({
                 "ok": false,
                 "error": {
                     "category": error.category(),
                     "message": error.to_string(),
                 }
             });
-            eprintln!("{body}");
-            ExitCode::from(2)
+            match stop {
+                StopAtExit::None => {}
+                StopAtExit::Handled => {
+                    body["operatorStop"] = json!({
+                        "cancelAttempted": true,
+                        "message": "operator stop was acted on: cancel was admitted or its admission was tried; the error says whether it was confirmed",
+                    });
+                }
+                StopAtExit::Unhandled => {
+                    body["operatorStop"] = json!({
+                        "cancelAttempted": false,
+                        "message": "operator stop arrived after the command failed; no cancel was admitted for it",
+                    });
+                }
+            }
+            Exit {
+                code: 2,
+                error: Some(body),
+            }
         }
     }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let exit = finish(
+        run(cli),
+        |value| println!("{value}"),
+        || {
+            #[cfg(all(
+                feature = "pi-contract",
+                feature = "linux-execution",
+                target_os = "linux"
+            ))]
+            disarm_operator_stop();
+        },
+        stop_at_exit,
+    );
+    if let Some(body) = &exit.error {
+        eprintln!("{body}");
+    }
+    ExitCode::from(exit.code)
+}
+
+/// From the dispatch before the admission to the admission itself.
+///
+/// The stop is read last, after `load` has read what the admission needs.
+/// That read takes the database, and a stop that arrived during it was
+/// missed when the check came before it: the command was then applied, and
+/// cancelled afterwards. A stop seen here refuses the command, on every
+/// path, also the ones with no dispatch before the admission.
+///
+/// `reconciled` is the result of that dispatch. Its error can be the bridge
+/// read Ctrl-C abandoned, so a stop is reported in its place. The same
+/// holds for an admission that fails while the stop is set: that is the
+/// settle of `request_verification`, refused at its own boundary in the
+/// core.
+///
+/// This check is the admission boundary of every other command. A stop
+/// that arrives after it finds the command applied; the caller then cancels
+/// and says so in its result.
+fn admit_after_stop_check<C, S, T, E>(
+    ctx: &mut C,
+    reconciled: Result<(), E>,
+    load: impl FnOnce(&mut C) -> Result<S, E>,
+    stop_unhandled: impl Fn() -> bool,
+    stopped: impl FnOnce(&mut C) -> E,
+    admit: impl FnOnce(&mut C, S) -> Result<T, E>,
+) -> Result<T, E> {
+    let loaded = load(ctx);
+    if stop_unhandled() {
+        return Err(stopped(ctx));
+    }
+    reconciled?;
+    let loaded = loaded?;
+    match admit(ctx, loaded) {
+        Err(_) if stop_unhandled() => Err(stopped(ctx)),
+        result => result,
+    }
+}
+
+/// The late side of the admission boundary. A stop that arrived after the
+/// command was admitted cannot take the admission back: the command was
+/// applied, and cancel was then admitted and confirmed. The result is still
+/// `ok`, and this says what happened, so a caller does not read a cancelled
+/// mission as the outcome of its command.
+fn with_operator_stop(mut value: Value, stop_handled: bool) -> Value {
+    if stop_handled {
+        value["operatorStop"] = json!({
+            "cancelAttempted": true,
+            "commandApplied": true,
+            "message": "operator stop arrived after the command was admitted; the command was applied and the mission was then cancelled",
+        });
+    }
+    value
 }
 
 fn run(cli: Cli) -> switchyard_core::Result<Value> {
@@ -408,7 +540,12 @@ fn run(cli: Cli) -> switchyard_core::Result<Value> {
                         json!(settle_confined(&mut host, &snapshot.mission_id, true)?);
                     created["mission"] = host.snapshot(&snapshot.mission_id)?.to_json();
                 }
-                Ok(created)
+                // `--admit` applied its command before the dispatch that
+                // Ctrl-C can interrupt, so a stop here is always late.
+                Ok(with_operator_stop(
+                    created,
+                    STOP_HANDLED.load(std::sync::atomic::Ordering::SeqCst),
+                ))
             }
             MissionCommand::Status { db, mission } => {
                 let snapshots = Host::inspect(&db, mission.as_deref())?;
@@ -494,30 +631,28 @@ fn run(cli: Cli) -> switchyard_core::Result<Value> {
                 } else {
                     Ok(())
                 };
-                // Read on every path, also the ones with no dispatch before
-                // the admission: a stop that arrived since arming refuses the
-                // command instead of applying it and then cancelling.
-                if operator_stop_unhandled() {
-                    return Err(stopped_before_admission(&mut host, &mission));
-                }
-                reconciled?;
-                let current = host.snapshot(&mission)?;
-                let admitted = match host.admit(AdmitRequest {
-                    command_id,
-                    mission_id: mission.clone(),
-                    attempt_id: attempt.or(Some(current.attempt_id)),
-                    expected_revision,
-                    actor,
-                    origin: CommandOrigin::Operator,
-                    body,
-                }) {
-                    Ok(admitted) => admitted,
-                    // The settle of a `request_verification` was interrupted.
-                    Err(_) if operator_stop_unhandled() => {
-                        return Err(stopped_before_admission(&mut host, &mission));
-                    }
-                    Err(error) => return Err(error),
-                };
+                // The stop is read on every path, also the ones with no
+                // dispatch before the admission, and after the snapshot the
+                // admission needs: a stop that arrived since arming refuses
+                // the command instead of applying it and then cancelling.
+                let admitted = admit_after_stop_check(
+                    &mut host,
+                    reconciled,
+                    |host| host.snapshot(&mission),
+                    operator_stop_unhandled,
+                    |host| stopped_before_admission(host, &mission),
+                    |host, current| {
+                        host.admit(AdmitRequest {
+                            command_id,
+                            mission_id: mission.clone(),
+                            attempt_id: attempt.or(Some(current.attempt_id)),
+                            expected_revision,
+                            actor,
+                            origin: CommandOrigin::Operator,
+                            body,
+                        })
+                    },
+                )?;
                 if !persist_only {
                     // A dispatch error that Ctrl-C caused is the abandoned
                     // bridge read. The stop is handled below.
@@ -554,6 +689,11 @@ fn run(cli: Cli) -> switchyard_core::Result<Value> {
                 } else {
                     None
                 };
+                // A stop this process acted on after the admission: every
+                // stop before it returned above, and a cancel that was not
+                // confirmed is an error.
+                let stopped_after_admission =
+                    STOP_HANDLED.load(std::sync::atomic::Ordering::SeqCst);
                 let snapshot = host.snapshot(&mission)?;
                 let command = snapshot
                     .commands
@@ -566,6 +706,29 @@ fn run(cli: Cli) -> switchyard_core::Result<Value> {
                     let mission_json = snapshot.to_json();
                     let revision = mission_json["revision"].clone();
                     return Ok(with_scenario(
+                        with_operator_stop(
+                            json!({
+                                "ok": true,
+                                "dispatched": dispatched,
+                                "idempotent": admitted.idempotent,
+                                "commandId": admitted.command_id,
+                                "requestId": admitted.request_id,
+                                "payloadHash": admitted.payload_hash,
+                                "commandState": command_state,
+                                "revision": revision,
+                                "workspaceError": {
+                                    "category": error.category(),
+                                    "message": error.to_string(),
+                                },
+                                "mission": mission_json,
+                            }),
+                            stopped_after_admission,
+                        ),
+                        scenario,
+                    ));
+                }
+                Ok(with_scenario(
+                    with_operator_stop(
                         json!({
                             "ok": true,
                             "dispatched": dispatched,
@@ -574,27 +737,10 @@ fn run(cli: Cli) -> switchyard_core::Result<Value> {
                             "requestId": admitted.request_id,
                             "payloadHash": admitted.payload_hash,
                             "commandState": command_state,
-                            "revision": revision,
-                            "workspaceError": {
-                                "category": error.category(),
-                                "message": error.to_string(),
-                            },
-                            "mission": mission_json,
+                            "mission": snapshot.to_json(),
                         }),
-                        scenario,
-                    ));
-                }
-                Ok(with_scenario(
-                    json!({
-                        "ok": true,
-                        "dispatched": dispatched,
-                        "idempotent": admitted.idempotent,
-                        "commandId": admitted.command_id,
-                        "requestId": admitted.request_id,
-                        "payloadHash": admitted.payload_hash,
-                        "commandState": command_state,
-                        "mission": snapshot.to_json(),
-                    }),
+                        stopped_after_admission,
+                    ),
                     scenario,
                 ))
             }
@@ -1600,6 +1746,212 @@ mod operator_stop_tests {
         let (result, wait) = scripted_wait(None, 4, "approved", Err("unused"));
         assert_eq!(result, Ok("approved"));
         assert_eq!((wait.steps, wait.interrupts), (4, 0));
+    }
+
+    /// What one scripted admission saw. `stop_during` names the step during
+    /// which Ctrl-C arrives; the stop is visible from the end of that step.
+    #[derive(Default)]
+    struct Admission {
+        loads: u32,
+        admissions: u32,
+        cancels: u32,
+    }
+
+    fn scripted_admission(
+        stop_during: Option<&'static str>,
+        reconciled: Result<(), &'static str>,
+        admit: Result<&'static str, &'static str>,
+    ) -> (Result<&'static str, &'static str>, Admission) {
+        let stopped = Cell::new(stop_during == Some("dispatch"));
+        let mut seen = Admission::default();
+        let result = super::admit_after_stop_check(
+            &mut seen,
+            reconciled,
+            |seen: &mut Admission| {
+                seen.loads += 1;
+                if stop_during == Some("load") {
+                    stopped.set(true);
+                }
+                Ok(())
+            },
+            || stopped.get(),
+            |seen: &mut Admission| {
+                seen.cancels += 1;
+                "stopped before admission"
+            },
+            |seen: &mut Admission, ()| {
+                seen.admissions += 1;
+                if stop_during == Some("admit") {
+                    stopped.set(true);
+                }
+                admit
+            },
+        );
+        (result, seen)
+    }
+
+    /// Ctrl-C lands while the snapshot the admission needs is read. The
+    /// stop used to be read before that, so the command was admitted and
+    /// cancelled afterwards. It is refused now and never applied.
+    #[test]
+    fn a_stop_during_the_snapshot_read_refuses_the_admission() {
+        let (result, seen) = scripted_admission(Some("load"), Ok(()), Ok("admitted"));
+        assert_eq!(result, Err("stopped before admission"));
+        assert_eq!((seen.admissions, seen.cancels), (0, 1));
+    }
+
+    /// A stop command, a `--persist-only` settle and a failed workspace
+    /// reconciliation dispatch nothing before the admission. A stop that
+    /// arrived since arming is still read there, and refuses the command.
+    #[test]
+    fn a_stop_refuses_the_admission_on_a_path_that_dispatched_nothing() {
+        let (result, seen) = scripted_admission(Some("dispatch"), Ok(()), Ok("admitted"));
+        assert_eq!(result, Err("stopped before admission"));
+        assert_eq!((seen.admissions, seen.cancels), (0, 1));
+    }
+
+    /// A dispatch error that Ctrl-C caused is the abandoned bridge read.
+    /// The stop is reported, not that error, and nothing is admitted.
+    #[test]
+    fn a_stop_wins_over_the_error_of_the_dispatch_before_admission() {
+        let (result, seen) = scripted_admission(
+            Some("dispatch"),
+            Err("bridge read abandoned"),
+            Ok("admitted"),
+        );
+        assert_eq!(result, Err("stopped before admission"));
+        assert_eq!((seen.admissions, seen.cancels), (0, 1));
+    }
+
+    /// The settle of `request_verification` runs inside the admission and
+    /// refuses its fact when the stop is set. That is still a stop before
+    /// the admission, and cancel follows.
+    #[test]
+    fn an_admission_that_fails_while_the_stop_is_set_reports_the_stop() {
+        let (result, seen) =
+            scripted_admission(Some("admit"), Ok(()), Err("verification was not admitted"));
+        assert_eq!(result, Err("stopped before admission"));
+        assert_eq!((seen.admissions, seen.cancels), (1, 1));
+    }
+
+    /// A stop that arrives after the boundary finds the command applied. The
+    /// admission stands; the caller cancels and says so in its result.
+    #[test]
+    fn a_stop_after_the_admission_does_not_take_it_back() {
+        let (result, seen) = scripted_admission(Some("admit"), Ok(()), Ok("admitted"));
+        assert_eq!(result, Ok("admitted"));
+        assert_eq!((seen.admissions, seen.cancels), (1, 0));
+    }
+
+    /// No stop: a dispatch error is returned and nothing is admitted, an
+    /// admission error is returned as it is, and a command is admitted once.
+    #[test]
+    fn without_a_stop_the_admission_follows_its_own_results() {
+        let (result, seen) = scripted_admission(None, Err("dispatch failed"), Ok("admitted"));
+        assert_eq!(result, Err("dispatch failed"));
+        assert_eq!((seen.admissions, seen.cancels), (0, 0));
+        let (result, seen) = scripted_admission(None, Ok(()), Err("stale revision"));
+        assert_eq!(result, Err("stale revision"));
+        assert_eq!((seen.admissions, seen.cancels), (1, 0));
+        let (result, seen) = scripted_admission(None, Ok(()), Ok("admitted"));
+        assert_eq!(result, Ok("admitted"));
+        assert_eq!((seen.loads, seen.admissions, seen.cancels), (1, 1, 0));
+    }
+
+    /// The late side of the boundary says what happened. Without a stop the
+    /// result is untouched.
+    #[test]
+    fn a_result_after_a_late_stop_says_the_command_was_applied_and_cancelled() {
+        let result = serde_json::json!({"ok": true, "commandState": "acknowledged"});
+        assert_eq!(super::with_operator_stop(result.clone(), false), result);
+        let late = super::with_operator_stop(result, true);
+        assert_eq!(late["ok"], true);
+        assert_eq!(late["operatorStop"]["commandApplied"], true);
+        assert_eq!(late["operatorStop"]["cancelAttempted"], true);
+        let message = late["operatorStop"]["message"].as_str().unwrap();
+        assert!(message.contains("was applied"), "{message}");
+        assert!(message.contains("then cancelled"), "{message}");
+    }
+
+    /// One exit of the process, with what it printed and in which order.
+    fn scripted_exit(
+        result: switchyard_core::Result<serde_json::Value>,
+        stop: super::StopAtExit,
+    ) -> (super::Exit, Vec<&'static str>) {
+        let order = std::cell::RefCell::new(Vec::new());
+        let exit = super::finish(
+            result,
+            |_| order.borrow_mut().push("print"),
+            || order.borrow_mut().push("disarm"),
+            || {
+                order.borrow_mut().push("read stop");
+                stop
+            },
+        );
+        (exit, order.into_inner())
+    }
+
+    /// A dispatch fails, and Ctrl-C arrives while the host is cleaned up or
+    /// the error is reported. The handler caught it. The error exit used to
+    /// skip the disarm and the last stop check, so the process printed only
+    /// the first error and said nothing about the stop. It now restores the
+    /// default disposition, reads the stop after that, keeps the error, and
+    /// says that no cancel was attempted.
+    #[test]
+    fn a_stop_during_the_cleanup_of_a_failed_command_is_disarmed_and_reported() {
+        let (exit, order) = scripted_exit(
+            Err(switchyard_core::Error::guard("dispatch failed")),
+            super::StopAtExit::Unhandled,
+        );
+        assert_eq!(order, ["disarm", "read stop"]);
+        assert_eq!(exit.code, 2);
+        let body = exit.error.unwrap();
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["error"]["category"], "guard_failed");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("dispatch failed"), "{message}");
+        assert_eq!(body["operatorStop"]["cancelAttempted"], false);
+        let stop = body["operatorStop"]["message"].as_str().unwrap();
+        assert!(stop.contains("no cancel was admitted"), "{stop}");
+    }
+
+    /// An error after the stop was acted on says that a cancel was
+    /// attempted. An error with no stop carries no stop report.
+    #[test]
+    fn the_error_exit_reports_whether_a_cancel_was_attempted() {
+        let failed = || Err(switchyard_core::Error::guard("cancel was not confirmed"));
+        let (exit, order) = scripted_exit(failed(), super::StopAtExit::Handled);
+        assert_eq!(order, ["disarm", "read stop"]);
+        assert_eq!(exit.code, 2);
+        assert_eq!(exit.error.unwrap()["operatorStop"]["cancelAttempted"], true);
+        let (exit, order) = scripted_exit(failed(), super::StopAtExit::None);
+        assert_eq!(order, ["disarm", "read stop"]);
+        assert_eq!(exit.code, 2);
+        assert!(exit.error.unwrap().get("operatorStop").is_none());
+    }
+
+    /// The success exit is unchanged: the result is printed first, the
+    /// default disposition is restored, and the stop is read last.
+    #[test]
+    fn the_success_exit_prints_then_disarms_then_reads_the_stop() {
+        let ok = || Ok(serde_json::json!({"ok": true}));
+        let (exit, order) = scripted_exit(ok(), super::StopAtExit::None);
+        assert_eq!(order, ["print", "disarm", "read stop"]);
+        assert_eq!(exit.code, 0);
+        assert!(exit.error.is_none());
+        // A stop the command acted on is in the result already.
+        let (exit, _) = scripted_exit(ok(), super::StopAtExit::Handled);
+        assert_eq!(exit.code, 0);
+        assert!(exit.error.is_none());
+        let (exit, order) = scripted_exit(ok(), super::StopAtExit::Unhandled);
+        assert_eq!(order, ["print", "disarm", "read stop"]);
+        assert_eq!(exit.code, 2);
+        let body = exit.error.unwrap();
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("no cancel was admitted"), "{message}");
+        let blocked = Ok(serde_json::json!({"ok": true, "workspaceError": {}}));
+        let (exit, _) = scripted_exit(blocked, super::StopAtExit::None);
+        assert_eq!(exit.code, 3);
     }
 
     #[test]

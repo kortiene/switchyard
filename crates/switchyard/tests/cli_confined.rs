@@ -1406,6 +1406,37 @@ fn bridge_row(db: &Path) -> Option<(i64, std::path::PathBuf)> {
     Some((observed, std::path::PathBuf::from(leaf)))
 }
 
+/// The process has a handler installed for SIGINT. `None` once it is gone.
+fn catches_sigint(pid: u32) -> Option<bool> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let caught = status
+        .lines()
+        .find_map(|line| line.strip_prefix("SigCgt:"))?;
+    let caught = u64::from_str_radix(caught.trim(), 16).ok()?;
+    // Bit n-1 is signal n, and SIGINT is 2.
+    Some(caught & 0b10 != 0)
+}
+
+/// Owner generation and phase of the bridge control record of this ledger.
+/// The phase is `prepared`, then `released` once the bridge is launched,
+/// then `opened` once its handshake is done, and `stopped` or `uncertain`
+/// after the stop. The record is replaced by rename, so a read sees a whole
+/// one. These tests give a ledger one mission, so there is one record.
+fn bridge_control(db: &Path) -> Option<(u64, String)> {
+    let db = std::fs::canonicalize(db).ok()?;
+    let root = db
+        .parent()?
+        .join(format!("{}.pi-bridge", db.file_name()?.to_str()?));
+    std::fs::read_dir(root).ok()?.flatten().find_map(|session| {
+        let record = std::fs::read_to_string(session.path().join("current.json")).ok()?;
+        let record: Value = serde_json::from_str(&record).ok()?;
+        Some((
+            record["generation"].as_u64()?,
+            record["phase"].as_str()?.to_owned(),
+        ))
+    })
+}
+
 /// SIGINT arrives while the foreground wait has an inspect outstanding.
 ///
 /// Every process of the bridge is frozen, so the poll that is running gets
@@ -1521,6 +1552,21 @@ fn cli_sigint_while_an_inspect_is_outstanding_cancels_with_cgroup_proof() {
 /// disposition for this combination, so a SIGINT during the settle ended the
 /// process with the bridge up. It is handled now: verification is not
 /// admitted, cancel is delivered under the cgroup proof, and the exit is 2.
+///
+/// The signal is not timed against the settle. Once the handler is armed
+/// this test takes the write lock of the ledger, checks under the lock that
+/// verification is not admitted, and keeps the lock until the handler has
+/// run. The settle cannot commit anything in between: not the host row it
+/// writes after the handshake and after every bridge call, and not
+/// `request_verification`. The signal is sent once the control record shows
+/// the bridge of this invocation opened. So the stop is set with the bridge
+/// up and before the admission, whatever the load on the runner. A lifecycle
+/// row used to be the cue, and it only showed that the bridge had opened: on
+/// a loaded runner the signal could land after the admission or after the
+/// process had exited.
+///
+/// The stop makes the inspect that follows the open return at once. That is
+/// not an uncertain execution, so no `detect_uncertainty` is recorded.
 #[test]
 fn cli_sigint_during_a_persist_only_request_verification_cancels_with_cgroup_proof() {
     for key in CONFINED_ENV {
@@ -1558,7 +1604,8 @@ fn cli_sigint_during_a_persist_only_request_verification_cancels_with_cgroup_pro
             mission["revision"].as_u64().unwrap().to_string(),
         )
     };
-    // Admitted and never sent, so the mission is implementing with no host.
+    // Admitted and never sent, so the mission is implementing with no
+    // bridge up. Earlier invocations opened one and stopped it at their exit.
     let approved = command(
         "approve_plan",
         phase_and_revision().1,
@@ -1573,18 +1620,53 @@ fn cli_sigint_during_a_persist_only_request_verification_cancels_with_cgroup_pro
     );
     let (phase, revision) = phase_and_revision();
     assert_eq!(phase, "implementing");
-    let before = bridge_row(&product.db).map(|row| row.1);
-    let child = command(
+    let earlier = bridge_control(&product.db);
+    assert!(
+        earlier.as_ref().is_none_or(|(_, phase)| phase != "opened"),
+        "an earlier invocation left its bridge open: {earlier:?}"
+    );
+    let earlier = earlier.map(|(generation, _)| generation);
+    let mut child = command(
         "request_verification",
         revision,
         json!({"quiescent": false}).to_string(),
     )
     .spawn()
     .unwrap();
-    // The settle has opened its bridge once the host row names a new leaf.
-    // The handler has to be armed before that.
+    let running = |child: &mut std::process::Child, waiting_for: &str| {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the command ended before {waiting_for}"
+        );
+    };
+    // Armed: the command has opened its host and is about to admit. The
+    // settle writes nothing before its bridge has answered the handshake.
     let deadline = Instant::now() + Duration::from_secs(60);
-    while bridge_row(&product.db).map(|row| row.1) == before {
+    while catches_sigint(child.id()) != Some(true) {
+        running(&mut child, "it armed Ctrl-C");
+        assert!(Instant::now() < deadline, "Ctrl-C was not armed");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // The barrier. A failed assertion drops this connection, which releases
+    // the lock, so nothing is left held.
+    let barrier = rusqlite::Connection::open(&product.db).unwrap();
+    barrier.busy_timeout(Duration::from_secs(10)).unwrap();
+    barrier.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let admitted: i64 = barrier
+        .query_row(
+            "SELECT COUNT(*) FROM commands WHERE kind='request_verification'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(admitted, 0, "the settle finished before the barrier");
+    // The bridge of this invocation is up and has answered the handshake.
+    // The settle is at its next write, or about to reach it, and stays there.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !bridge_control(&product.db)
+        .is_some_and(|(generation, phase)| Some(generation) != earlier && phase == "opened")
+    {
+        running(&mut child, "its bridge opened");
         assert!(
             Instant::now() < deadline,
             "the settle did not open a bridge"
@@ -1596,6 +1678,16 @@ fn cli_sigint_during_a_persist_only_request_verification_cancels_with_cgroup_pro
         .status()
         .unwrap();
     assert!(status.success());
+    // The handler restores the default disposition after it has set the
+    // stop, so this shows that the stop is set.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while catches_sigint(child.id()) != Some(false) {
+        running(&mut child, "its handler ran");
+        assert!(Instant::now() < deadline, "the handler did not run");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    barrier.execute_batch("ROLLBACK").unwrap();
+    drop(barrier);
     let output = child.wait_with_output().unwrap();
     let error = serde_json::from_slice::<Value>(&output.stderr).unwrap_or(Value::Null);
     assert_eq!(
@@ -1611,9 +1703,9 @@ fn cli_sigint_during_a_persist_only_request_verification_cancels_with_cgroup_pro
         switchyard_core::Host::export_document(&product.db, &product.mission, "s2-2").unwrap();
     let commands = export["commands"].as_array().unwrap();
     assert!(
-        commands
-            .iter()
-            .all(|command| command["kind"] != "request_verification"),
+        commands.iter().all(|command| {
+            command["kind"] != "request_verification" && command["kind"] != "detect_uncertainty"
+        }),
         "{export}"
     );
     let receipt = &commands
