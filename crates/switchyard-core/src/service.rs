@@ -226,9 +226,11 @@ pub struct Host {
     /// One clock per attempt id. A host can hold a mission and its
     /// successor, or two missions, and each attempt has its own wall.
     attempt_clocks: std::collections::BTreeMap<String, crate::budget::AttemptClock>,
-    /// Operation ids of quarantined Linux `exec_start` effects whose own
-    /// cgroup the stop path of this process proved empty while the mission
-    /// was cancelling. Read only by the `confirm_cancelled` gate. Each stop
+    /// Operation ids of quarantined Linux writer effects whose own cgroup
+    /// the stop path of this process proved empty while the mission was
+    /// cancelling: an `exec_start`, entered or only released, and a
+    /// `write_file`. A verifier row and a row of unknown kind are never
+    /// entered. Read only by the `confirm_cancelled` gate. Each stop
     /// dispatch proves again, so an entry is never older than that dispatch.
     cancel_quiescent: std::collections::BTreeSet<String>,
     /// Test seam: after a successor insert, bump the source revision so the

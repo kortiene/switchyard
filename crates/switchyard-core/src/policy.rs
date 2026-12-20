@@ -14,10 +14,12 @@ use crate::transitions::TargetSpec;
 pub struct Facts {
     pub ops_blocked: bool,
     /// The gate of `confirm_cancelled`. It is `ops_blocked`, except that a
-    /// quarantined Linux `exec_start` whose own cgroup this host has just
-    /// proved empty does not hold a cancellation back. That effect stays
+    /// quarantined Linux writer effect whose own cgroup this host has just
+    /// proved empty does not hold a cancellation back: an `exec_start`,
+    /// entered or only released, and a `write_file`. That effect stays
     /// `uncertain`: its outcome is unknown and no receipt is written for it.
-    /// Every other command reads `ops_blocked`.
+    /// A verifier row and a row of unknown kind still hold it back. Every
+    /// other command reads `ops_blocked`.
     pub cancel_blocked: bool,
     pub verification: Option<VerificationFact>,
     pub delivery: Option<DeliveryRecord>,

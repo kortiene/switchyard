@@ -210,6 +210,13 @@ mod os {
     pub(in crate::service) struct LinuxSession {
         config: LinuxExecutionConfig,
         active: std::collections::BTreeMap<String, ActiveExec>,
+        /// Writers the confined stop path took off `active` itself and has
+        /// not settled yet: its proof failed, and a later stop in this
+        /// process retries it. Nothing else is entered here. A writer that
+        /// left `active` any other way has an outcome this process does not
+        /// know, and a stop never records it as cancelled.
+        #[cfg(feature = "pi-contract")]
+        stopping: std::collections::BTreeSet<String>,
     }
 
     struct ActiveExec {
@@ -261,6 +268,8 @@ mod os {
             Self {
                 config,
                 active: std::collections::BTreeMap::new(),
+                #[cfg(feature = "pi-contract")]
+                stopping: std::collections::BTreeSet::new(),
             }
         }
     }
@@ -589,11 +598,11 @@ mod os {
                 if effect.started_generation != self.generation() {
                     return Err(Error::guard("stale supervised process"));
                 }
-                self.linux
-                    .as_mut()
-                    .expect("active Linux session")
-                    .active
-                    .remove(&id);
+                let session = self.linux.as_mut().expect("active Linux session");
+                session.active.remove(&id);
+                // Until its receipt is written this writer is one the stop
+                // path took, which is what a retry in this process reads.
+                session.stopping.insert(id.clone());
                 let proof = self.prove_effect(&effect)?;
                 self.store.save_linux_quiescence(&id, &proof)?;
                 if proof["proven"] == true
@@ -602,6 +611,7 @@ mod os {
                 {
                     let receipt = cancelled_writer_receipt(&id, &effect.payload_hash);
                     self.complete_start_cancelled(&id, &effect.payload_hash, &receipt, &proof)?;
+                    self.forget_stopping(&id);
                 }
             }
             // A host killed between admitting a stop and delivering it is not
@@ -614,20 +624,32 @@ mod os {
 
         /// Settle every entered `exec_start` this host is not supervising.
         ///
+        /// Only a writer row is settled here, in any state and whoever
+        /// launched it. A verifier row belongs to the reconcile. A row of
+        /// unknown kind is never interpreted, so it is not killed, proved,
+        /// completed or excused: the reconcile quarantines it and it blocks
+        /// the stop.
+        ///
         /// A row that is still `entered` or `running` was not quarantined: a
-        /// stop reached it before any reconcile did, after its host died or
-        /// after an unproven stop in this process. Its leaf is killed and
+        /// stop reached it before any reconcile did. Its leaf is killed and
         /// proved either way.
         ///
-        /// A writer this generation launched was alive in this process, and
-        /// nothing but this stop path took it off the supervisor. Killing
-        /// that leaf is the cancellation, and one receipt records it.
+        /// A `cancelled` receipt is written for one writer only: the one the
+        /// stop path of this process took off the supervisor itself, in a
+        /// pass whose proof failed (`LinuxSession::stopping`). It was held
+        /// as live when the stop took it, so killing its leaf is the
+        /// cancellation, as it is in the pass that proves at once.
         ///
-        /// A writer of an earlier generation was never seen by this process.
-        /// It may have finished before the kill, so no `cancelled` receipt is
-        /// written for it. The row is quarantined with the proof stored on
-        /// it, and from there it is the quarantined row described next: a
-        /// cancellation settles over it in this pass, a pause stays blocked.
+        /// Every other writer has an outcome this process does not know, and
+        /// no `cancelled` receipt is written for it. That is a writer of an
+        /// earlier generation, which this process never saw. It is also a
+        /// writer of this generation that left the supervisor some other way:
+        /// its child exited and left no readable result, or its bridge exited
+        /// inside a call and the supervisor dropped it. Any of them may have
+        /// finished before the kill. The row is quarantined with the proof
+        /// stored on it, and from there it is the quarantined row described
+        /// next: a cancellation settles over it in this pass, a pause stays
+        /// blocked.
         ///
         /// A quarantined row is different. Its owner died without capturing
         /// an outcome, and the writer may have finished before anything
@@ -684,10 +706,14 @@ mod os {
                 {
                     continue;
                 }
+                // A verifier row and a row of unknown kind stay blocking,
+                // from either branch below.
+                use crate::persistence::linux_execution::{ExecutionKind, execution_kind};
+                if execution_kind(&effect.request_json) != ExecutionKind::Writer {
+                    continue;
+                }
                 if quarantined {
-                    // A verifier row and a row of unknown kind stay blocking.
-                    use crate::persistence::linux_execution::{ExecutionKind, execution_kind};
-                    if cancelling && execution_kind(&effect.request_json) == ExecutionKind::Writer {
+                    if cancelling {
                         let proof = self.rekill_writer_leaf(&effect)?;
                         self.store
                             .save_linux_quiescence(&view.operation_id, &proof)?;
@@ -708,7 +734,12 @@ mod os {
                 }
                 self.store
                     .save_linux_quiescence(&view.operation_id, &proof)?;
-                if effect.started_generation == self.generation() {
+                let stop_took_it = effect.started_generation == self.generation()
+                    && self
+                        .linux
+                        .as_ref()
+                        .is_some_and(|session| session.stopping.contains(&view.operation_id));
+                if stop_took_it {
                     let receipt =
                         cancelled_writer_receipt(&view.operation_id, &effect.payload_hash);
                     self.complete_start_cancelled(
@@ -717,12 +748,14 @@ mod os {
                         &receipt,
                         &proof,
                     )?;
+                    self.forget_stopping(&view.operation_id);
                 } else {
-                    // An earlier owner launched this writer and died without
-                    // an outcome. Nothing in this process saw it alive, and
-                    // it may have finished before this kill. It is
-                    // quarantined, like the reconcile would have done, with
-                    // its leaf proved empty.
+                    // The stop path did not take this writer off the
+                    // supervisor. An earlier owner launched it and died, or
+                    // this process dropped it without an outcome. It may
+                    // have finished before this kill. It is quarantined,
+                    // like the reconcile would have done, with its leaf
+                    // proved empty.
                     self.store.quarantine_linux(&view.operation_id)?;
                     if cancelling {
                         self.cancel_quiescent.insert(view.operation_id.clone());
@@ -730,6 +763,13 @@ mod os {
                 }
             }
             Ok(())
+        }
+
+        #[cfg(feature = "pi-contract")]
+        fn forget_stopping(&mut self, id: &str) {
+            if let Some(session) = self.linux.as_mut() {
+                session.stopping.remove(id);
+            }
         }
 
         pub(super) fn terminate_linux_writers_os(&mut self, mission_id: &str) -> Result<()> {

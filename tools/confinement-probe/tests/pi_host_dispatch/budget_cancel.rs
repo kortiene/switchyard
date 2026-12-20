@@ -307,6 +307,70 @@ fn cancel_settles_over_any_quarantined_writer_row_whose_leaf_is_empty() {
     }
 }
 
+/// A row of unknown kind is not interpreted before a reconcile has
+/// quarantined it either. It is still `running` here, with a real leaf that
+/// is empty in this boot. The stop path used to kill and prove that leaf
+/// without reading the kind. For a row an earlier owner launched it then
+/// excused the row, and the first cancel pass confirmed. For a row of this
+/// generation it wrote a `cancelled` receipt. Neither happens now: the row
+/// gets no receipt, the reconcile quarantines it, and it blocks this pass
+/// and the next.
+#[test]
+fn a_running_row_of_unknown_kind_blocks_the_first_cancel_pass() {
+    for (name, earlier_owner) in [("unknown-earlier", true), ("unknown-current", false)] {
+        let (world, host) = World::new("answer");
+        // A second owner, so the generation before this one is a real one.
+        drop(host);
+        let mut host = world.reopen();
+        let leaf = quarantined_writer(&world, &host, name, &this_boot());
+        let generation = if earlier_owner {
+            host.generation() - 1
+        } else {
+            host.generation()
+        };
+        let conn = rusqlite::Connection::open(world.db()).unwrap();
+        let stored: String = conn
+            .query_row(
+                "SELECT request_json FROM linux_execution_effects WHERE operation_id=?1",
+                [name],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut request: Value = serde_json::from_str(&stored).unwrap();
+        request["kind"] = "other".into();
+        conn.execute(
+            "UPDATE linux_execution_effects
+             SET state='running', request_json=?2, started_generation=?3
+             WHERE operation_id=?1",
+            rusqlite::params![name, request.to_string(), generation],
+        )
+        .unwrap();
+        drop(conn);
+        let first = host.interrupt_operator(&world.mission).unwrap();
+        assert_eq!(first.phase, Phase::Cancelling, "{name}: first pass");
+        assert_eq!(
+            commands_of_kind(&host, &world.mission, "confirm_cancelled"),
+            0,
+            "{name}: first pass"
+        );
+        let (state, receipt, _) = writer_row(&world, name);
+        assert_eq!(state, "uncertain", "{name}");
+        assert!(receipt.is_none(), "{name}: {receipt:?}");
+        let second = host.interrupt_operator(&world.mission).unwrap();
+        assert_eq!(second.phase, Phase::Cancelling, "{name}: second pass");
+        assert_eq!(
+            commands_of_kind(&host, &world.mission, "confirm_cancelled"),
+            0,
+            "{name}: second pass"
+        );
+        let (state, receipt, _) = writer_row(&world, name);
+        assert_eq!(state, "uncertain", "{name}");
+        assert!(receipt.is_none(), "{name}: {receipt:?}");
+        // A cgroup directory is removed with `rmdir`; its files cannot be unlinked.
+        let _ = std::fs::remove_dir(&leaf);
+    }
+}
+
 /// The quarantined row stays unresolved after the cancel settled over it,
 /// so the execution block is still set. `recover` and `dispatch_pending`
 /// deliver the cancel inside their blocked branch. They used to return
