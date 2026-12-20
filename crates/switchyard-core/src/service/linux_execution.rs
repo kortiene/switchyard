@@ -631,7 +631,10 @@ mod os {
         /// while the mission is cancelling the leaf is killed and proved, the
         /// proof is stored on the row, and the row is noted for
         /// [`Host::cancel_blocked`]. The row stays `uncertain`. A pause leaves
-        /// it untouched and stays blocked by it.
+        /// it untouched and stays blocked by it. This holds for every
+        /// quarantined writer row: a `write_file`, and a start that was
+        /// released and never reported entry. A row with no recorded leaf is
+        /// unproven and keeps blocking.
         #[cfg(feature = "pi-contract")]
         fn settle_unsupervised_writer(&mut self, mission_id: &str) -> Result<()> {
             let cancelling =
@@ -645,11 +648,16 @@ mod os {
                 // The mission bridge leaf is a different cgroup and is not
                 // this proof. Each writer is proved by `rekill_and_prove` of
                 // its own leaf.
-                if view.method != "exec_start"
-                    || view.receipt_retained
+                //
+                // Only an entered `exec_start` is completed here. A
+                // quarantined row of any writer method is only proved, for a
+                // cancellation, whether or not it reached its sandbox: the
+                // helper joins its leaf before it is released.
+                let quarantined = view.state == "uncertain";
+                if view.receipt_retained
                     || view.superseded
-                    || !view.entered
                     || !matches!(view.state.as_str(), "entered" | "running" | "uncertain")
+                    || (!quarantined && (view.method != "exec_start" || !view.entered))
                 {
                     continue;
                 }
@@ -665,13 +673,15 @@ mod os {
                     .linux_effect(&view.operation_id)?
                     .ok_or(Error::NotFound)?;
                 if effect.mission_id != mission_id
-                    || effect.entered_at.is_none()
                     || effect.receipt_json.is_some()
+                    || (!quarantined && effect.entered_at.is_none())
                 {
                     continue;
                 }
-                if view.state == "uncertain" {
-                    if cancelling {
+                if quarantined {
+                    // A verifier row and a row of unknown kind stay blocking.
+                    use crate::persistence::linux_execution::{ExecutionKind, execution_kind};
+                    if cancelling && execution_kind(&effect.request_json) == ExecutionKind::Writer {
                         let proof = self.rekill_writer_leaf(&effect)?;
                         self.store
                             .save_linux_quiescence(&view.operation_id, &proof)?;

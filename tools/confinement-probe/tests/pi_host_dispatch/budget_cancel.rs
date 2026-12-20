@@ -243,6 +243,70 @@ fn cancel_settles_over_a_quarantined_writer_and_keeps_its_outcome_unknown() {
     let _ = std::fs::remove_dir(&leaf);
 }
 
+/// The same holds for every quarantined writer row, not only a start that
+/// reported entry. A `write_file`, and a start that was released and never
+/// reported entry, both used to keep the mission in `cancelling`. A row
+/// whose kind this host does not know is not proved and still blocks.
+#[test]
+fn cancel_settles_over_any_quarantined_writer_row_whose_leaf_is_empty() {
+    for (name, settles) in [
+        ("quiet-write", true),
+        ("released-start", true),
+        ("unknown-kind", false),
+    ] {
+        let (world, mut host) = World::new("answer");
+        let leaf = quarantined_writer(&world, &host, name, &this_boot());
+        let conn = rusqlite::Connection::open(world.db()).unwrap();
+        let stored: String = conn
+            .query_row(
+                "SELECT request_json FROM linux_execution_effects WHERE operation_id=?1",
+                [name],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut request: Value = serde_json::from_str(&stored).unwrap();
+        match name {
+            "quiet-write" => {
+                request["operation"] =
+                    serde_json::json!({"method": "write_file", "path": "a", "content": "b"});
+            }
+            "unknown-kind" => request["kind"] = "other".into(),
+            _ => {}
+        }
+        conn.execute(
+            "UPDATE linux_execution_effects SET request_json=?2 WHERE operation_id=?1",
+            rusqlite::params![name, request.to_string()],
+        )
+        .unwrap();
+        if name == "released-start" {
+            conn.execute(
+                "UPDATE linux_execution_effects SET entered_at=NULL, released_at=1
+                 WHERE operation_id=?1",
+                [name],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        let settled = host.interrupt_operator(&world.mission).unwrap();
+        let (state, receipt, quiescence) = writer_row(&world, name);
+        assert_eq!(state, "uncertain", "{name}");
+        assert!(receipt.is_none(), "{name}: {receipt:?}");
+        if settles {
+            assert_eq!(settled.phase, Phase::Cancelled, "{name}");
+            assert_eq!(quiescence["proven"], true, "{name}: {quiescence}");
+        } else {
+            assert_eq!(settled.phase, Phase::Cancelling, "{name}");
+            assert_eq!(
+                commands_of_kind(&host, &world.mission, "confirm_cancelled"),
+                0,
+                "{name}"
+            );
+        }
+        // A cgroup directory is removed with `rmdir`; its files cannot be unlinked.
+        let _ = std::fs::remove_dir(&leaf);
+    }
+}
+
 /// The quarantined row stays unresolved after the cancel settled over it,
 /// so the execution block is still set. `recover` and `dispatch_pending`
 /// deliver the cancel inside their blocked branch. They used to return
