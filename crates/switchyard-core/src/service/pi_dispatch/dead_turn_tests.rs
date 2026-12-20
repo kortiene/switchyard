@@ -527,10 +527,12 @@ fn confined_pi_dead_turn_released_without_entry_is_unsettled_before_the_reconcil
     let view = ledger.view(&host);
     assert_eq!(view.released, Some(true));
     assert!(!view.entered && !view.receipt_retained && !view.superseded);
-    assert!(
-        matches!(view.state.as_str(), "prepared" | "uncertain"),
-        "the released row was settled without proof: {}",
-        view.state
+    // This host has no Linux backend, so the reconcile cannot prove the leaf
+    // and leaves the row as it is. With the backend it quarantines the row
+    // to `uncertain`, which `pi_host_dispatch::sigkill_windows` asserts.
+    assert_eq!(
+        view.state, "prepared",
+        "the released row was settled without proof"
     );
     assert!(host.store.linux_execution_blocked(&ledger.mission).unwrap());
 
