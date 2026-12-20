@@ -281,8 +281,9 @@ fn released_start_is_unsettled_turn(stage: &str, entered: bool) {
     // The operator cannot return the attempt to work. The confined adapter
     // certifies no mission fact, so its authority gate refuses an operator's
     // explicit recovery before policy reads the effect. On an adapter that
-    // passes the gate, policy refuses the same request over this row, which
-    // `dead_turn_tests` asserts. The refusal records nothing.
+    // passes the gate, policy refuses the same request while a row blocks.
+    // `dead_turn_tests` asserts that for the released row with no entry.
+    // The refusal records nothing.
     let refused = host
         .admit(AdmitRequest {
             command_id: None,
