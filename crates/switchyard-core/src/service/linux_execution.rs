@@ -2784,6 +2784,211 @@ mod os {
         );
     }
 
+    /// A receipt is written only under a proof that the leaf is empty, and
+    /// that holds for a captured receipt as it does for `cancelled`. The
+    /// writer here had written its result and not announced it, so the stop
+    /// takes it. Its leaf cannot be proved: it is gone, or another directory
+    /// stands at its path. Neither proof of the pass is `proven`, so the
+    /// result is not made a receipt. The row is quarantined, the result stays
+    /// where the supervisor left it, and the row blocks a pause and a cancel.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_stop_writes_no_receipt_while_the_leaf_is_not_proved_empty() {
+        for case in ["gone", "replaced"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut host, mission, start_id, leaf) = host_with_started_writer(dir.path(), case);
+            let scratch = dir.path().join("scratch");
+            fs::create_dir(&scratch).unwrap();
+            let result = json!({"disposition": "exited", "exitCode": 0, "stdout": "done\n"});
+            fs::write(scratch.join("result.json"), result.to_string()).unwrap();
+            let mut unannounced = running_active(scratch.clone());
+            unannounced.cgroup = leaf.clone();
+            let session = host.linux.as_mut().unwrap();
+            session.active.insert(start_id.clone(), unannounced);
+            if case == "gone" {
+                fs::remove_dir_all(&leaf.path).unwrap();
+            } else {
+                // The recorded leaf still exists under another name, so the
+                // directory made at its path is a different one.
+                fs::rename(&leaf.path, dir.path().join("moved-leaf")).unwrap();
+                fs::create_dir(&leaf.path).unwrap();
+                fs::write(leaf.path.join("cgroup.events"), "populated 0\n").unwrap();
+            }
+
+            host.stop_confined_linux_writers(&mission).unwrap();
+
+            let effect = host.store.linux_effect(&start_id).unwrap().unwrap();
+            assert_eq!(effect.state, "uncertain", "{case}");
+            assert!(effect.receipt_json.is_none(), "{case}");
+            let proof: Value =
+                serde_json::from_str(effect.quiescence_json.as_deref().unwrap()).unwrap();
+            assert_eq!(proof["proven"], false, "{case}: {proof}");
+            assert!(
+                !host.linux.as_ref().unwrap().active.contains_key(&start_id),
+                "{case}"
+            );
+            // Nothing was decided, so nothing was read out of the result.
+            assert_eq!(
+                fs::read_to_string(scratch.join("result.json")).unwrap(),
+                result.to_string(),
+                "{case}"
+            );
+            // The row holds a pause back, and a cancel as well: this pass
+            // proved nothing about its leaf.
+            assert!(host.store.ops_blocked(&mission).unwrap(), "{case}");
+            assert!(host.cancel_blocked(&mission).unwrap(), "{case}");
+            assert!(!host.cancel_quiescent.contains(&start_id), "{case}");
+        }
+    }
+
+    /// The entry stays in `stopping` when the write of the receipt fails,
+    /// and the scratch directory stays with it, so the retry decides the
+    /// receipt again from the same result. The leaf is proved empty in the
+    /// first pass here, and the ledger refuses the write. The two earlier
+    /// retry tests fail at the proof, before a receipt is decided.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_stop_whose_receipt_write_fails_decides_the_receipt_again_on_the_retry() {
+        for case in ["it left a result", "it left none"] {
+            let left_a_result = case == "it left a result";
+            let dir = tempfile::tempdir().unwrap();
+            let (mut host, mission, start_id, leaf) = host_with_started_writer(dir.path(), case);
+            let scratch = dir.path().join("scratch");
+            fs::create_dir(&scratch).unwrap();
+            let result = json!({"disposition": "exited", "exitCode": 0, "stdout": "done\n"});
+            if left_a_result {
+                fs::write(scratch.join("result.json"), result.to_string()).unwrap();
+            }
+            let mut writer = running_active(scratch.clone());
+            writer.cgroup = leaf.clone();
+            let session = host.linux.as_mut().unwrap();
+            session.active.insert(start_id.clone(), writer);
+            let ledger = rusqlite::Connection::open(dir.path().join("mission.sqlite")).unwrap();
+            ledger
+                .execute_batch(
+                    "CREATE TRIGGER refuse_receipt BEFORE UPDATE OF state ON linux_execution_effects
+                     WHEN NEW.state='completed'
+                     BEGIN SELECT RAISE(ABORT, 'injected receipt write failure'); END;",
+                )
+                .unwrap();
+
+            let error = host.stop_confined_linux_writers(&mission).unwrap_err();
+            assert_eq!(error.category(), "storage_failed", "{case}: {error}");
+            let effect = host.store.linux_effect(&start_id).unwrap().unwrap();
+            assert_eq!(effect.state, "running", "{case}");
+            assert!(effect.receipt_json.is_none(), "{case}");
+            // The leaf was proved before the write was tried.
+            let proof: Value =
+                serde_json::from_str(effect.quiescence_json.as_deref().unwrap()).unwrap();
+            assert_eq!(proof["proven"], true, "{case}: {proof}");
+            assert!(
+                host.linux
+                    .as_ref()
+                    .unwrap()
+                    .stopping
+                    .contains_key(&start_id),
+                "{case}"
+            );
+            // What the writer left is still there for the retry to read.
+            assert_eq!(
+                scratch.join("result.json").exists(),
+                left_a_result,
+                "{case}"
+            );
+
+            ledger.execute_batch("DROP TRIGGER refuse_receipt").unwrap();
+            host.stop_confined_linux_writers(&mission).unwrap();
+
+            let effect = host.store.linux_effect(&start_id).unwrap().unwrap();
+            assert_eq!(effect.state, "completed", "{case}");
+            let receipt: Value =
+                serde_json::from_str(effect.receipt_json.as_deref().unwrap()).unwrap();
+            let expected = if left_a_result {
+                captured_receipt(&start_id, &effect.payload_hash, &result, &leaf)
+            } else {
+                cancelled_writer_receipt(&start_id, &effect.payload_hash)
+            };
+            assert_eq!(receipt, expected, "{case}");
+            assert!(
+                !host
+                    .linux
+                    .as_ref()
+                    .unwrap()
+                    .stopping
+                    .contains_key(&start_id),
+                "{case}"
+            );
+            if left_a_result {
+                assert!(!scratch.exists(), "{case}");
+            }
+        }
+    }
+
+    /// No proper prefix of a result document is a result. The helper writes
+    /// the document in place as one compact JSON object, so its last byte is
+    /// the closing brace and a reader can meet any shorter length. The test
+    /// above sends four lengths through a whole stop. This one reads every
+    /// length with the reader the stop uses. The document has the fields the
+    /// helper writes. Its output holds what would end the document early for
+    /// a reader that took less than the whole file: a quote and a brace, a
+    /// backslash before them, a whole object, an object inside the document,
+    /// and characters longer than one byte.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_stop_takes_no_proper_prefix_of_a_result_as_a_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let taken = TakenWriter {
+            scratch: dir.path().to_path_buf(),
+            cgroup: CgroupIdentity {
+                path: dir.path().join("leaf"),
+                dev: 1,
+                ino: 1,
+                boot_id: "test-boot".into(),
+            },
+        };
+        let result = json!({
+            "disposition": "exited",
+            "exitCode": 0,
+            "stdout": "done \"} {\"disposition\":\"exited\"} \\\"}\n\u{e9}\u{4e16}\u{1f512}",
+            "stderr": "",
+            "stdoutTruncated": false,
+            "stderrTruncated": false,
+            "helper": {"ok": true, "disposition": "written"},
+            "workloadEntered": true,
+            "settle": true,
+            "pidsMaxEvents": 0,
+            "oomKills": 0,
+            "quiescenceProven": true,
+            "quiescenceReason": "populated 0",
+        });
+        // As the helper's `write_result` serializes it.
+        let whole = serde_json::to_string(&result).unwrap();
+        assert!(whole.ends_with('}'), "{whole}");
+        let file = dir.path().join("result.json");
+        let bare = cancelled_writer_receipt("op", "hash");
+
+        // No file at all.
+        assert_eq!(
+            stopped_writer_receipt("op", "hash", &taken),
+            (bare.clone(), false)
+        );
+        for written in 0..whole.len() {
+            fs::write(&file, &whole.as_bytes()[..written]).unwrap();
+            assert_eq!(
+                stopped_writer_receipt("op", "hash", &taken),
+                (bare.clone(), false),
+                "{written} of {} bytes",
+                whole.len()
+            );
+        }
+        // Only the whole document is a result.
+        fs::write(&file, &whole).unwrap();
+        assert_eq!(
+            stopped_writer_receipt("op", "hash", &taken),
+            (captured_receipt("op", "hash", &result, &taken.cgroup), true)
+        );
+    }
+
     /// A started writer row with a recorded leaf, and the session that
     /// supervises it. The leaf is a directory whose `cgroup.events` the test
     /// writes, so proving it needs no cgroup delegation.
