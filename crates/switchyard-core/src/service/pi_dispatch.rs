@@ -345,6 +345,14 @@ impl Host {
             .map(|command| command.request_id)
             .take(32)
             .collect();
+        // The confinement probe makes this inspect fail in the bridge: the
+        // frame that names this id is too long to send.
+        #[cfg(feature = "test-fixtures")]
+        let ids = {
+            let mut ids = ids;
+            ids.extend(self.confined_mut()?.take_oversized_turn_inspect_id());
+            ids
+        };
         let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
         // One signal: `pi.live.run` on the pi.live document. Inspect failure
         // is fail-closed in this process; a later ensure would not re-check.
@@ -1656,6 +1664,17 @@ impl Host {
     #[cfg(feature = "test-fixtures")]
     pub fn pass_time_before_next_work_for_test(&mut self, step: std::time::Duration) -> Result<()> {
         self.confined_mut()?.pass_time_before_next_work(step);
+        Ok(())
+    }
+
+    /// The inspect after the next open of this host, the one that asks the
+    /// new bridge about the previous generation's turn, names one request id
+    /// longer than a host frame, once. The bridge refuses to send that
+    /// frame, so the inspect fails and the bridge was not asked. The
+    /// confinement probe has no stored request id of that length to offer.
+    #[cfg(feature = "test-fixtures")]
+    pub fn oversize_turn_inspect_for_test(&mut self) -> Result<()> {
+        self.confined_mut()?.oversize_turn_inspect();
         Ok(())
     }
 

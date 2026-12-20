@@ -97,6 +97,17 @@ fn pins() -> &'static Pins {
     })
 }
 
+/// The most bytes one host frame may carry. The confinement probe builds a
+/// request id longer than this, which [`PiBridge`] refuses to send.
+#[cfg(all(
+    feature = "test-fixtures",
+    feature = "linux-execution",
+    target_os = "linux"
+))]
+pub(super) fn max_frame() -> usize {
+    pins().bridge.max_frame
+}
+
 pub fn adapter_fingerprint() -> String {
     payload_hash(&json!([
         include_str!("../../../../runtime/pi-source/src/protocol.ts"),
