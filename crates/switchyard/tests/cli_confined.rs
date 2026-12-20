@@ -1546,6 +1546,36 @@ fn cli_sigint_while_an_inspect_is_outstanding_cancels_with_cgroup_proof() {
     assert!(receipt["cgroup"].is_object(), "{receipt}");
 }
 
+/// A spawned command that is killed and reaped when a failed assertion drops
+/// it while it still runs.
+struct Reaped(Option<std::process::Child>);
+
+impl Reaped {
+    /// The pid, after checking that the command has not ended.
+    fn running(&mut self, waiting_for: &str) -> u32 {
+        let child = self.0.as_mut().expect("the command was collected");
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the command ended before {waiting_for}"
+        );
+        child.id()
+    }
+
+    fn finish(mut self) -> std::process::Output {
+        let child = self.0.take().expect("the command was collected");
+        child.wait_with_output().unwrap()
+    }
+}
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 /// `mission command --kind request_verification --persist-only`. The flag
 /// skips both dispatches, and the admission still settles: it opens the
 /// bridge and stops it under proof. Ctrl-C used to keep its default
@@ -1626,29 +1656,27 @@ fn cli_sigint_during_a_persist_only_request_verification_cancels_with_cgroup_pro
         "an earlier invocation left its bridge open: {earlier:?}"
     );
     let earlier = earlier.map(|(generation, _)| generation);
-    let mut child = command(
-        "request_verification",
-        revision,
-        json!({"quiescent": false}).to_string(),
-    )
-    .spawn()
-    .unwrap();
-    let running = |child: &mut std::process::Child, waiting_for: &str| {
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "the command ended before {waiting_for}"
-        );
-    };
+    let mut child = Reaped(Some(
+        command(
+            "request_verification",
+            revision,
+            json!({"quiescent": false}).to_string(),
+        )
+        .spawn()
+        .unwrap(),
+    ));
+    let pid = child.0.as_ref().expect("just spawned").id();
     // Armed: the command has opened its host and is about to admit. The
     // settle writes nothing before its bridge has answered the handshake.
     let deadline = Instant::now() + Duration::from_secs(60);
-    while catches_sigint(child.id()) != Some(true) {
-        running(&mut child, "it armed Ctrl-C");
+    while catches_sigint(pid) != Some(true) {
+        child.running("it armed Ctrl-C");
         assert!(Instant::now() < deadline, "Ctrl-C was not armed");
         std::thread::sleep(Duration::from_millis(1));
     }
     // The barrier. A failed assertion drops this connection, which releases
-    // the lock, so nothing is left held.
+    // the lock, and then kills and reaps the command, so nothing is left
+    // held or running.
     let barrier = rusqlite::Connection::open(&product.db).unwrap();
     barrier.busy_timeout(Duration::from_secs(10)).unwrap();
     barrier.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -1666,34 +1694,43 @@ fn cli_sigint_during_a_persist_only_request_verification_cancels_with_cgroup_pro
     while !bridge_control(&product.db)
         .is_some_and(|(generation, phase)| Some(generation) != earlier && phase == "opened")
     {
-        running(&mut child, "its bridge opened");
+        child.running("its bridge opened");
         assert!(
             Instant::now() < deadline,
             "the settle did not open a bridge"
         );
         std::thread::sleep(Duration::from_millis(2));
     }
+    // The command's next ledger write waits behind the barrier from about
+    // here, for at most the 5 seconds of its busy timeout. The lock has to
+    // be released within that, or the command fails with `database is
+    // locked` for a reason that is this test's and not the stop's.
+    let opened = Instant::now();
     let status = Command::new("kill")
-        .args(["-INT", &child.id().to_string()])
+        .args(["-INT", &pid.to_string()])
         .status()
         .unwrap();
     assert!(status.success());
     // The handler restores the default disposition after it has set the
     // stop, so this shows that the stop is set.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while catches_sigint(child.id()) != Some(false) {
-        running(&mut child, "its handler ran");
-        assert!(Instant::now() < deadline, "the handler did not run");
+    let deadline = opened + Duration::from_secs(4);
+    while catches_sigint(pid) != Some(false) {
+        child.running("its handler ran");
+        assert!(
+            Instant::now() < deadline,
+            "the handler did not run within 4 s of the bridge opening; the ledger lock this test holds would outlast the command's 5 s busy timeout"
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
     barrier.execute_batch("ROLLBACK").unwrap();
     drop(barrier);
-    let output = child.wait_with_output().unwrap();
+    let held = opened.elapsed();
+    let output = child.finish();
     let error = serde_json::from_slice::<Value>(&output.stderr).unwrap_or(Value::Null);
     assert_eq!(
         output.status.code(),
         Some(2),
-        "SIGINT was not handled: stderr {error} stdout {}",
+        "SIGINT was not handled (this test held the ledger lock for {held:?} after the bridge opened; past 5 s the command fails with `database is locked`): stderr {error} stdout {}",
         String::from_utf8_lossy(&output.stdout)
     );
     let message = error["error"]["message"].as_str().unwrap_or_default();
