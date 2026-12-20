@@ -639,6 +639,11 @@ fn assert_one_cancellation(
 
 struct LiveStop {
     cancel: bool,
+    /// The host that launched the writer was killed, and another process
+    /// delivers the stop. That process never saw the writer alive, so it
+    /// quarantines the row and writes no `cancelled` receipt for it. A pause
+    /// stays unconfirmed over that row. A cancel settles over it.
+    owner_died: bool,
     continue_request: String,
     operation: String,
     cgroup: PathBuf,
@@ -650,6 +655,8 @@ struct LiveStop {
 fn assert_live_hold_stopped(host: &Host, world: &World, expected: &LiveStop) {
     let cancel = expected.cancel;
     let (_, kind, phase, confirm) = stop_case(cancel);
+    let settled = cancel || !expected.owner_died;
+    let phase = if settled { phase } else { Phase::Pausing };
     let snap = host.snapshot(&world.mission).unwrap();
     assert_eq!(snap.phase, phase, "cancel={cancel}");
     let value = snap.to_json();
@@ -660,19 +667,21 @@ fn assert_live_hold_stopped(host: &Host, world: &World, expected: &LiveStop) {
         events.split('\n').any(|line| line == "populated 0"),
         "{proof}"
     );
-    assert_eq!(value["executionBlocked"], false);
-    assert_eq!(
-        command_origin(host, &world.mission, confirm),
-        "host_supervisor"
-    );
+    assert_eq!(value["executionBlocked"], expected.owner_died);
     let confirms: Vec<_> = value["commands"]
         .as_array()
         .unwrap()
         .iter()
         .filter(|command| command["kind"] == confirm)
         .collect();
-    assert_eq!(confirms.len(), 1);
-    assert_eq!(confirms[0]["origin"], "host_supervisor");
+    assert_eq!(confirms.len(), usize::from(settled), "cancel={cancel}");
+    if settled {
+        assert_eq!(
+            command_origin(host, &world.mission, confirm),
+            "host_supervisor"
+        );
+        assert_eq!(confirms[0]["origin"], "host_supervisor");
+    }
     let stop = row(&value, kind);
     assert_eq!(stop["state"], "acknowledged");
     let (state, receipt) = command_stored(&world.db(), kind);
@@ -711,7 +720,12 @@ fn assert_live_hold_stopped(host: &Host, world: &World, expected: &LiveStop) {
         .iter()
         .find(|effect| effect["operationId"] == expected.operation)
         .unwrap();
-    assert_eq!(writer["state"], "completed");
+    if expected.owner_died {
+        assert_eq!(writer["state"], "uncertain");
+        assert_eq!(writer["receiptRetained"], false);
+    } else {
+        assert_eq!(writer["state"], "completed");
+    }
     assert_eq!(writer["quiescence"], "populated 0");
     assert_eq!(writer["superseded"], false);
     assert_eq!(cgroup_populated(&expected.cgroup), 0);
@@ -725,11 +739,19 @@ fn assert_live_hold_stopped(host: &Host, world: &World, expected: &LiveStop) {
         &frozen,
         expected.heartbeat_interval,
     );
-    assert_one_cancellation(
-        &expected.receipts_before,
-        &world.receipts(),
-        &expected.operation,
-    );
+    if expected.owner_died {
+        assert_eq!(
+            world.receipts(),
+            expected.receipts_before,
+            "a receipt was written for a writer this process never observed"
+        );
+    } else {
+        assert_one_cancellation(
+            &expected.receipts_before,
+            &world.receipts(),
+            &expected.operation,
+        );
+    }
     world.origin();
 }
 
@@ -799,6 +821,7 @@ fn host_pending_continue_cannot_block_pause_or_cancel_during_live_process_hold()
             &world,
             &LiveStop {
                 cancel,
+                owner_died: false,
                 continue_request: continue_id,
                 operation,
                 cgroup,
@@ -992,12 +1015,25 @@ fn host_live_process_hold_stop_stops_descendants_once_after_host_kill() {
         // No abort receipt exists yet. Recovery records one; it does not
         // reuse or re-deliver a stored receipt. The writer is still populated.
         assert!(cgroup_populated(&cgroup) > 0);
-        host.recover(&world.mission).unwrap();
+        // Recovery kills the writer and proves its leaf empty. This process
+        // never saw that writer alive, so it cannot say the kill is what
+        // ended it: the row is quarantined and gets no `cancelled` receipt.
+        // The cancel settles over it. The pause is delivered and stays
+        // unconfirmed, and recovery says so.
+        let recovered = |host: &mut Host| match host.recover(&world.mission) {
+            Ok(_) => assert!(cancel, "a pause settled over a quarantined writer"),
+            Err(error) => {
+                assert!(!cancel, "{error}");
+                assert_eq!(error.category(), "execution_blocked", "{error}");
+            }
+        };
+        recovered(&mut host);
         assert_live_hold_stopped(
             &host,
             &world,
             &LiveStop {
                 cancel,
+                owner_died: true,
                 continue_request: continue_id,
                 operation,
                 cgroup: cgroup.clone(),
@@ -1010,10 +1046,17 @@ fn host_live_process_hold_stop_stops_descendants_once_after_host_kill() {
         let frozen = world.receipts();
         let abort = command_stored(&world.db(), kind);
         assert_eq!(host.dispatch_stops(&world.mission).unwrap(), 0);
-        host.recover(&world.mission).unwrap();
+        recovered(&mut host);
         assert_eq!(command_stored(&world.db(), kind), abort);
         assert_eq!(command_stored(&world.db(), "continue").0, "superseded");
         assert_eq!(world.receipts(), frozen);
+        if !cancel {
+            // The way out of the blocked pause is a cancel, which settles
+            // over the quarantined row and still writes it no receipt.
+            let settled = host.interrupt_operator(&world.mission).unwrap();
+            assert_eq!(settled.phase, Phase::Cancelled);
+            assert_eq!(world.receipts(), frozen);
+        }
         assert_eq!(
             fs::read_to_string(world.workspace.join("process.marker")).unwrap(),
             "once\n"

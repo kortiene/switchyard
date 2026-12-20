@@ -616,12 +616,18 @@ mod os {
         ///
         /// A row that is still `entered` or `running` was not quarantined: a
         /// stop reached it before any reconcile did, after its host died or
-        /// after an unproven stop in this process. Killing that leaf is the
-        /// cancellation, and one receipt records it. The current generation
-        /// can settle immediately. A previous owner's `started_generation` is
-        /// rejected by `finish_linux_identity`; the receipt is retained so the
-        /// reconcile that follows this stop can complete it without launching
-        /// the command again.
+        /// after an unproven stop in this process. Its leaf is killed and
+        /// proved either way.
+        ///
+        /// A writer this generation launched was alive in this process, and
+        /// nothing but this stop path took it off the supervisor. Killing
+        /// that leaf is the cancellation, and one receipt records it.
+        ///
+        /// A writer of an earlier generation was never seen by this process.
+        /// It may have finished before the kill, so no `cancelled` receipt is
+        /// written for it. The row is quarantined with the proof stored on
+        /// it, and from there it is the quarantined row described next: a
+        /// cancellation settles over it in this pass, a pause stays blocked.
         ///
         /// A quarantined row is different. Its owner died without capturing
         /// an outcome, and the writer may have finished before anything
@@ -700,10 +706,11 @@ mod os {
                     self.uncertainty(&mission, crate::domain::AttentionReason::ExecutionUncertain)?;
                     continue;
                 }
-                let receipt = cancelled_writer_receipt(&view.operation_id, &effect.payload_hash);
                 self.store
                     .save_linux_quiescence(&view.operation_id, &proof)?;
                 if effect.started_generation == self.generation() {
+                    let receipt =
+                        cancelled_writer_receipt(&view.operation_id, &effect.payload_hash);
                     self.complete_start_cancelled(
                         &view.operation_id,
                         &effect.payload_hash,
@@ -711,11 +718,15 @@ mod os {
                         &proof,
                     )?;
                 } else {
-                    self.store.remember_linux_receipt(
-                        &view.operation_id,
-                        &effect.payload_hash,
-                        &receipt,
-                    )?;
+                    // An earlier owner launched this writer and died without
+                    // an outcome. Nothing in this process saw it alive, and
+                    // it may have finished before this kill. It is
+                    // quarantined, like the reconcile would have done, with
+                    // its leaf proved empty.
+                    self.store.quarantine_linux(&view.operation_id)?;
+                    if cancelling {
+                        self.cancel_quiescent.insert(view.operation_id.clone());
+                    }
                 }
             }
             Ok(())
