@@ -278,7 +278,11 @@ fn released_start_is_unsettled_turn(stage: &str, entered: bool) {
     let repeated = assert_unsettled_and_blocked(&crash, &host, entered, stage);
     assert_eq!(repeated["revision"], recovered["revision"], "{stage}");
 
-    // The operator cannot return the attempt to work over the effect.
+    // The operator cannot return the attempt to work. The confined adapter
+    // certifies no mission fact, so its authority gate refuses an operator's
+    // explicit recovery before policy reads the effect. On an adapter that
+    // passes the gate, policy refuses the same request over this row, which
+    // `dead_turn_tests` asserts. The refusal records nothing.
     let refused = host
         .admit(AdmitRequest {
             command_id: None,
@@ -294,11 +298,22 @@ fn released_start_is_unsettled_turn(stage: &str, entered: bool) {
             },
         })
         .unwrap_err();
+    assert_eq!(refused.category(), "guard_failed", "{stage}: {refused}");
     assert!(
         refused
             .to_string()
-            .contains("unresolved effects block recovery"),
+            .contains("adapter has no mission-fact or execution-quiescence authority"),
         "{stage}: {refused}"
+    );
+    let unchanged = assert_unsettled_and_blocked(&crash, &host, entered, stage);
+    assert_eq!(unchanged["revision"], recovered["revision"], "{stage}");
+    assert!(
+        unchanged["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|command| command["kind"] != "explicit_recovery"),
+        "{stage}: the refused recovery was recorded"
     );
     drop(host);
 

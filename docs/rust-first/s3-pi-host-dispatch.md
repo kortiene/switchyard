@@ -87,8 +87,11 @@ was open, the bridge could not be opened, or the only unresolved row is an
 intent with no GO marker whose leaf could not be proved empty.
 
 The turn goes first because of what each fact keeps. Both reasons name the
-prior phase as `permittedRecoveryTarget`, and explicit recovery is refused under
-both while the effect is unresolved, so neither is the laxer one.
+prior phase as `permittedRecoveryTarget`, and neither opens a way back to it, so
+neither is the laxer one. Policy refuses explicit recovery under both while the
+effect is unresolved. The confined adapter refuses an operator's explicit
+recovery before policy is asked, under every reason, because it certifies no
+mission fact (`validate_admission` in `execution/adapter.rs`).
 `unsettled_turn` carries the turn. `execution_uncertain` carries no receipt, and
 recording it first would drop the only durable note that Pi still holds an open
 run. The exit from `unsettled_turn` is cancel, then `confirm_cancelled` on a
