@@ -59,6 +59,68 @@ observations, not a claim that a process is currently alive or dead. Inspection
 takes no owner lock and does not reconcile. Schema v10 adds one diagnostic table;
 historical inspection remains read-only and forward upgrades retain old rows.
 
+## A host killed during a turn
+
+`unsettled_turn` and `execution_uncertain` can describe the same crash. A
+SIGKILL leaves `pi.live.run` set, because `endRun` never ran, and it can leave a
+Linux effect that was released with no receipt. The reason recorded is decided
+from the stored rows at the next open. It does not depend on what the dead host
+held in memory or on how the kill was timed.
+
+The open proves the dead generation's cgroup empty, then asks the bridge for
+`pi.live.run`. With a run open, the turn is `unsettled_turn` when a tool of the
+mission is stuck: not superseded, no receipt kept, and released, entered,
+running or already quarantined. `mark_linux_released` commits the GO marker
+before GO is written, and the row stays `prepared` until the entry is reported,
+so the marker is the test and the entry report is not. The reconcile
+quarantines on the same condition. The fact is recorded before the reconcile
+and before any replay, as `host_supervisor`, with the turn in its supervisor
+receipt and no content digest.
+
+**Precedence.** When a run is open and a released effect has no receipt, the
+open turn is recorded and `execution_uncertain` is not. The reconcile still
+quarantines the effect to `uncertain`. It stays in `linuxExecutionEffects` and
+keeps `executionBlocked` true until an operator settles it under proof. The
+first recorded reason stands, since `needs_attention` admits no second one.
+`execution_uncertain` is recorded when no turn was recorded at the open: no run
+was open, the bridge could not be opened, or the only unresolved row is an
+intent with no GO marker whose leaf could not be proved empty.
+
+The turn goes first because of what each fact keeps. Both reasons name the
+prior phase as `permittedRecoveryTarget`, and explicit recovery is refused under
+both while the effect is unresolved, so neither is the laxer one.
+`unsettled_turn` carries the turn. `execution_uncertain` carries no receipt, and
+recording it first would drop the only durable note that Pi still holds an open
+run. The exit from `unsettled_turn` is cancel, then `confirm_cancelled` on a
+fresh cgroup proof. The quarantined effect keeps its unknown outcome through
+that cancel.
+
+One row per point at which the host can be killed, for a mission with no model
+endpoint. The names in the first column are the `crash_at` barriers.
+
+| Host killed | Stored at the next open | Reason | Work sent on recovery | `permittedRecoveryTarget` |
+| --- | --- | --- | --- | --- |
+| Before the submit reaches Pi (`bridge-live`) | no run, no effect row | none | the first send | none |
+| Submit accepted, not acknowledged (`pi-before-ack`) | run open, no unsettled effect row | none | no new submission: Pi's stored receipt is acknowledged and the run resumes under the same command id | none |
+| Intent committed, not released (`prepared`, `ready`) | run open, row `prepared`, no GO marker | none. The reconcile proves the leaf empty and settles the row `not_applied` | as above. The replayed start is refused and never launched | none |
+| Released, entry not reported (`released`, `go`) | run open, row `prepared` with the GO marker | `unsettled_turn` | none. `recover` returns `execution_blocked` before any dispatch | prior phase |
+| Entered or running (`entered`, `running`) | run open, row `entered` or `running` | `unsettled_turn` | none, as above | prior phase |
+| Result captured, receipt not stored (`result`) | run open, row entered, no receipt | `unsettled_turn` | none, as above | prior phase |
+| Receipt stored (`receipt`, `completed`) | run open, receipt kept | none. The reconcile completes the row from the kept receipt | no new submission. The replay returns the original receipt | none |
+
+In the three `unsettled_turn` rows the reconcile moves the row to `uncertain`
+after the fact is recorded, and the mission stays blocked. The decision is
+`dead_generation_turn_unsettled` in `service/pi_dispatch.rs`, called from
+`note_unsettled_dead_generation` at the open.
+
+A mission with a model endpoint is stricter. With a run open and no stuck tool
+it is still `unsettled_turn` unless the dead generation itself kept a receipt:
+a model stream may have died mid-turn, and a receipt from an older generation
+says nothing about that. Two more routes record `unsettled_turn` without
+reading the ledger. The inspect after the open fails, and the turn is recorded
+as `unreadable`. Or a later first send is refused as busy by a bridge whose
+previous generation was proved dead, and the turn is that request id.
+
 ## Conformance and current limits
 
 The Host-driven suite uses a seeded awaiting-plan-approval database fixture,
