@@ -1966,6 +1966,9 @@ fn confined_effect_route(method: Option<&str>) -> ConfinedEffectRoute {
 }
 
 #[cfg(test)]
+mod dead_turn_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::domain::CommandRecord;
