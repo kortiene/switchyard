@@ -53,6 +53,12 @@ pub(crate) struct ConfinedRuntime {
     /// the lookups before a send can take. Taken by that measurement.
     #[cfg(feature = "test-fixtures")]
     time_before_next_work: Option<std::time::Duration>,
+    /// The confinement probe asks for the inspect after the next open, the
+    /// one about the previous generation's turn, to name a request id no
+    /// host frame can carry. The bridge refuses to send that frame, so the
+    /// inspect fails for a reason of its own. Taken by that inspect.
+    #[cfg(feature = "test-fixtures")]
+    oversize_turn_inspect: bool,
 }
 
 /// Where the confinement probe can make Ctrl-C arrive inside this host.
@@ -106,6 +112,8 @@ impl ConfinedRuntime {
             interrupt_at: None,
             #[cfg(feature = "test-fixtures")]
             time_before_next_work: None,
+            #[cfg(feature = "test-fixtures")]
+            oversize_turn_inspect: false,
         })
     }
 
@@ -200,6 +208,19 @@ impl ConfinedRuntime {
     #[cfg(feature = "test-fixtures")]
     pub(crate) fn take_time_before_next_work(&mut self) -> Option<std::time::Duration> {
         self.time_before_next_work.take()
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn oversize_turn_inspect(&mut self) {
+        self.oversize_turn_inspect = true;
+    }
+
+    /// A request id one byte longer than a host frame, once, when the probe
+    /// asked for it.
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn take_oversized_turn_inspect_id(&mut self) -> Option<String> {
+        std::mem::take(&mut self.oversize_turn_inspect)
+            .then(|| "r".repeat(super::pi_bridge::max_frame() + 1))
     }
 
     /// A send of this request is about to start on this session.

@@ -941,26 +941,25 @@ fn a_history_disagreement_found_while_ctrl_c_is_pending_is_recorded() {
 }
 
 /// The inspect after an open fails for a reason of its own while Ctrl-C is
-/// pending: one request id it has to name is longer than a host frame, so
-/// the bridge could not be asked about the previous generation's turn. That
-/// is `unsettled_turn` with `unreadable`, as it is without the stop. The
-/// guard used to read the stop flag and not the error, and recorded nothing.
+/// pending: it names a request id longer than a host frame, so the bridge
+/// refuses to send it and was not asked about the previous generation's
+/// turn. That error is not the stop, so the turn is recorded as
+/// `unsettled_turn` with `unreadable`. The guard used to read the stop flag
+/// and not the error, and recorded nothing.
+///
+/// The setup is that of
+/// `ctrl_c_during_the_inspect_after_an_open_records_no_unsettled_turn`, and
+/// one hook more: this world has no stored request id of that length, so the
+/// host adds one to that inspect.
 #[test]
 fn an_inspect_after_an_open_that_fails_while_ctrl_c_is_pending_is_unreadable() {
     let (world, mut host) = World::new("answer");
     idle_bridge(&mut host, &world.mission);
     drop(host);
-    let changed = rusqlite::Connection::open(world.db())
-        .unwrap()
-        .execute(
-            "UPDATE commands SET request_id=?1 WHERE kind='start_planning'",
-            ["r".repeat(70_000)],
-        )
-        .unwrap();
-    assert_eq!(changed, 1);
     let mut host = world.reopen();
     host.press_ctrl_c_at_for_test(switchyard_core::CtrlCPoint::AfterOpen)
         .unwrap();
+    host.oversize_turn_inspect_for_test().unwrap();
     let ctrl_c = CtrlC;
     // Poll is the open. What the poll returns after it is not the subject.
     let polled = host
@@ -971,7 +970,6 @@ fn an_inspect_after_an_open_that_fails_while_ctrl_c_is_pending_is_unreadable() {
     drop(ctrl_c);
     assert!(pressed, "Ctrl-C did not arrive after the open: {polled:?}");
     let after = host.snapshot(&world.mission).unwrap();
-    // The snapshot carries the long request id, so only parts are printed.
     let lifecycle = after.to_json()["piHost"]["lifecycle"].clone();
     assert_eq!(
         lifecycle["recovered"]["proven"], true,
