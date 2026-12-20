@@ -210,11 +210,18 @@ mod os {
     pub(in crate::service) struct LinuxSession {
         config: LinuxExecutionConfig,
         active: std::collections::BTreeMap<String, ActiveExec>,
-        /// Writers the confined stop path took off `active` itself and has
-        /// not settled yet: its proof failed, and a later stop in this
-        /// process retries it. Nothing else is entered here. A writer that
-        /// left `active` any other way has an outcome this process does not
-        /// know, and a stop never records it as cancelled.
+        /// Writers the confined stop path took off `active` itself, still
+        /// running, and has not settled yet. Nothing else is entered here. A
+        /// writer that left `active` any other way has an outcome this
+        /// process does not know, and a stop never records it as cancelled.
+        ///
+        /// An entry leads to the `cancelled` receipt in two cases only. The
+        /// second proof of the same pass succeeds. Or the pass returned an
+        /// error before the row was settled, and the next stop in this
+        /// process runs with no reconcile in between. A pass whose second
+        /// proof is unproven too quarantines the row on the spot, and so
+        /// does a reconcile that reaches the row first. No later pass writes
+        /// a receipt for a quarantined row.
         #[cfg(feature = "pi-contract")]
         stopping: std::collections::BTreeSet<String>,
     }
@@ -580,6 +587,18 @@ mod os {
             Ok(())
         }
 
+        /// Stop every writer of this mission the supervisor holds.
+        ///
+        /// Each writer is polled first. One that had already finished is not
+        /// cancelled: with a readable result it keeps the receipt the poll
+        /// captured, and without one it is left to
+        /// `settle_unsupervised_writer`, which quarantines it with no
+        /// receipt. Only a writer still running at that poll is taken, killed
+        /// and recorded as `cancelled`.
+        ///
+        /// The poll and the kill are two steps, and nothing closes the time
+        /// between them. A writer that finishes in that time is still taken
+        /// and recorded as `cancelled`, although it ran to its end.
         #[cfg(feature = "pi-contract")]
         pub(in crate::service) fn stop_confined_linux_writers(
             &mut self,
@@ -598,8 +617,12 @@ mod os {
                 if effect.started_generation != self.generation() {
                     return Err(Error::guard("stale supervised process"));
                 }
+                self.poll_active(&id)?;
                 let session = self.linux.as_mut().expect("active Linux session");
-                session.active.remove(&id);
+                if session.active.remove(&id).is_none() {
+                    // It had finished. The stop did not take it.
+                    continue;
+                }
                 // Until its receipt is written this writer is one the stop
                 // path took, which is what a retry in this process reads.
                 session.stopping.insert(id.clone());
@@ -635,10 +658,16 @@ mod os {
         /// proved either way.
         ///
         /// A `cancelled` receipt is written for one writer only: the one the
-        /// stop path of this process took off the supervisor itself, in a
-        /// pass whose proof failed (`LinuxSession::stopping`). It was held
-        /// as live when the stop took it, so killing its leaf is the
-        /// cancellation, as it is in the pass that proves at once.
+        /// stop path of this process took off the supervisor itself while it
+        /// was running (`LinuxSession::stopping`), and whose row that pass
+        /// did not settle. It was held as live when the stop took it, so
+        /// killing its leaf is the cancellation, as it is in the pass that
+        /// proves at once. Two cases reach this. The first proof of the pass
+        /// was unproven and the proof here, in the same pass, succeeds. Or an
+        /// earlier pass returned an error before it settled the row, and no
+        /// reconcile ran before this one. When the proof here is unproven as
+        /// well, the row is quarantined at once, and no later pass writes it
+        /// a receipt.
         ///
         /// Every other writer has an outcome this process does not know, and
         /// no `cancelled` receipt is written for it. That is a writer of an
@@ -2295,6 +2324,167 @@ mod os {
         }
     }
 
+    /// A writer finished with a readable result and nothing polled its
+    /// supervisor before a stop reached it. The stop used to take it as
+    /// running and record it as `cancelled` over the result it had left.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_stop_keeps_the_captured_receipt_of_a_writer_that_had_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, mission, start_id, leaf) = host_with_started_writer(dir.path(), "finished");
+        let scratch = dir.path().join("scratch");
+        fs::create_dir(&scratch).unwrap();
+        fs::write(
+            scratch.join("result.json"),
+            br#"{"disposition":"exited","exitCode":0}"#,
+        )
+        .unwrap();
+        let mut finished = exited_active(scratch);
+        finished.cgroup = leaf;
+        let session = host.linux.as_mut().unwrap();
+        session.active.insert(start_id.clone(), finished);
+
+        host.stop_confined_linux_writers(&mission).unwrap();
+
+        let effect = host.store.linux_effect(&start_id).unwrap().unwrap();
+        assert_eq!(effect.state, "completed");
+        let receipt: Value = serde_json::from_str(effect.receipt_json.as_deref().unwrap()).unwrap();
+        assert_eq!(receipt["disposition"], "exited", "{receipt}");
+        assert_eq!(receipt["result"]["exitCode"], 0, "{receipt}");
+        assert!(!host.linux.as_ref().unwrap().stopping.contains(&start_id));
+    }
+
+    /// The same writer without a readable result. Nothing says what it did,
+    /// so the stop writes no receipt: the row is quarantined with its leaf
+    /// proved empty. It used to be recorded as `cancelled`.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_stop_quarantines_a_finished_writer_that_left_no_result() {
+        for case in ["missing", "unparseable"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut host, mission, start_id, leaf) = host_with_started_writer(dir.path(), case);
+            let scratch = dir.path().join("scratch");
+            fs::create_dir(&scratch).unwrap();
+            if case == "unparseable" {
+                fs::write(scratch.join("result.json"), b"{").unwrap();
+            }
+            let mut finished = exited_active(scratch);
+            finished.cgroup = leaf;
+            let session = host.linux.as_mut().unwrap();
+            session.active.insert(start_id.clone(), finished);
+
+            host.stop_confined_linux_writers(&mission).unwrap();
+
+            let effect = host.store.linux_effect(&start_id).unwrap().unwrap();
+            assert_eq!(effect.state, "uncertain", "{case}");
+            assert!(effect.receipt_json.is_none(), "{case}");
+            let proof: Value =
+                serde_json::from_str(effect.quiescence_json.as_deref().unwrap()).unwrap();
+            assert_eq!(proof["proven"], true, "{case}: {proof}");
+            assert!(
+                !host.linux.as_ref().unwrap().stopping.contains(&start_id),
+                "{case}"
+            );
+        }
+    }
+
+    /// The one route to the `cancelled` receipt of
+    /// `settle_unsupervised_writer` this fixture can drive: the stop takes a
+    /// running writer, the pass fails before the row is settled, and the
+    /// next pass in this process, with no reconcile in between, proves the
+    /// leaf and records the cancellation.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_stop_retried_after_a_pass_that_failed_early_records_the_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, mission, start_id, leaf) = host_with_started_writer(dir.path(), "retried");
+        let scratch = dir.path().join("scratch");
+        fs::create_dir(&scratch).unwrap();
+        let session = host.linux.as_mut().unwrap();
+        session
+            .active
+            .insert(start_id.clone(), running_active(scratch));
+        // The proof of the first pass cannot read the leaf.
+        fs::remove_file(leaf.path.join("cgroup.events")).unwrap();
+
+        let error = host.stop_confined_linux_writers(&mission).unwrap_err();
+        assert!(
+            error.to_string().contains("cannot read cgroup.events"),
+            "{error}"
+        );
+        let effect = host.store.linux_effect(&start_id).unwrap().unwrap();
+        assert_eq!(effect.state, "running");
+        assert!(effect.receipt_json.is_none());
+        assert!(host.linux.as_ref().unwrap().stopping.contains(&start_id));
+
+        fs::write(leaf.path.join("cgroup.events"), "populated 0\n").unwrap();
+        host.stop_confined_linux_writers(&mission).unwrap();
+
+        let effect = host.store.linux_effect(&start_id).unwrap().unwrap();
+        assert_eq!(effect.state, "completed");
+        let receipt: Value = serde_json::from_str(effect.receipt_json.as_deref().unwrap()).unwrap();
+        assert_eq!(receipt["disposition"], "cancelled", "{receipt}");
+        assert!(!host.linux.as_ref().unwrap().stopping.contains(&start_id));
+    }
+
+    /// A started writer row with a recorded leaf, and the session that
+    /// supervises it. The leaf is a directory whose `cgroup.events` the test
+    /// writes, so proving it needs no cgroup delegation.
+    #[cfg(all(test, feature = "pi-contract"))]
+    fn host_with_started_writer(dir: &Path, key: &str) -> (Host, String, String, CgroupIdentity) {
+        use std::os::unix::fs::MetadataExt;
+        let (mut host, binding) = implementing_process_host(dir);
+        let root = fs::canonicalize(dir).unwrap();
+        let path = root.join("leaf");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("cgroup.events"), "populated 0\n").unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        let leaf = CgroupIdentity {
+            path,
+            dev: meta.dev(),
+            ino: meta.ino(),
+            boot_id: fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                .unwrap()
+                .trim()
+                .to_string(),
+        };
+        let operation = LinuxOperation::ExecStart {
+            argv: vec!["/bin/true".into()],
+        };
+        let start = LinuxExecutionRequest {
+            binding: binding.clone(),
+            tool_task_id: "start".into(),
+            effect_key: key.into(),
+            capability_scope: operation.scope().into(),
+            deadline_ms: crate::domain::now_ms() + 5000,
+            operation,
+        };
+        let stored = StoredCgroup {
+            path: leaf.path.display().to_string(),
+            dev: i64::try_from(leaf.dev).unwrap(),
+            ino: i64::try_from(leaf.ino).unwrap(),
+            boot_id: leaf.boot_id.clone(),
+        };
+        host.store.prepare_linux(&start, Some(&stored)).unwrap();
+        host.store.mark_linux_released(&start, 1, "1").unwrap();
+        host.store.mark_linux_entered(&start, 1, "1").unwrap();
+        host.store.mark_linux_running(&start).unwrap();
+        host.linux = Some(LinuxSession::new(LinuxExecutionConfig {
+            cgroup_root: root,
+            bubblewrap: "/nonexistent-bwrap".into(),
+            helper: "/nonexistent-helper".into(),
+            crash_at: None,
+            probe_request: None,
+            fail_launch: false,
+        }));
+        (
+            host,
+            binding.mission_id,
+            start.operation_id().unwrap(),
+            leaf,
+        )
+    }
+
     /// Release and entry without a cgroup. Callers cover the ledger transition;
     /// the confined suite covers the live cgroup path.
     #[cfg(all(test, feature = "pi-contract"))]
@@ -2413,6 +2603,35 @@ mod os {
         tx.send("DONE".to_string()).unwrap();
         let stdin = child.stdin.take();
         drop(child.stdout.take());
+        ActiveExec {
+            child,
+            stdin,
+            lines,
+            pidfd,
+            scratch: scratch.clone(),
+            cgroup: CgroupIdentity {
+                path: scratch.join("missing-leaf"),
+                dev: 1,
+                ino: 1,
+                boot_id: "test-boot".into(),
+            },
+        }
+    }
+
+    /// A supervisor entry whose child is still running. `cat` reads until
+    /// the entry is dropped, which closes its stdin.
+    #[cfg(all(test, feature = "pi-contract"))]
+    fn running_active(scratch: PathBuf) -> ActiveExec {
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+        let pidfd = pidfd_open(pid, PidfdFlags::empty()).unwrap();
+        let (_, lines) = mpsc::channel();
+        let stdin = child.stdin.take();
         ActiveExec {
             child,
             stdin,

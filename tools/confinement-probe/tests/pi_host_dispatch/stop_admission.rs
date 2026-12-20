@@ -1203,6 +1203,36 @@ fn a_writer_that_left_no_readable_result_gets_no_cancelled_receipt_from_a_stop()
     );
 }
 
+/// The same finished writer, and this time nothing asks the supervisor about
+/// it before Ctrl-C does: no replay, no status, no reconcile. The entry is
+/// still held when the stop starts. The stop used to take every held entry
+/// as running, prove the leaf and record `cancelled`. It polls first now,
+/// finds the child gone with no readable result, and the row is quarantined
+/// with no receipt.
+#[test]
+fn a_writer_that_finished_unpolled_gets_no_cancelled_receipt_from_a_stop() {
+    let (world, mut host) = World::new("process-hold");
+    assert_eq!(host.dispatch_pending(&world.mission).unwrap(), 1);
+    let (operation, _) =
+        wait_for_live_writer(&mut host, &world.mission, &world.workspace, &world.db());
+    let supervisor = writer_supervisor(&world.db(), &operation);
+    signal_process(supervisor, "-KILL");
+    wait_until_exited(supervisor);
+    let (state, receipt) = writer_state(&world.db(), &operation);
+    assert_eq!(state, "running", "nothing settled the row yet");
+    assert!(receipt.is_none(), "{receipt:?}");
+    let stopped = host
+        .interrupt_operator(&world.mission)
+        .map(|snapshot| snapshot.phase)
+        .map_err(|error| error.to_string());
+    let (state, receipt) = writer_state(&world.db(), &operation);
+    assert_eq!(state, "uncertain", "the stop returned {stopped:?}");
+    assert!(
+        receipt.is_none(),
+        "the stop returned {stopped:?}: {receipt:?}"
+    );
+}
+
 /// The bridge exits inside a call while a writer of this generation runs.
 /// The host drops its supervisors for that mission and writes nothing, so
 /// the row stays `running`. Ctrl-C in the same process then reaches it
