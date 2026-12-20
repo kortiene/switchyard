@@ -357,8 +357,9 @@ pub enum AttentionReason {
     /// Leave with cancel, then confirm_cancelled, then a successor.
     /// This is not a verification edge.
     RuntimeBudgetExhausted,
-    /// A previous generation died with a submission still open. The command
-    /// payload names that turn. Leave with cancel, then confirm_cancelled.
+    /// A previous generation died with a submission still open. The
+    /// command's supervisor receipt names that turn. Leave with cancel, then
+    /// confirm_cancelled.
     /// This is not a verification edge.
     UnsettledTurn,
 }

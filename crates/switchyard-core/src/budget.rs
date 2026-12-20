@@ -135,10 +135,14 @@ impl AttemptClock {
         self.verify_started = Some(std::time::Instant::now());
     }
 
+    /// Does nothing when no verify interval is open. `verify_mission` ends
+    /// the interval on every return, also when it refused before one began,
+    /// and the running bridge interval must not be restarted then.
     pub(crate) fn end_verify(&mut self) {
-        if let Some(start) = self.verify_started.take() {
-            self.verifier = self.verifier.saturating_add(start.elapsed());
-        }
+        let Some(start) = self.verify_started.take() else {
+            return;
+        };
+        self.verifier = self.verifier.saturating_add(start.elapsed());
         if self.bridge_up {
             self.bridge_since = Some(std::time::Instant::now());
         }
@@ -355,9 +359,9 @@ pub struct EgressHistory {
     /// An earlier generation had a splice and left no count, or its record
     /// contradicts itself. Never cleared.
     pub unknown: bool,
-    /// A splice of an earlier generation refused a connection at its
-    /// allowance. Never cleared: the frozen cap cannot be raised, so the
-    /// attempt stays exhausted in every later generation.
+    /// A work-bearing mission splice of an earlier generation refused a
+    /// connection at its allowance. Never cleared: the frozen cap cannot be
+    /// raised, so the attempt stays exhausted in every later generation.
     pub refused: bool,
 }
 
@@ -380,9 +384,14 @@ impl EgressHistory {
     /// allowance`. A record that breaks any of this is unknown.
     ///
     /// A splice granted 0 could not connect, so a generation that had one
-    /// and left no count spliced nothing. Its total is carried forward.
+    /// and left no count spliced nothing. Its total is carried forward only
+    /// when the open sent no work (`modelEgressHistory.noWork`). A splice
+    /// that could send work may have refused a connection, which is
+    /// exhaustion, and with no count that cannot be told. It is unknown.
     ///
     /// A refusal is kept from any part of the record that still shows it.
+    /// A count shows one only for a splice the mission cap decided
+    /// ([`refusal_is_exhaustion`]).
     pub fn fold(previous: Option<&Value>) -> Self {
         let Some(previous) = previous else {
             return Self {
@@ -393,11 +402,13 @@ impl EgressHistory {
         };
         let stored = &previous["modelEgressHistory"];
         let counts = previous.get("modelEgress");
+        let no_work = stored["noWork"] == true;
         let refused = stored["refused"] == true
-            || counts.is_some_and(|counts| {
-                counts["reason"] == "runtime_budget_exhausted"
-                    || counts["refused"].as_u64() != Some(0)
-            });
+            || (refusal_is_exhaustion(previous)
+                && counts.is_some_and(|counts| {
+                    counts["reason"] == "runtime_budget_exhausted"
+                        || counts["refused"].as_u64() != Some(0)
+                }));
         let (Some(accepted), Some(unknown), Some(splice), Some(_)) = (
             stored["accepted"].as_u64(),
             stored["unknown"].as_bool(),
@@ -423,6 +434,7 @@ impl EgressHistory {
             || splice != granted.is_some()
             || (!splice && !stored["allowance"].is_null())
             || (counts.is_some() && !splice)
+            || (no_work && granted != Some(0))
         {
             history.unknown = true;
         }
@@ -448,7 +460,7 @@ impl EgressHistory {
             None => {
                 let had_splice = splice || endpoint || directory;
                 let ran = previous["phase"] != "prepared";
-                if had_splice && ran && granted != Some(0) {
+                if had_splice && ran && !(no_work && granted == Some(0)) {
                     history.unknown = true;
                 }
             }
@@ -493,18 +505,34 @@ pub fn model_connection_allowance(
 
 /// `true` when a bridge opened while the mission is in `phase` sends no
 /// work. The host opens it only to deliver a cancel or pause, to release it,
-/// or to ask Pi about commands it has not acknowledged. Such an open gets no
-/// model connections.
+/// or to ask Pi about commands it has not acknowledged. Dispatch sends
+/// nothing in `needs_attention` either. Such an open gets no model
+/// connections, and a refusal on its splice is not exhaustion.
 pub fn opens_without_work(phase: Phase) -> bool {
-    phase.is_terminal() || matches!(phase, Phase::Cancelling | Phase::Pausing | Phase::Paused)
+    phase.is_terminal()
+        || matches!(
+            phase,
+            Phase::Cancelling | Phase::Pausing | Phase::Paused | Phase::NeedsAttention
+        )
+}
+
+/// `true` when a refusal on the splice of this session record is a refusal
+/// at the mission cap. An open that sends no work is granted 0 whatever the
+/// cap has left, and the conformance splice (`"scope":"generation"`) has its
+/// own allowance in each generation. A refusal on either says nothing about
+/// the mission. A record without these marks is a work-bearing mission
+/// splice.
+fn refusal_is_exhaustion(record: &Value) -> bool {
+    record["modelEgressHistory"]["noWork"] != true && record["modelEgress"]["scope"] != "generation"
 }
 
 /// `true` when a session record says a splice of this attempt refused a
-/// connection at its allowance. `stop` writes that reason with the final
+/// connection at the mission cap. `stop` writes that reason with the final
 /// count of its own generation. `modelEgressHistory.refused` carries a
 /// refusal of an earlier generation into every later record.
 pub fn model_egress_exhausted(lifecycle: &Value) -> bool {
-    lifecycle["modelEgress"]["reason"] == "runtime_budget_exhausted"
+    (lifecycle["modelEgress"]["reason"] == "runtime_budget_exhausted"
+        && refusal_is_exhaustion(lifecycle))
         || lifecycle["modelEgressHistory"]["refused"] == true
 }
 
@@ -552,6 +580,25 @@ mod tests {
         assert!(charged < Duration::from_secs(20 * 60 + 5), "{charged:?}");
         assert!(clock.verifier >= Duration::from_secs(1800 * 2));
         assert!(charged < Duration::from_secs(ATTEMPT_WALL_SECONDS));
+    }
+
+    /// A verify that is refused before it starts still calls `end_verify`.
+    /// With no interval open that call used to restart the running bridge
+    /// interval, so the bridge time since the last fold was never charged.
+    #[test]
+    fn end_verify_without_begin_keeps_the_running_bridge_time() {
+        let running = Duration::from_secs(2);
+        let mut clock = AttemptClock::default();
+        clock.bridge_up();
+        clock.bridge_since = std::time::Instant::now().checked_sub(running);
+        assert!(clock.bridge_since.is_some());
+        clock.end_verify();
+        assert!(clock.charge() >= running, "{:?}", clock.charge());
+        // With the bridge down it starts nothing either.
+        let mut down = AttemptClock::default();
+        down.end_verify();
+        assert_eq!(down.bridge_since, None);
+        assert_eq!(down.charge(), Duration::ZERO);
     }
 
     /// A session object stays in the host after its bridge stops. Time that
@@ -823,8 +870,9 @@ mod tests {
     }
 
     /// Cancel-only and pause-only opens, and an open that only asks Pi about
-    /// unacknowledged work on a paused or terminal mission, get 0. Every
-    /// phase that can send work gets the frozen remainder.
+    /// unacknowledged work on a paused or terminal mission, get 0. So does an
+    /// open in `needs_attention`, where dispatch sends nothing. Every phase
+    /// that can send work gets the frozen remainder.
     #[test]
     fn allowance_follows_the_phase_the_bridge_was_opened_in() {
         for phase in Phase::all() {
@@ -833,6 +881,7 @@ mod tests {
                 Phase::Pausing
                     | Phase::Paused
                     | Phase::Cancelling
+                    | Phase::NeedsAttention
                     | Phase::Published
                     | Phase::Rejected
                     | Phase::Cancelled
@@ -875,6 +924,69 @@ mod tests {
             "allowance": 40, "accepted": accepted, "refused": 0, "scope": "mission",
         });
         record
+    }
+
+    /// The record of an open that sends no work, as `launch` marks it.
+    fn no_work(mut record: Value) -> Value {
+        record["modelEgressHistory"]["noWork"] = serde_json::json!(true);
+        record
+    }
+
+    /// The count `stop` writes for a splice that was granted 0 and refused.
+    fn refused_at_zero(mut record: Value, scope: &str) -> Value {
+        record["modelEgress"] = serde_json::json!({
+            "allowance": 0, "accepted": 0, "refused": 2, "scope": scope,
+            "reason": "runtime_budget_exhausted",
+        });
+        record
+    }
+
+    /// A stop, pause or ask-only open is granted 0 for as long as it lives,
+    /// and its splice refuses whatever Pi still tries. That says nothing
+    /// about the mission cap. It used to be kept as a refusal of the
+    /// attempt, which left every later generation with allowance 0. So did a
+    /// refusal on the conformance splice, which has its own allowance in
+    /// each generation.
+    #[test]
+    fn a_refusal_is_exhaustion_only_on_a_work_bearing_mission_splice() {
+        let closed = refused_at_zero(
+            no_work(granted(history(7, false), Some(0), "stopped")),
+            "mission",
+        );
+        assert!(!model_egress_exhausted(&closed));
+        let next = EgressHistory::fold(Some(&closed));
+        assert_eq!(next, history(7, false));
+        assert_eq!(model_connection_allowance(Some(40), next, false), 33);
+
+        let mut conformance = counted(generation(history(0, false), true, "stopped"), 40);
+        conformance["modelEgress"]["scope"] = serde_json::json!("generation");
+        conformance["modelEgress"]["refused"] = serde_json::json!(1);
+        conformance["modelEgress"]["reason"] = serde_json::json!("runtime_budget_exhausted");
+        assert!(!model_egress_exhausted(&conformance));
+        assert_eq!(EgressHistory::fold(Some(&conformance)), history(40, false));
+
+        // The same count on a splice that could send work is exhaustion: it
+        // was granted 0 because the cap was spent.
+        let spent = refused_at_zero(granted(history(40, false), Some(0), "stopped"), "mission");
+        assert!(model_egress_exhausted(&spent));
+        assert_eq!(EgressHistory::fold(Some(&spent)), refused(40, false));
+        // A scope that cannot be read is not the conformance scope.
+        let unreadable = refused_at_zero(granted(history(40, false), Some(0), "stopped"), "");
+        assert!(model_egress_exhausted(&unreadable));
+        assert!(EgressHistory::fold(Some(&unreadable)).refused);
+
+        // An earlier refusal stays through an open that sends no work.
+        let later = refused_at_zero(
+            no_work(granted(refused(40, false), Some(0), "stopped")),
+            "mission",
+        );
+        assert!(model_egress_exhausted(&later));
+        assert_eq!(EgressHistory::fold(Some(&later)), refused(40, false));
+
+        // An open that sends no work is granted 0. Any other grant under
+        // that mark contradicts it.
+        let odd = counted(no_work(generation(history(7, false), true, "stopped")), 1);
+        assert_eq!(EgressHistory::fold(Some(&odd)), history(8, true));
     }
 
     #[test]
@@ -935,10 +1047,21 @@ mod tests {
     #[test]
     fn history_keeps_the_count_when_a_killed_splice_was_granted_nothing() {
         for phase in ["released", "opened", "stopped", "uncertain"] {
-            let killed = granted(history(5, false), Some(0), phase);
+            let killed = no_work(granted(history(5, false), Some(0), phase));
             assert_eq!(
                 EgressHistory::fold(Some(&killed)),
                 history(5, false),
+                "{phase}"
+            );
+            // A splice that could send work and was granted 0 may have
+            // refused a connection, and that refusal is exhaustion. With no
+            // count it cannot be told from one that refused nothing. Its
+            // total used to be carried forward as well, which dropped the
+            // refusal.
+            let working = granted(history(5, false), Some(0), phase);
+            assert_eq!(
+                EgressHistory::fold(Some(&working)),
+                history(5, true),
                 "{phase}"
             );
         }
@@ -946,7 +1069,7 @@ mod tests {
         let killed = granted(history(5, false), Some(1), "opened");
         assert_eq!(EgressHistory::fold(Some(&killed)), history(5, true));
         // An earlier unknown stays unknown.
-        let killed = granted(history(5, true), Some(0), "opened");
+        let killed = no_work(granted(history(5, true), Some(0), "opened"));
         assert_eq!(EgressHistory::fold(Some(&killed)), history(5, true));
     }
 

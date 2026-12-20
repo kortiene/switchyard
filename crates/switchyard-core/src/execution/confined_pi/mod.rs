@@ -86,6 +86,9 @@ pub struct ConfinedPiSession {
     /// This bridge has a model splice that was opened with allowance 0
     /// because the mission was sending no work.
     splice_closed_to_work: bool,
+    /// The mission cap decided this splice's allowance and the open could
+    /// send work, so a refusal on it is exhaustion of the mission.
+    refusal_exhausts: bool,
 }
 
 /// Wall and the model-splice allowance rule for one bridge open.
@@ -105,9 +108,10 @@ pub(crate) enum ModelEgress {
     Mission {
         /// Frozen `maxModelRequests`. `None` when the attempt froze no budget.
         frozen_cap: Option<u64>,
-        /// The mission is cancelling, pausing, paused, or terminal
-        /// ([`crate::budget::opens_without_work`]). This open exists to stop
-        /// or release the bridge, or to ask Pi about unacknowledged commands.
+        /// The mission is cancelling, pausing, paused, in `needs_attention`,
+        /// or terminal ([`crate::budget::opens_without_work`]). This open
+        /// exists to stop or release the bridge, or to ask Pi about
+        /// unacknowledged commands.
         no_work: bool,
     },
 }
@@ -355,11 +359,20 @@ impl ConfinedPiSession {
                 limits.model_egress,
                 ModelEgress::Mission { no_work: true, .. }
             );
+        let refusal_exhausts = matches!(
+            limits.model_egress,
+            ModelEgress::Mission { no_work: false, .. }
+        );
         // The running total and any earlier refusal go into the first write
         // of the new record, so replacing the old record cannot drop them.
         // `splice` marks that this generation owes a `modelEgress` count of
-        // its own, and `allowance` is what its splice was granted.
+        // its own, and `allowance` is what its splice was granted. `noWork`
+        // says that 0 was granted because the open sends no work, so a
+        // refusal on this splice is not a refusal at the mission cap.
         record["modelEgressHistory"] = egress_history.record(granted);
+        if splice_closed_to_work {
+            record["modelEgressHistory"]["noWork"] = json!(true);
+        }
         if let Some(proxy) = &proxy {
             // Host path of the model-proxy directory. `stop` drops the proxy
             // and removes this directory. The field stays on the lifecycle
@@ -433,6 +446,7 @@ impl ConfinedPiSession {
             generation: crate::budget::GenerationTimer::start(),
             wall_exhausted,
             splice_closed_to_work,
+            refusal_exhausts,
         };
         Ok((session, require_existing))
     }
@@ -490,13 +504,17 @@ impl ConfinedPiSession {
         self.splice_closed_to_work
     }
 
-    /// A splice of this attempt refused a connection at its allowance. Read
-    /// from the live splice, from the recorded count once `stop` has taken
-    /// it, and from the history an earlier generation's refusal is kept in.
+    /// A splice of this attempt refused a connection at the mission cap.
+    /// Read from the live splice, from the recorded count once `stop` has
+    /// taken it, and from the history an earlier generation's refusal is
+    /// kept in. A refusal on a splice that was opened to send no work, or on
+    /// the conformance splice, is not one.
     pub fn model_egress_exhausted(&self) -> bool {
-        self.proxy
-            .as_ref()
-            .is_some_and(egress::ModelProxy::exhausted)
+        (self.refusal_exhausts
+            && self
+                .proxy
+                .as_ref()
+                .is_some_and(egress::ModelProxy::exhausted))
             || crate::budget::model_egress_exhausted(&self.record)
     }
 

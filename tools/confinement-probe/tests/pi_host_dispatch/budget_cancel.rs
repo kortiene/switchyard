@@ -243,6 +243,33 @@ fn cancel_settles_over_a_quarantined_writer_and_keeps_its_outcome_unknown() {
     let _ = std::fs::remove_dir(&leaf);
 }
 
+/// The quarantined row stays unresolved after the cancel settled over it,
+/// so the execution block is still set. `recover` and `dispatch_pending`
+/// deliver the cancel inside their blocked branch. They used to return
+/// `execution_blocked` right after it had completed.
+#[test]
+fn a_cancel_that_settles_inside_the_blocked_branch_is_not_reported_as_blocked() {
+    for through_recover in [true, false] {
+        let (world, mut host) = World::new("answer");
+        let leaf = quarantined_writer(&world, &host, "blocking-writer", &this_boot());
+        admit(&mut host, &world.mission, CommandBody::Cancel);
+        let result = if through_recover {
+            host.recover(&world.mission).map(|_| ())
+        } else {
+            host.dispatch_pending(&world.mission).map(|_| ())
+        };
+        result.unwrap_or_else(|error| panic!("recover={through_recover}: {error}"));
+        let settled = host.snapshot(&world.mission).unwrap();
+        assert_eq!(settled.phase, Phase::Cancelled, "recover={through_recover}");
+        assert!(settled.execution_blocked, "the row is still unresolved");
+        let (state, receipt, _) = writer_row(&world, "blocking-writer");
+        assert_eq!(state, "uncertain");
+        assert!(receipt.is_none(), "{receipt:?}");
+        // A cgroup directory is removed with `rmdir`; its files cannot be unlinked.
+        let _ = std::fs::remove_dir(&leaf);
+    }
+}
+
 /// The same writer does not let a pause settle. A paused mission can be
 /// resumed, and resuming over an effect whose outcome is unknown is what
 /// the quarantine prevents. The pause is delivered and stays unconfirmed,
@@ -575,12 +602,19 @@ fn ctrl_c_marks_every_stop_this_process_admitted_and_never_sent() {
 /// sent to it now gets no answer until the bridge call times out. The leaf
 /// can still be killed and proved empty.
 fn freeze_bridge(host: &Host, mission: &str) {
+    freeze_leaf(bridge_leaf(host, mission));
+}
+
+fn bridge_leaf(host: &Host, mission: &str) -> std::path::PathBuf {
     let value = host.snapshot(mission).unwrap().to_json();
-    let leaf = std::path::PathBuf::from(
+    std::path::PathBuf::from(
         value["piHost"]["lifecycle"]["cgroup"]["path"]
             .as_str()
             .unwrap_or_else(|| panic!("no bridge leaf: {value}")),
-    );
+    )
+}
+
+fn freeze_leaf(leaf: std::path::PathBuf) {
     std::fs::write(leaf.join("cgroup.freeze"), "1").unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -599,6 +633,146 @@ fn freeze_bridge(host: &Host, mission: &str) {
         std::thread::sleep(Duration::from_secs(60));
         let _ = std::fs::write(leaf.join("cgroup.freeze"), "0");
     });
+}
+
+/// Ctrl-C lands as the settle of `request_verification` sends its abort.
+/// The abort returns at once and its result is not read. The bridge is
+/// still stopped and proved. The operator asked to stop, so verification is
+/// not admitted. It used to be, and the cancel came after it.
+#[test]
+fn ctrl_c_between_the_settle_abort_and_the_host_fact_does_not_admit_verification() {
+    let (world, mut host) = World::new("answer");
+    idle_bridge(&mut host, &world.mission);
+    host.before_next_abort_for_test(Box::new(switchyard_core::request_operator_stop))
+        .unwrap();
+    let ctrl_c = CtrlC;
+    let error = request_verification(&mut host, &world.mission, false).unwrap_err();
+    assert!(error.to_string().contains("operator stop"), "{error}");
+    assert!(verification_commands(&world.db(), &world.mission).is_empty());
+    let stopped = host.snapshot(&world.mission).unwrap();
+    assert_eq!(stopped.phase, Phase::Implementing);
+    let value = stopped.to_json();
+    assert_eq!(
+        value["piHost"]["lifecycle"]["termination"]["proven"], true,
+        "the interrupted settle did not prove the stop: {value}"
+    );
+    let settled = host.interrupt_operator(&world.mission).unwrap();
+    drop(ctrl_c);
+    assert_eq!(settled.phase, Phase::Cancelled);
+    assert!(verification_commands(&world.db(), &world.mission).is_empty());
+    let receipt = confirm_receipt(&world.db(), &world.mission);
+    assert_eq!(receipt["proven"], true, "{receipt}");
+}
+
+/// The cgroup proof of a cancel is the receipt of `confirm_cancelled`, and
+/// the two are one write. The receipt used to be stored by a second
+/// transaction, so a failure between them left the mission `cancelled` with
+/// no proof stored. Now the confirmation does not commit, and the next
+/// dispatch proves the stopped bridge again and commits both.
+#[test]
+fn a_cancel_does_not_become_terminal_without_its_proof_receipt() {
+    let (world, mut host) = World::new("answer");
+    idle_bridge(&mut host, &world.mission);
+    let conn = rusqlite::Connection::open(world.db()).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER receipt_insert_fails BEFORE INSERT ON commands
+           WHEN NEW.kind = 'confirm_cancelled' AND NEW.runtime_receipt_json IS NOT NULL
+           BEGIN SELECT RAISE(ABORT, 'receipt write failed'); END;
+         CREATE TRIGGER receipt_update_fails BEFORE UPDATE OF runtime_receipt_json ON commands
+           WHEN NEW.kind = 'confirm_cancelled'
+           BEGIN SELECT RAISE(ABORT, 'receipt write failed'); END;",
+    )
+    .unwrap();
+    admit(&mut host, &world.mission, CommandBody::Cancel);
+    host.dispatch_stops(&world.mission).unwrap_err();
+    assert_eq!(
+        host.snapshot(&world.mission).unwrap().phase,
+        Phase::Cancelling,
+        "the cancel became terminal without its proof receipt"
+    );
+    assert_eq!(
+        commands_of_kind(&host, &world.mission, "confirm_cancelled"),
+        0
+    );
+    conn.execute_batch("DROP TRIGGER receipt_insert_fails; DROP TRIGGER receipt_update_fails;")
+        .unwrap();
+    host.dispatch_stops(&world.mission).unwrap();
+    assert_eq!(
+        host.snapshot(&world.mission).unwrap().phase,
+        Phase::Cancelled
+    );
+    let receipt = confirm_receipt(&world.db(), &world.mission);
+    assert_eq!(receipt["proven"], true, "{receipt}");
+}
+
+/// Ctrl-C lands as the abort for a pending cancel is sent, and the read of
+/// its answer is abandoned. The stop path then asks Pi about that cancel.
+/// The bridge is frozen across both sends, so Pi reads the abort and the
+/// inspect together, and the inspect can answer "no record" from a snapshot
+/// taken before the abort commits. That answer used to make the cancel one
+/// Pi cannot hold, and the proven stop then wrote `delivered: false` for an
+/// abort Pi held.
+///
+/// Whatever Pi answers, an abort this process started to send never gets
+/// the host marker. It is acknowledged with Pi's receipt or it stays pending
+/// for the next owner generation, which asks Pi.
+#[test]
+fn an_abort_whose_send_began_gets_no_host_marker_from_an_overlapping_inspect() {
+    let (world, mut host) = World::new("answer");
+    idle_bridge(&mut host, &world.mission);
+    admit(&mut host, &world.mission, CommandBody::Cancel);
+    let leaf = bridge_leaf(&host, &world.mission);
+    let frozen = leaf.clone();
+    host.before_next_abort_for_test(Box::new(move || {
+        freeze_leaf(frozen);
+        switchyard_core::request_operator_stop();
+    }))
+    .unwrap();
+    let ctrl_c = CtrlC;
+    let error = host.dispatch_stops(&world.mission).unwrap_err();
+    assert!(error.to_string().contains("operator stop"), "{error}");
+    assert_eq!(
+        stored_receipt(&world.db(), "cancel"),
+        ("pending".to_string(), Value::Null)
+    );
+    let thaw = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::write(leaf.join("cgroup.freeze"), "0").unwrap();
+    });
+    let settled = host.interrupt_operator(&world.mission).unwrap();
+    thaw.join().unwrap();
+    drop(ctrl_c);
+    let value = settled.to_json();
+    assert_eq!(
+        value["piHost"]["lifecycle"]["termination"]["proven"], true,
+        "{value}"
+    );
+    let request_id = stored_command(&world.db(), "cancel").1;
+    let (state, receipt) = stored_receipt(&world.db(), "cancel");
+    assert_ne!(
+        receipt,
+        host_settle_marker(&request_id),
+        "an abort that was sent was marked as never delivered"
+    );
+    if state == "pending" {
+        assert_eq!(settled.phase, Phase::Cancelling);
+        assert_eq!(
+            commands_of_kind(&host, &world.mission, "confirm_cancelled"),
+            0
+        );
+    }
+    drop(host);
+
+    let mut host = world.reopen();
+    host.dispatch_stops(&world.mission).unwrap();
+    assert_eq!(
+        host.snapshot(&world.mission).unwrap().phase,
+        Phase::Cancelled
+    );
+    let (state, receipt) = stored_receipt(&world.db(), "cancel");
+    assert_eq!(state, "acknowledged");
+    assert_eq!(receipt["adapter"], "pi-confined-v1", "{receipt}");
+    assert_ne!(receipt, host_settle_marker(&request_id));
 }
 
 /// Ctrl-C arrives while a poll is waiting for the bridge to answer an
@@ -827,6 +1001,118 @@ fn settle_past_the_frozen_attempt_wall_does_not_admit_verification() {
         Phase::NeedsAttention
     );
     assert!(verification_commands(&world.db(), &world.mission).is_empty());
+}
+
+fn past_the_attempt_wall() -> (World, Host) {
+    let (world, mut host) = World::with_budgets(
+        "answer",
+        &[("bridgeWallSeconds", 900), ("attemptWallSeconds", 400)],
+    );
+    idle_bridge(&mut host, &world.mission);
+    host.pass_bridge_time_for_test(&world.mission, Duration::from_secs(410))
+        .unwrap();
+    (world, host)
+}
+
+/// An attempt that is past its frozen wall sends no more work. Only a poll
+/// and a settle used to measure the attempt, so a dispatch that ran first
+/// sent the pending work. Cancel stays available.
+#[test]
+fn an_attempt_past_its_frozen_wall_sends_no_more_work() {
+    let (world, mut host) = past_the_attempt_wall();
+    admit(
+        &mut host,
+        &world.mission,
+        CommandBody::Continue {
+            activity: "implementing".into(),
+        },
+    );
+    host.dispatch_pending(&world.mission).unwrap();
+    let after = host.snapshot(&world.mission).unwrap();
+    assert_eq!(after.phase, Phase::NeedsAttention, "{}", after.to_json());
+    assert_eq!(
+        after.to_json()["attentionReason"],
+        "runtime_budget_exhausted"
+    );
+    let unsent: i64 = rusqlite::Connection::open(world.db())
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM commands WHERE kind='continue' AND state='pending'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(unsent, 1, "work was sent past the attempt wall");
+    admit(&mut host, &world.mission, CommandBody::Cancel);
+    host.dispatch_pending(&world.mission).unwrap();
+    assert_eq!(
+        host.snapshot(&world.mission).unwrap().phase,
+        Phase::Cancelled
+    );
+}
+
+/// A pause is admitted on an attempt that is already past its frozen wall,
+/// before anything measured it. Nothing is raised while the mission is
+/// pausing. Once the pause has settled the exhaustion is recorded, so the
+/// mission cannot be resumed into work. It used to stay `paused`.
+#[test]
+fn a_pause_that_settles_past_the_frozen_attempt_wall_cannot_be_resumed() {
+    let (world, mut host) = past_the_attempt_wall();
+    admit(&mut host, &world.mission, CommandBody::Pause);
+    host.dispatch_stops(&world.mission).unwrap();
+    let paused = host.snapshot(&world.mission).unwrap();
+    assert_eq!(stored_command(&world.db(), "pause").0, "acknowledged");
+    assert_eq!(
+        commands_of_kind(&host, &world.mission, "confirm_stopped"),
+        1
+    );
+    assert_eq!(paused.phase, Phase::NeedsAttention, "{}", paused.to_json());
+    assert_eq!(
+        paused.to_json()["attentionReason"],
+        "runtime_budget_exhausted"
+    );
+    let resume = host.admit(switchyard_core::AdmitRequest {
+        command_id: None,
+        mission_id: world.mission.clone(),
+        attempt_id: None,
+        expected_revision: paused.revision,
+        actor: "operator".into(),
+        origin: switchyard_core::CommandOrigin::Operator,
+        body: CommandBody::Resume { authorized: true },
+    });
+    assert!(resume.is_err(), "an exhausted attempt was resumed");
+}
+
+/// The bridge dies between two calls. The next call finds it gone, and the
+/// session stops itself there. The attempt clock used to keep running after
+/// that for as long as this host lived. It stops with the bridge, so time
+/// that passes afterwards is not charged to the attempt.
+#[test]
+fn a_bridge_that_exits_inside_a_call_stops_the_attempt_clock() {
+    let (world, mut host) = World::with_budgets(
+        "answer",
+        &[("bridgeWallSeconds", 900), ("attemptWallSeconds", 400)],
+    );
+    idle_bridge(&mut host, &world.mission);
+    std::fs::write(bridge_leaf(&host, &world.mission).join("cgroup.kill"), "1").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let _ = host.poll_runtime(&world.mission);
+        let value = host.snapshot(&world.mission).unwrap().to_json();
+        let phase = &value["piHost"]["lifecycle"]["phase"];
+        if phase == "stopped" || phase == "uncertain" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the dead bridge was not noticed: {value}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    host.pass_bridge_time_for_test(&world.mission, Duration::from_secs(410))
+        .unwrap();
+    host.enforce_attempt_wall(&world.mission)
+        .expect("time after the bridge exited was charged to the attempt");
 }
 
 /// A paused mission keeps its stopped bridge in the host. Time after the

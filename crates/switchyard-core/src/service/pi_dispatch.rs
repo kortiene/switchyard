@@ -175,6 +175,15 @@ impl Host {
 
     pub(super) fn ensure_confined_session(&mut self, mission_id: &str) -> Result<()> {
         let mission = self.store.load_mission(mission_id)?;
+        // A draft mission has no freeze, so a bridge opened for it would be
+        // granted no model connections, and the planning work admitted next
+        // in this process would be sent on that bridge. Nothing is sent or
+        // asked in draft, so no caller needs a bridge there.
+        if mission.phase == Phase::Draft {
+            return Err(Error::guard(
+                "a draft mission has no freeze; no confined bridge is opened for it",
+            ));
+        }
         let binding = self.binding(&mission);
         self.accept_runtime_binding(&binding, mission_id)?;
         if self.confined_mut()?.is_released(&binding.session_id) {
@@ -397,16 +406,13 @@ impl Host {
         if mission.phase == Phase::NeedsAttention || mission.phase.is_terminal() {
             return Ok(());
         }
-        let admitted = self.admit_host_fact(
+        self.admit_host_fact(
             &mission,
             CommandBody::DetectUncertainty {
                 reason: AttentionReason::UnsettledTurn,
                 content_digest: None,
             },
-        )?;
-        self.store.record_supervisor_receipt(
-            &admitted.command_id,
-            &json!({"unsettledTurn": turn}).to_string(),
+            Some(json!({"unsettledTurn": turn}).to_string()),
         )?;
         Ok(())
     }
@@ -449,6 +455,11 @@ impl Host {
         });
         let wall_hit = session.wall_exhausted();
         let egress_exhausted = session.model_egress_exhausted();
+        // A bridge that exits inside the call is stopped by its session. The
+        // attempt clock stops with it, before the lifecycle is stamped.
+        if session.generation_stopped() {
+            self.note_bridge_down(&binding.attempt_id);
+        }
         let mut lifecycle = session.lifecycle();
         self.stamp_attempt_clock(&binding.attempt_id, &mut lifecycle);
         self.confined_mut()?
@@ -556,6 +567,15 @@ impl Host {
         self.enforce_usage(&binding.mission_id, &usage)
     }
 
+    /// [`Self::enforce_observed`] for a caller that goes on either way.
+    /// Exhaustion is recorded on the mission and is not an error here.
+    fn record_exhausted_usage(&mut self, binding: &RuntimeBinding) -> Result<()> {
+        match self.enforce_observed(binding) {
+            Err(error) if error.category() == "runtime_budget_exhausted" => Ok(()),
+            other => other,
+        }
+    }
+
     fn confined_generation_usage(&mut self, session_id: &str) -> (Duration, Duration, bool) {
         let Ok(runtime) = self.confined_mut() else {
             return (Duration::ZERO, Duration::ZERO, false);
@@ -654,6 +674,12 @@ impl Host {
         runtime.forget_work_absent(&request.binding.session_id, &request.request_id);
         runtime.forget_stop_unsent(&request.request_id);
         runtime.note_send_began(&request.binding.session_id, &request.request_id);
+        #[cfg(feature = "test-fixtures")]
+        if method == "runtime.abort"
+            && let Some(hook) = runtime.before_next_abort.take()
+        {
+            hook();
+        }
         self.confined_call(&request.binding, method, Some(&request.request_id), params)?;
         self.barrier("pi-before-ack");
         // Read the public durable receipt, including hash/binding checks, rather
@@ -796,10 +822,20 @@ impl Host {
         {
             return Err(Error::SettleNotProven);
         }
+        // Ctrl-C arrived during the settle. The abort above returned at
+        // once and its result was not read, but the bridge was stopped and
+        // proved all the same. The operator asked to stop, so verification
+        // is not admitted. The caller cancels on the stopped bridge.
+        if crate::operator_stop_requested() {
+            return Err(Error::guard(
+                "operator stop was requested during the settle; verification was not admitted",
+            ));
+        }
         let current = self.store.load_mission(&mission.id)?;
         self.admit_host_fact(
             &current,
             CommandBody::RequestVerification { quiescent: true },
+            None,
         )
     }
 
@@ -981,6 +1017,10 @@ impl Host {
             .to_string();
         if phase != "stopped" && phase != "uncertain" {
             let abort_id = format!("settle-abort-{}", binding.generation);
+            #[cfg(feature = "test-fixtures")]
+            if let Some(hook) = self.confined_mut()?.before_next_abort.take() {
+                hook();
+            }
             // The operator command is not admitted. This abort is the session
             // stop, not a ledger row. `stop` then proves the cgroup.
             let _ = session.call(
@@ -1050,6 +1090,11 @@ impl Host {
         let binding = self.binding(&mission);
         self.accept_runtime_binding(&binding, mission_id)?;
         self.store.require_workspace_ready(&binding.attempt_id)?;
+        if mission.phase == Phase::Draft {
+            // Nothing is admitted. The bridge opens after `start_planning`
+            // has frozen the budget it reads.
+            return Ok(count);
+        }
         if mission.phase.is_terminal() || mission.phase == Phase::Paused {
             self.close_confined_work(&mission, &binding)?;
             return Ok(count);
@@ -1060,6 +1105,10 @@ impl Host {
             return Ok(count);
         }
         self.ensure_confined_session(mission_id)?;
+        // An attempt that is past a frozen wall sends no more work. The
+        // attempt clock holds the total that earlier generations stored, and
+        // no poll may have measured it since this process opened.
+        self.record_exhausted_usage(&binding)?;
         if self.store.load_mission(mission_id)?.phase == Phase::NeedsAttention {
             return Ok(count);
         }
@@ -1085,12 +1134,12 @@ impl Host {
             return Ok(count);
         }
         if self.splice_closed_to_work(&binding.session_id) {
-            // This bridge was opened while the mission was paused, and the
-            // mission was resumed in the same owner generation. Its model
-            // splice accepts no connection, so work sent here would be
-            // refused at the splice and read as budget exhaustion. The work
-            // stays pending. The next owner generation opens with the frozen
-            // allowance and sends it.
+            // This bridge was opened while the mission was paused or in
+            // `needs_attention`, and the mission was resumed or recovered in
+            // the same owner generation. Its model splice accepts no
+            // connection, so work sent here could not reach the model. The
+            // work stays pending. The next owner generation opens with the
+            // frozen allowance and sends it.
             return Ok(count);
         }
         self.confined_history(&mission)?;
@@ -1368,8 +1417,11 @@ impl Host {
             // been sent before, so Pi is asked. A settled receipt is stored.
             // No record at all is the other way a stop becomes one Pi cannot
             // hold: nothing is sent after this, and the bridge is stopped
-            // next. An abort Pi holds unfinished, or a bridge that cannot be
-            // asked, leaves the stop pending with no marker.
+            // next. That does not hold for an abort this process started to
+            // send: Pi can commit it after this inspect, so
+            // `note_stop_unsent` ignores it. An abort Pi holds unfinished, or
+            // a bridge that cannot be asked, leaves the stop pending with no
+            // marker.
             for command in &stops {
                 if self.confined_mut()?.stop_never_sent(&command.request_id) {
                     continue;
@@ -1458,8 +1510,9 @@ impl Host {
     /// that can ask Pi settles that stop first.
     ///
     /// A connection the splice refused while the mission was pausing was not
-    /// raised then. A paused mission can be resumed, so it is raised here,
-    /// once the pause has settled. A cancelled mission needs nothing more.
+    /// raised then, and neither was a frozen wall the attempt passed. A
+    /// paused mission can be resumed, so both are raised here, once the pause
+    /// has settled. A cancelled mission needs nothing more.
     fn confirm_confined_stop(&mut self, binding: &RuntimeBinding, proof: &Value) -> Result<()> {
         let mission_id = &binding.mission_id;
         let stop_pending = self.store.list_commands(mission_id)?.iter().any(|command| {
@@ -1474,14 +1527,15 @@ impl Host {
             _ => None,
         };
         if let Some(body) = body {
-            let admitted = self.admit_host_fact(&current, body)?;
-            self.store
-                .record_supervisor_receipt(&admitted.command_id, &proof.to_string())?;
+            self.admit_host_fact(&current, body, Some(proof.to_string()))?;
         }
         if self.confined_egress_exhausted(&binding.session_id) {
             self.exhaust_runtime_budget(mission_id)?;
         }
-        Ok(())
+        // The stop folded this generation's time into the attempt clock. A
+        // pause that settled past a frozen wall is raised like the refusal
+        // above. Nothing is written for a cancelled mission.
+        self.record_exhausted_usage(binding)
     }
 
     /// Stop the live bridge and leave the proven session in memory.
@@ -1533,6 +1587,15 @@ impl Host {
         Ok(())
     }
 
+    /// Run `hook` just before the next abort frame of this host is sent, for
+    /// a pending stop or for a settle. The confinement probe cannot time a
+    /// signal and a cgroup freeze into that window.
+    #[cfg(feature = "test-fixtures")]
+    pub fn before_next_abort_for_test(&mut self, hook: Box<dyn FnOnce() + Send>) -> Result<()> {
+        self.confined_mut()?.before_next_abort = Some(hook);
+        Ok(())
+    }
+
     #[cfg(feature = "test-fixtures")]
     pub fn miss_bridge_leaf_for_test(&mut self, mission_id: &str) -> Result<()> {
         let mission = self.store.load_mission(mission_id)?;
@@ -1561,7 +1624,9 @@ impl Host {
         let mission = self.store.load_mission(mission_id)?;
         let binding = self.binding(&mission);
         self.accept_runtime_binding(&binding, mission_id)?;
-        if !self.store.runtime_initialized(&binding.attempt_id)? {
+        // A draft mission has no bridge to poll, whatever an earlier build
+        // opened for it.
+        if mission.phase == Phase::Draft || !self.store.runtime_initialized(&binding.attempt_id)? {
             return Ok(Vec::new());
         }
         self.ensure_confined_session(mission_id)?;

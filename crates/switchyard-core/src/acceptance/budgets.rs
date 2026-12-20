@@ -196,8 +196,13 @@ fn a_drifted_freeze_grants_a_bridge_open_nothing_and_cancel_still_settles() {
         Some(raised.as_str())
     );
 
-    // A second open grants nothing and writes nothing.
-    assert_eq!(host.open_budgets(&frozen.mission_id).unwrap(), drifted);
+    // A second open grants nothing and writes nothing. The mission is in
+    // `needs_attention` now, where an open sends no work.
+    let again = host.open_budgets(&frozen.mission_id).unwrap();
+    assert_eq!(
+        (again.max_model_requests, again.bridge_wall, again.no_work),
+        (None, None, true)
+    );
     assert_eq!(
         host.snapshot(&frozen.mission_id).unwrap().revision,
         attention.revision
@@ -317,6 +322,65 @@ fn confined_pi_unsettled_turn_keeps_the_content_digest() {
             attention.revision
         );
     }
+}
+
+/// A host fact and its proof receipt are one write. The receipt used to be
+/// stored by a second transaction after the transition had committed, so a
+/// failure between the two left the fact durable with no proof. The cancel
+/// and pause confirmations store their cgroup proof through the same call.
+#[cfg(all(
+    feature = "pi-contract",
+    feature = "linux-execution",
+    target_os = "linux"
+))]
+#[test]
+fn confined_pi_host_fact_does_not_commit_without_its_receipt() {
+    let world = open_world();
+    let mut host = crate::Host::open(&world.db).unwrap();
+    let frozen = budget_mission(&mut host, &world);
+    let conn = rusqlite::Connection::open(&world.db).unwrap();
+    // Fail every write that would put a receipt on the fact.
+    conn.execute_batch(
+        "CREATE TRIGGER receipt_insert_fails BEFORE INSERT ON commands
+           WHEN NEW.kind = 'detect_uncertainty' AND NEW.runtime_receipt_json IS NOT NULL
+           BEGIN SELECT RAISE(ABORT, 'receipt write failed'); END;
+         CREATE TRIGGER receipt_update_fails BEFORE UPDATE OF runtime_receipt_json ON commands
+           WHEN NEW.kind = 'detect_uncertainty'
+           BEGIN SELECT RAISE(ABORT, 'receipt write failed'); END;",
+    )
+    .unwrap();
+    host.admit_unsettled_turn(&frozen.mission_id, "turn-7")
+        .unwrap_err();
+    let after = host.snapshot(&frozen.mission_id).unwrap();
+    assert_eq!(
+        after.phase,
+        Phase::Planning,
+        "the fact committed without its receipt"
+    );
+    assert_eq!(after.revision, frozen.revision);
+    assert!(
+        after
+            .commands
+            .iter()
+            .all(|command| command.kind != "detect_uncertainty")
+    );
+
+    conn.execute_batch("DROP TRIGGER receipt_insert_fails; DROP TRIGGER receipt_update_fails;")
+        .unwrap();
+    host.admit_unsettled_turn(&frozen.mission_id, "turn-7")
+        .unwrap();
+    assert_eq!(
+        host.snapshot(&frozen.mission_id).unwrap().phase,
+        Phase::NeedsAttention
+    );
+    let receipt: Option<String> = conn
+        .query_row(
+            "SELECT runtime_receipt_json FROM commands WHERE kind = 'detect_uncertainty'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(receipt.as_deref(), Some(r#"{"unsettledTurn":"turn-7"}"#));
 }
 
 /// One host can hold two attempts, one after the other: a mission that
@@ -475,14 +539,30 @@ fn repair_wait_does_not_treat_a_pending_or_superseded_repair_as_complete() {
         crate::repair_wait_outcome(true, Some("acknowledged"), false),
         Some("complete")
     );
+    // A repair run that failed or went unanswered is not complete. It is
+    // over, so the wait ends with its own outcome. It used to return `None`
+    // and wait until a frozen wall ran out.
+    for state in ["acknowledged", "reconciled"] {
+        assert_eq!(
+            crate::repair_wait_outcome(true, Some(state), true),
+            Some("failed"),
+            "{state}"
+        );
+        // Still running: the failure on record may be the previous run's.
+        assert_eq!(
+            crate::repair_wait_outcome(false, Some(state), true),
+            None,
+            "{state}"
+        );
+    }
+    // A failure does not change what pending and superseded mean.
     assert_eq!(
-        crate::repair_wait_outcome(true, Some("acknowledged"), true),
-        None,
-        "a failed or unanswered repair run is not complete"
+        crate::repair_wait_outcome(true, Some("pending"), true),
+        None
     );
     assert_eq!(
-        crate::repair_wait_outcome(true, Some("reconciled"), true),
-        None
+        crate::repair_wait_outcome(true, Some("superseded"), true),
+        Some("repair_after_settle")
     );
     let error = crate::Error::RepairAfterSettle;
     assert_eq!(error.category(), "repair_after_settle");

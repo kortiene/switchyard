@@ -71,7 +71,7 @@ impl Host {
         }
         // A freeze that cannot be recomputed is not known to be intact.
         if self.frozen_input_drifted(&mission).unwrap_or(true) {
-            if !no_work && mission.phase != Phase::NeedsAttention {
+            if !no_work {
                 self.record_frozen_input_drift(&mission)?;
             }
             return Ok(nothing);

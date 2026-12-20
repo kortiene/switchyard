@@ -61,6 +61,9 @@ pub struct NewCommand {
     pub actor: String,
     pub rationale: String,
     pub decision_digest: Option<String>,
+    /// A supervisor proof stored with the command, in the transaction that
+    /// commits its transition. Cancel's cgroup proof is this receipt.
+    pub supervisor_receipt: Option<String>,
 }
 
 #[cfg(test)]
@@ -1194,46 +1197,6 @@ impl Store {
         Ok(())
     }
 
-    /// Attach a supervisor proof to a command that is already reconciled.
-    /// Cancel's cgroup proof is this receipt. A second call leaves the first
-    /// proof in place.
-    #[cfg(all(
-        feature = "pi-contract",
-        feature = "linux-execution",
-        target_os = "linux"
-    ))]
-    pub(crate) fn record_supervisor_receipt(
-        &mut self,
-        command_id: &str,
-        receipt_json: &str,
-    ) -> Result<()> {
-        let tx = self.immediate()?;
-        let existing: Option<Option<String>> = tx
-            .query_row(
-                "SELECT runtime_receipt_json FROM commands WHERE id = ?1 AND state = 'reconciled'",
-                params![command_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(Error::storage)?;
-        let Some(existing) = existing else {
-            return Err(Error::storage(format!(
-                "supervisor receipt was not recorded for {command_id}"
-            )));
-        };
-        if existing.is_some() {
-            tx.commit().map_err(Error::storage)?;
-            return Ok(());
-        }
-        tx.execute(
-            "UPDATE commands SET runtime_receipt_json = ?1, updated_at = ?2 WHERE id = ?3",
-            params![receipt_json, now_ms(), command_id],
-        )
-        .map_err(Error::storage)?;
-        tx.commit().map_err(Error::storage)?;
-        Ok(())
-    }
-
     pub fn acknowledge(&mut self, command_id: &str, receipt_json: &str) -> Result<()> {
         let tx = self.immediate()?;
         let changed = tx
@@ -1896,7 +1859,7 @@ fn insert_command(tx: &Transaction<'_>, command: &NewCommand) -> Result<()> {
          ) VALUES (
             ?1, ?2, ?3,
             (SELECT COALESCE(MAX(seq), 0) + 1 FROM commands),
-            ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, ?12
+            ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?13, ?12, ?12
          )",
         params![
             command.id,
@@ -1910,7 +1873,8 @@ fn insert_command(tx: &Transaction<'_>, command: &NewCommand) -> Result<()> {
             command.state.as_str(),
             command.request_id,
             command.origin.as_str(),
-            now
+            now,
+            command.supervisor_receipt
         ],
     )
     .map_err(Error::storage)?;
@@ -2745,6 +2709,7 @@ mod tests {
                     actor: "operator".into(),
                     rationale: "pause".into(),
                     decision_digest: None,
+                    supervisor_receipt: None,
                 },
                 None,
                 None,

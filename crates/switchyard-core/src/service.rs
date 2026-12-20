@@ -525,7 +525,13 @@ impl MissionSnapshot {
             steps.push("Superseded effects stay uncertain with an unknown outcome. Their workspace digest is recorded on executionSupersessions. Supersession is not verification, review, or publication approval.".into());
         }
         if self.execution_blocked {
-            steps.push("Unresolved execution effects still block pause/cancel completion, recovery and workspace reuse. Inspect each block and its evidence protocol (#125 for execution effects). An abandoned effect remains blocking until an evidence-backed supersession; the outcome stays unknown.".into());
+            // A finished mission has no stop left to complete.
+            let blocked = if self.phase.is_terminal() {
+                "workspace reuse"
+            } else {
+                "pause/cancel completion, recovery and workspace reuse"
+            };
+            steps.push(format!("Unresolved execution effects still block {blocked}. Inspect each block and its evidence protocol (#125 for execution effects). An abandoned effect remains blocking until an evidence-backed supersession; the outcome stays unknown."));
             if self.operator_resolution_hint
                 && matches!(self.phase, Phase::Pausing | Phase::Cancelling)
             {
@@ -1059,15 +1065,19 @@ impl Host {
         verification: Option<&NewVerification>,
         host_fact: bool,
     ) -> Result<AdmitResult> {
-        self.admit_plan(request, verification, host_fact, false)
+        self.admit_plan(request, verification, host_fact, false, None)
     }
 
+    /// `supervisor_receipt` is stored on the command by the transaction that
+    /// commits the transition, so a host fact is never durable without its
+    /// proof.
     fn admit_plan(
         &mut self,
         request: AdmitRequest,
         verification: Option<&NewVerification>,
         host_fact: bool,
         operator_plan_file: bool,
+        supervisor_receipt: Option<String>,
     ) -> Result<AdmitResult> {
         let mission = self.store.load_mission(&request.mission_id)?;
         let attempt_id = require_active_attempt(&mission, &request)?;
@@ -1249,6 +1259,7 @@ impl Host {
             },
         );
         command.decision_digest = plan.decision_digest.clone();
+        command.supervisor_receipt = supervisor_receipt;
         let continuation = self.continuation_command(&mission, &request, plan.next)?;
         self.store
             .apply_transition(&plan, &command, verification, continuation.as_ref())?;
@@ -1269,7 +1280,12 @@ impl Host {
         if self.store.linux_execution_blocked(mission_id)? {
             // Stop delivery still runs. Git verification waits until the
             // recorded cgroup is empty and the effect is settled or abandoned.
-            self.dispatch_stops(mission_id)?;
+            let delivered = self.dispatch_stops(mission_id)?;
+            // A cancel settles over a quarantined writer, whose row stays
+            // unresolved. The mission is over, and that is not an error.
+            if self.store.load_mission(mission_id)?.phase.is_terminal() {
+                return Ok(delivered);
+            }
             return Err(Error::ExecutionBlocked {
                 mission_id: mission_id.to_string(),
                 detail: "unresolved linux execution effects; workspace was not verified or reused"
@@ -1767,6 +1783,10 @@ impl Host {
             target_os = "linux"
         ))]
         {
+            // A draft mission gets no bridge. See `ensure_confined_session`.
+            if self.store.load_mission(mission_id)?.phase == Phase::Draft {
+                return Ok(());
+            }
             self.ensure_confined_session(mission_id)
         }
         #[cfg(not(all(
@@ -1867,6 +1887,12 @@ impl Host {
         if self.store.linux_execution_blocked(mission_id)? {
             let delivered = self.dispatch_stops(mission_id)?;
             self.poll_runtime(mission_id)?;
+            // A cancel settles over a quarantined writer, whose row stays
+            // unresolved. The mission is over: nothing is dispatched and the
+            // workspace is not verified, and that is not an error.
+            if self.store.load_mission(mission_id)?.phase.is_terminal() {
+                return self.snapshot(mission_id);
+            }
             // Fall through only after this call delivered a stop and cleared
             // the block. A block that clears with no stop stays an error, so
             // work is not dispatched. Fake and Pi profiles never resume here.
@@ -2028,6 +2054,7 @@ impl Host {
             None,
             false,
             true,
+            None,
         )
         .map(NotifyOutcome::Transition)
     }
@@ -2566,16 +2593,19 @@ impl Host {
     }
 
     /// The only admission path for Rust supervisor facts. The allowlist is
-    /// [`host_supervisor_fact`]; `admit_checked` repeats that check.
+    /// [`host_supervisor_fact`]; `admit_plan` repeats that check. `receipt`
+    /// is the proof for the fact. It commits with the transition or not at
+    /// all.
     fn admit_host_fact(
         &mut self,
         mission: &MissionRecord,
         body: CommandBody,
+        receipt: Option<String>,
     ) -> Result<AdmitResult> {
         if !host_supervisor_fact(&body, self.runtime.authority().host_proves_settle) {
             return Err(Error::guard("unsupported Host-owned fact"));
         }
-        self.admit_checked(
+        self.admit_plan(
             AdmitRequest {
                 command_id: None,
                 mission_id: mission.id.clone(),
@@ -2587,6 +2617,8 @@ impl Host {
             },
             None,
             true,
+            false,
+            receipt,
         )
     }
 
@@ -2697,6 +2729,7 @@ impl Host {
                         reason,
                         content_digest: None,
                     },
+                    None,
                 )
                 .map(NotifyOutcome::Transition);
         }
@@ -2849,6 +2882,7 @@ impl Host {
             actor: request.actor.clone(),
             rationale: format!("continue {activity}"),
             decision_digest: None,
+            supervisor_receipt: None,
         }))
     }
 
@@ -3353,6 +3387,7 @@ fn new_command(
         actor: request.actor.clone(),
         rationale: rationale(&request.body),
         decision_digest: None,
+        supervisor_receipt: None,
     }
 }
 
@@ -3470,7 +3505,9 @@ pub fn foreground_run_complete(
 /// Foreground repair wait. `None` means keep waiting.
 ///
 /// A pending repair is not treated as settled. A superseded repair is not
-/// reported as complete.
+/// reported as complete. A delivered repair whose run ended in a failure or
+/// went unanswered is `failed`, as in the plan wait: waiting longer would
+/// only run the frozen walls out.
 pub fn repair_wait_outcome(
     idle: bool,
     repair_state: Option<&str>,
@@ -3479,7 +3516,8 @@ pub fn repair_wait_outcome(
     match repair_state {
         Some("pending") => None,
         Some("superseded") => Some("repair_after_settle"),
-        Some("acknowledged" | "reconciled") if idle && !failed_or_unanswered => Some("complete"),
+        Some("acknowledged" | "reconciled") if idle && failed_or_unanswered => Some("failed"),
+        Some("acknowledged" | "reconciled") if idle => Some("complete"),
         _ => None,
     }
 }

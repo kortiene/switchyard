@@ -28,8 +28,8 @@ pub(crate) struct ConfinedRuntime {
     /// did not exist before, so no other process can have sent it either. Or
     /// a live bridge was asked about the stop in this owner generation and
     /// had no record of it. An entry is dropped before an abort for that
-    /// request is sent. Not persisted: the next generation asks its own
-    /// bridge.
+    /// request is sent, and is not added again in this process after that.
+    /// Not persisted: the next generation asks its own bridge.
     unsent_stops: BTreeSet<String>,
     /// Requests, as `(session id, request id)`, that this process started to
     /// send. Pi may hold such a request even when the call failed or was
@@ -39,6 +39,11 @@ pub(crate) struct ConfinedRuntime {
     /// is opening. Taken by that open.
     #[cfg(feature = "test-fixtures")]
     interrupt_next_open: bool,
+    /// The confinement probe runs this just before the next abort frame is
+    /// sent, to queue an abort and an inspect on one bridge. Taken by that
+    /// send.
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) before_next_abort: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl ConfinedRuntime {
@@ -71,6 +76,8 @@ impl ConfinedRuntime {
             sent: BTreeSet::new(),
             #[cfg(feature = "test-fixtures")]
             interrupt_next_open: false,
+            #[cfg(feature = "test-fixtures")]
+            before_next_abort: None,
         })
     }
 
@@ -109,7 +116,14 @@ impl ConfinedRuntime {
 
     /// Pi cannot hold a record of this stop: this process admitted it and
     /// has sent nothing for it, or a live bridge was just asked and had none.
+    ///
+    /// Does nothing once this process started to send an abort for the stop.
+    /// Pi may commit that abort after it answered "no record", so the stop
+    /// stays pending for an owner that sent nothing.
     pub(crate) fn note_stop_unsent(&mut self, request_id: &str) {
+        if self.sent.iter().any(|(_, sent)| sent == request_id) {
+            return;
+        }
         self.unsent_stops.insert(request_id.to_string());
     }
 
@@ -232,6 +246,15 @@ mod tests {
         // A live bridge that had no record of a stop puts it back.
         runtime.note_stop_unsent("attempt:pause");
         assert!(runtime.stop_never_sent("attempt:pause"));
+        // Not once an abort for it began in this process. Pi answers an
+        // inspect from a snapshot taken before a concurrent abort commits,
+        // so "no record" right after a send is not "never will have". That
+        // answer used to put the stop back, and the host then wrote
+        // `delivered: false` for an abort Pi held.
+        runtime.forget_stop_unsent("attempt:cancel");
+        runtime.note_send_began("session", "attempt:cancel");
+        runtime.note_stop_unsent("attempt:cancel");
+        assert!(!runtime.stop_never_sent("attempt:cancel"));
     }
 
     /// A request this process started to send stays "sent" for the rest of

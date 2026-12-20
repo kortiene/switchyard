@@ -192,6 +192,14 @@ fn history(accepted: u64, refused: bool, allowance: u64) -> Value {
     })
 }
 
+/// The same for an open that sends no work: granted 0 and marked so, which
+/// keeps a refusal on that splice from reading as exhaustion.
+fn no_work_history(accepted: u64, refused: bool) -> Value {
+    let mut value = history(accepted, refused, 0);
+    value["noWork"] = json!(true);
+    value
+}
+
 /// The last `continue` the ledger holds: state, request id, receipt.
 fn latest_continue(world: &World) -> (String, String, Option<String>) {
     rusqlite::Connection::open(world.db())
@@ -349,7 +357,11 @@ fn the_connection_count_survives_an_unproven_stop() {
     let mut host = reopen(&world, &endpoint);
     host.poll_runtime(&world.mission).unwrap();
     let next = lifecycle(&host, &world.mission);
-    assert_eq!(next["modelEgressHistory"], history(3, false, 0), "{next}");
+    assert_eq!(
+        next["modelEgressHistory"],
+        no_work_history(3, false),
+        "{next}"
+    );
     assert!(next.get("modelEgress").is_none(), "{next}");
     let socket = splice_socket(&host, &world.mission);
     refused(&socket, &endpoint);
@@ -384,7 +396,7 @@ fn the_connection_count_survives_an_unproven_stop() {
     );
     assert_eq!(
         record["modelEgressHistory"],
-        history(3, false, 0),
+        no_work_history(3, false),
         "{record}"
     );
     assert_eq!(endpoint.count(), 3);
@@ -506,10 +518,11 @@ fn a_refusal_survives_a_host_drop_and_the_next_generation_does_not_verify() {
         host.snapshot(&world.mission).unwrap().phase,
         Phase::Cancelled
     );
+    // This generation opened in `needs_attention`, where nothing is sent.
     let closed = lifecycle(&host, &world.mission);
     assert_eq!(
         closed["modelEgressHistory"],
-        history(FROZEN_CAP as u64, true, 0),
+        no_work_history(FROZEN_CAP as u64, true),
         "{closed}"
     );
     assert_eq!(endpoint.count(), FROZEN_CAP);
@@ -568,9 +581,12 @@ fn a_refusal_before_a_pause_is_raised_once_the_pause_has_settled() {
 /// is then resumed in the same owner generation. `resume` is a ledger
 /// decision and is reconciled when it is admitted. The work it resumes is
 /// the `continue` it generates. That command is not sent on this bridge,
-/// where the splice would refuse the model and the refusal would read as
-/// budget exhaustion. The next owner generation opens with the frozen
-/// allowance and sends it.
+/// where the splice would refuse the model. The next owner generation opens
+/// with the frozen allowance and sends it.
+///
+/// A connection that splice refuses is not a refusal at the mission cap:
+/// the 0 was granted because the open sends no work. It used to be recorded
+/// as exhaustion of the mission, for good.
 #[test]
 fn a_bridge_opened_only_to_ask_gets_no_model_connections_and_no_work() {
     let endpoint = Endpoint::new();
@@ -592,6 +608,15 @@ fn a_bridge_opened_only_to_ask_gets_no_model_connections_and_no_work() {
         ("acknowledged", Some(receipt.as_str())),
         "the bridge was opened and asked"
     );
+    assert_eq!(host.snapshot(&world.mission).unwrap().phase, Phase::Paused);
+    let asking = lifecycle(&host, &world.mission);
+    assert_eq!(
+        asking["modelEgressHistory"],
+        no_work_history(0, false),
+        "{asking}"
+    );
+    refused(&splice_socket(&host, &world.mission), &endpoint);
+    host.poll_runtime(&world.mission).unwrap();
     assert_eq!(host.snapshot(&world.mission).unwrap().phase, Phase::Paused);
     admit(
         &mut host,
@@ -618,12 +643,21 @@ fn a_bridge_opened_only_to_ask_gets_no_model_connections_and_no_work() {
     let record = session_record(&world);
     assert_eq!(
         record["modelEgress"],
-        json!({"allowance": 0, "accepted": 0, "refused": 0, "scope": "mission"}),
+        json!({
+            "allowance": 0, "accepted": 0, "refused": 1, "scope": "mission",
+            "reason": "runtime_budget_exhausted",
+        }),
         "{record}"
     );
 
     let mut host = reopen(&world, &endpoint);
     host.dispatch_pending(&world.mission).unwrap();
+    let opened = lifecycle(&host, &world.mission);
+    assert_eq!(
+        opened["modelEgressHistory"],
+        history(0, false, 40),
+        "the refusal on the asking bridge was kept as a refusal of the mission: {opened}"
+    );
     let sent = latest_continue(&world);
     assert_eq!(
         (sent.0.as_str(), sent.1.as_str()),
