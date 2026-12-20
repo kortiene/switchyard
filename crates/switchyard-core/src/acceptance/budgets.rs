@@ -177,6 +177,10 @@ fn a_drifted_freeze_grants_a_bridge_open_nothing_and_cancel_still_settles() {
     let drifted = host.open_budgets(&frozen.mission_id).unwrap();
     assert_eq!(drifted.max_model_requests, None);
     assert_eq!(drifted.bridge_wall, None);
+    assert!(
+        drifted.no_work,
+        "the open that finds the drift already sends no work"
+    );
     assert_eq!(
         crate::budget::model_connection_allowance(
             drifted.max_model_requests,

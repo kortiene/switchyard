@@ -42,7 +42,8 @@ impl Host {
     /// number is read from it. A freeze that drifted grants nothing: no
     /// frozen wall and no model connections. The first open that sees the
     /// drift records `detect_uncertainty` / `frozen_input_drift`, as
-    /// admission does. The bridge may still open, so cancel stays available.
+    /// admission does, and already reports that the open sends no work. The
+    /// bridge may still open, so cancel stays available.
     ///
     /// A mission that is cancelling or pausing does not parse budgets. A
     /// mission that sends no work ([`crate::budget::opens_without_work`])
@@ -74,7 +75,13 @@ impl Host {
             if !no_work {
                 self.record_frozen_input_drift(&mission)?;
             }
-            return Ok(nothing);
+            // The mission is in `needs_attention` from here, where an open
+            // sends no work. The open that found the drift says so too, so
+            // the zero-grant splice is never asked for a connection.
+            return Ok(OpenBudgets {
+                no_work: true,
+                ..nothing
+            });
         }
         let budgets = self.frozen_budgets(mission_id).ok().flatten();
         Ok(OpenBudgets {
