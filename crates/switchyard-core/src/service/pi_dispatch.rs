@@ -376,25 +376,30 @@ impl Host {
         // `pi.live.run` survives SIGKILL because endRun never ran. Flag here,
         // before replay. The way out is cancel, then `confirm_cancelled`.
         // Open already compared `network` via `runtime_config_mismatch`.
-        // A stuck tool is unsettled on every mission, including one whose
-        // other tool already kept a receipt. An endpoint mission otherwise
-        // skips this only when the dead generation itself kept a receipt.
-        // A receipt from an older generation does not hide a mid-stream death.
-        let views = self.store.linux_views(mission_id)?;
-        let stuck_tool = views.iter().any(|view| {
-            !view.superseded
-                && !view.receipt_retained
-                && matches!(view.state.as_str(), "entered" | "running" | "uncertain")
-        });
         let has_endpoint = self.confined_mut()?.config.model_endpoint.is_some();
-        let dead_generation_receipt = views.iter().any(|view| {
-            !view.superseded && view.receipt_retained && view.started_generation == dead_generation
-        });
-        if !stuck_tool && (!has_endpoint || dead_generation_receipt) {
-            return Ok(());
+        self.record_dead_generation_turn(mission_id, turn, has_endpoint, dead_generation)?;
+        Ok(())
+    }
+
+    /// Decide from the Linux ledger whether the turn a proven-dead
+    /// generation left open is `unsettled_turn`, and record it if so.
+    ///
+    /// `turn` is what the bridge reported for `pi.live.run`. The decision is
+    /// [`dead_generation_turn_unsettled`], which reads only stored rows.
+    /// Returns whether the turn is unsettled.
+    fn record_dead_generation_turn(
+        &mut self,
+        mission_id: &str,
+        turn: &str,
+        has_endpoint: bool,
+        dead_generation: u64,
+    ) -> Result<bool> {
+        let views = self.store.linux_views(mission_id)?;
+        if !dead_generation_turn_unsettled(&views, has_endpoint, dead_generation) {
+            return Ok(false);
         }
         self.admit_unsettled_turn(mission_id, turn)?;
-        Ok(())
+        Ok(true)
     }
 
     /// The open proved a previous generation's cgroup empty. That generation
@@ -1771,6 +1776,32 @@ impl Host {
         self.reconcile_execution(mission_id)?;
         Ok(vec![unchanged(&self.store.load_mission(mission_id)?)])
     }
+}
+
+/// Whether the turn a proven-dead generation left open is `unsettled_turn`.
+///
+/// `views` are the stored Linux rows of the mission and `dead_generation`
+/// is the generation the open just proved dead. Nothing else is read, so
+/// the answer is the same for the same ledger.
+///
+/// A stuck tool is unsettled on every mission, including one whose other
+/// tool already kept a receipt. An endpoint mission otherwise skips this
+/// only when the dead generation itself kept a receipt. A receipt from an
+/// older generation does not hide a mid-stream death.
+fn dead_generation_turn_unsettled(
+    views: &[crate::linux_execution::LinuxExecutionView],
+    has_endpoint: bool,
+    dead_generation: u64,
+) -> bool {
+    let stuck_tool = views.iter().any(|view| {
+        !view.superseded
+            && !view.receipt_retained
+            && matches!(view.state.as_str(), "entered" | "running" | "uncertain")
+    });
+    let dead_generation_receipt = views.iter().any(|view| {
+        !view.superseded && view.receipt_retained && view.started_generation == dead_generation
+    });
+    stuck_tool || (has_endpoint && !dead_generation_receipt)
 }
 
 /// What the Ctrl-C stop path does with one pending work command.
