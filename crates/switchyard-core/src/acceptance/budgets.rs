@@ -559,9 +559,10 @@ fn repair_wait_does_not_treat_a_pending_or_superseded_repair_as_complete() {
             "{state}"
         );
     }
-    // A repair Pi refused was never sent, so no run of it will end. The
-    // wait ends at once and says so, whatever the bridge is doing. It used
-    // to return `None` and wait until a frozen wall ran out.
+    // A repair Pi refused was sent and refused, so no run of it started and
+    // none will end. The wait ends at once and says so, whatever the bridge
+    // is doing. It used to return `None` and wait until a frozen wall ran
+    // out.
     for (idle, failed) in [(true, false), (false, false), (true, true), (false, true)] {
         assert_eq!(
             crate::repair_wait_outcome(idle, Some("rejected"), failed),

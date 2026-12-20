@@ -3530,9 +3530,9 @@ fn operator_stop_refuses(host_fact: bool, body: &CommandBody, stop_requested: bo
 /// A pending repair is not treated as settled. A superseded repair is not
 /// reported as complete. A delivered repair whose run ended in a failure or
 /// went unanswered is `failed`, as in the plan wait: waiting longer would
-/// only run the frozen walls out. A repair Pi refused is `rejected`: nothing
-/// was sent, so no run will end, and the wait would otherwise last until a
-/// frozen wall ran out.
+/// only run the frozen walls out. A repair Pi refused is `rejected`: the
+/// request was sent and Pi refused it, so no run started and none will end,
+/// and the wait would otherwise last until a frozen wall ran out.
 pub fn repair_wait_outcome(
     idle: bool,
     repair_state: Option<&str>,
