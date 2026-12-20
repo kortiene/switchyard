@@ -1263,6 +1263,17 @@ impl Host {
         command.decision_digest = plan.decision_digest.clone();
         command.supervisor_receipt = supervisor_receipt;
         let continuation = self.continuation_command(&mission, &request, plan.next)?;
+        // The admission boundary of the settle's verification fact. It is
+        // the last read of the operator stop before the transaction below.
+        // A stop seen up to here refuses the fact: nothing is written, and
+        // the caller cancels on the bridge the settle already stopped. A
+        // stop that arrives after this line finds `request_verification`
+        // durable. It cannot be undone, and the cancel then follows it.
+        if operator_stop_refuses(host_fact, &request.body, crate::operator_stop_requested()) {
+            return Err(Error::guard(
+                "operator stop was requested during the settle; verification was not admitted",
+            ));
+        }
         self.store
             .apply_transition(&plan, &command, verification, continuation.as_ref())?;
         Ok(result_of(&command, plan.next, false))
@@ -3504,12 +3515,24 @@ pub fn foreground_run_complete(
     idle && !pending_work && !failed_or_unanswered && (!s3_acceptance || composed)
 }
 
+/// The one fact an operator stop refuses at its admission boundary: the
+/// `request_verification` the confined settle admits as the host. Every
+/// other command, the cancel that follows the stop included, is admitted
+/// while the stop is set.
+fn operator_stop_refuses(host_fact: bool, body: &CommandBody, stop_requested: bool) -> bool {
+    stop_requested
+        && host_fact
+        && matches!(body, CommandBody::RequestVerification { quiescent: true })
+}
+
 /// Foreground repair wait. `None` means keep waiting.
 ///
 /// A pending repair is not treated as settled. A superseded repair is not
 /// reported as complete. A delivered repair whose run ended in a failure or
 /// went unanswered is `failed`, as in the plan wait: waiting longer would
-/// only run the frozen walls out.
+/// only run the frozen walls out. A repair Pi refused is `rejected`: nothing
+/// was sent, so no run will end, and the wait would otherwise last until a
+/// frozen wall ran out.
 pub fn repair_wait_outcome(
     idle: bool,
     repair_state: Option<&str>,
@@ -3517,6 +3540,7 @@ pub fn repair_wait_outcome(
 ) -> Option<&'static str> {
     match repair_state {
         Some("pending") => None,
+        Some("rejected") => Some("rejected"),
         Some("superseded") => Some("repair_after_settle"),
         Some("acknowledged" | "reconciled") if idle && failed_or_unanswered => Some("failed"),
         Some("acknowledged" | "reconciled") if idle => Some("complete"),
@@ -3741,8 +3765,35 @@ mod create_acceptance_tests {
 
 #[cfg(test)]
 mod host_fact_tests {
-    use super::{Host, host_supervisor_fact};
+    use super::{Host, host_supervisor_fact, operator_stop_refuses};
     use crate::domain::{AttentionReason, CommandBody};
+
+    /// The admission boundary reads the stop for one fact only. Every other
+    /// admission goes through while the stop is set, the cancel included.
+    #[test]
+    fn an_operator_stop_refuses_only_the_settle_verification_fact() {
+        let settle = CommandBody::RequestVerification { quiescent: true };
+        assert!(operator_stop_refuses(true, &settle, true));
+        assert!(!operator_stop_refuses(true, &settle, false));
+        // The operator's own body is not the host fact.
+        assert!(!operator_stop_refuses(false, &settle, true));
+        assert!(!operator_stop_refuses(
+            true,
+            &CommandBody::RequestVerification { quiescent: false },
+            true
+        ));
+        for fact in [
+            CommandBody::ConfirmCancelled,
+            CommandBody::ConfirmStopped,
+            CommandBody::DetectUncertainty {
+                reason: AttentionReason::ExecutionUncertain,
+                content_digest: None,
+            },
+        ] {
+            assert!(!operator_stop_refuses(true, &fact, true), "{fact:?}");
+        }
+        assert!(!operator_stop_refuses(false, &CommandBody::Cancel, true));
+    }
 
     #[test]
     fn host_supervisor_facts_are_stop_uncertainty_and_a_proven_settle() {

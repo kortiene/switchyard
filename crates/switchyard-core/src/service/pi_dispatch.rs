@@ -307,6 +307,13 @@ impl Host {
         if exhausted {
             self.exhaust_runtime_budget(mission_id)?;
         }
+        #[cfg(feature = "test-fixtures")]
+        if self
+            .confined_mut()?
+            .take_interrupt_at(crate::CtrlCPoint::AfterOpen)
+        {
+            crate::request_operator_stop();
+        }
         // The previous generation was just proved dead by `rekill_and_prove`
         // inside `open`. An unsettled submission still in its sqlite belongs
         // to that generation. This process has not submitted yet, so the
@@ -345,6 +352,11 @@ impl Host {
         // is fail-closed in this process; a later ensure would not re-check.
         let snapshot = match self.confined_inspect(&binding, &id_refs) {
             Ok(snapshot) => snapshot,
+            // Ctrl-C made the inspect return at once. The bridge was not
+            // asked, so nothing is known about the turn and nothing is
+            // recorded about it. The stop path that follows settles the
+            // mission on this bridge.
+            Err(error) if crate::operator_stop_requested() => return Err(error),
             Err(_) => {
                 self.admit_unsettled_turn(mission_id, "unreadable")?;
                 return Ok(());
@@ -690,13 +702,35 @@ impl Host {
 
     fn confined_history(&mut self, mission: &MissionRecord) -> Result<()> {
         let result = self.check_confined_history(mission);
+        // Ctrl-C makes the outstanding inspect return at once. That is not
+        // a disagreement between the host and Pi, and the bridge did
+        // nothing wrong, so no uncertainty is recorded for it. The error is
+        // still returned, and the stop path that follows settles the
+        // mission.
         if let Err(error) = &result
             && !error.is_transient()
             && !mission.phase.is_terminal()
+            && !crate::operator_stop_requested()
         {
             self.uncertainty(mission, AttentionReason::ExecutionUncertain)?;
         }
         result
+    }
+
+    /// The last measurement before a work-bearing send: a first submit or
+    /// steer, and the replay of acknowledged work. The dispatch measured
+    /// when it started. The history check, the lookups and the sends of
+    /// earlier commands ran since, so a frozen wall or the CPU limit can
+    /// have been crossed in between. `true` means the attempt is exhausted:
+    /// that is recorded on the mission, and the caller sends nothing more.
+    /// An abort is not work and is never held back by this.
+    fn exhausted_before_work(&mut self, binding: &RuntimeBinding) -> Result<bool> {
+        #[cfg(feature = "test-fixtures")]
+        if let Some(step) = self.confined_mut()?.take_time_before_next_work() {
+            self.pass_bridge_time_for_test(&binding.mission_id, step)?;
+        }
+        self.record_exhausted_usage(binding)?;
+        Ok(self.store.load_mission(&binding.mission_id)?.phase == Phase::NeedsAttention)
     }
 
     fn check_confined_history(&mut self, mission: &MissionRecord) -> Result<()> {
@@ -822,15 +856,21 @@ impl Host {
         {
             return Err(Error::SettleNotProven);
         }
-        // Ctrl-C arrived during the settle. The abort above returned at
-        // once and its result was not read, but the bridge was stopped and
-        // proved all the same. The operator asked to stop, so verification
-        // is not admitted. The caller cancels on the stopped bridge.
-        if crate::operator_stop_requested() {
-            return Err(Error::guard(
-                "operator stop was requested during the settle; verification was not admitted",
-            ));
+        #[cfg(feature = "test-fixtures")]
+        if self
+            .confined_mut()?
+            .take_interrupt_at(crate::CtrlCPoint::BeforeSettleFact)
+        {
+            crate::request_operator_stop();
         }
+        // Ctrl-C during the settle: the abort above returned at once and
+        // its result was not read, but the bridge was stopped and proved
+        // all the same. The operator asked to stop, so verification is not
+        // admitted, and the caller cancels on the stopped bridge. The stop
+        // is read once, at the admission boundary of this fact in
+        // `admit_plan`, after the reload below and directly before the
+        // transaction. A check here would miss a stop that arrives while
+        // the mission is reloaded and the admission is prepared.
         let current = self.store.load_mission(&mission.id)?;
         self.admit_host_fact(
             &current,
@@ -1173,6 +1213,9 @@ impl Host {
                     // and nothing is sent when no stored plan binds to it.
                     let request =
                         unacknowledged_request(&mission, &outbox, &binding, command, &payload)?;
+                    if self.exhausted_before_work(&binding)? {
+                        return Ok(count);
+                    }
                     match self.confined_send(&request, &payload) {
                         Ok(receipt) => receipt,
                         Err(error) => {
@@ -1249,6 +1292,9 @@ impl Host {
                     },
                 )?;
                 let original = self.confined_receipt(&request, &payload)?;
+                if self.exhausted_before_work(&request.binding)? {
+                    return Ok(count);
+                }
                 if Some(self.confined_send(&request, &payload)?) != original {
                     return Err(Error::guard("confined replay changed receipt"));
                 }
@@ -1584,6 +1630,23 @@ impl Host {
     #[cfg(feature = "test-fixtures")]
     pub fn press_ctrl_c_during_next_open_for_test(&mut self) -> Result<()> {
         self.confined_mut()?.interrupt_next_open();
+        Ok(())
+    }
+
+    /// Ctrl-C arrives at `point` inside this host, once. The confinement
+    /// probe cannot time a signal into either point.
+    #[cfg(feature = "test-fixtures")]
+    pub fn press_ctrl_c_at_for_test(&mut self, point: crate::CtrlCPoint) -> Result<()> {
+        self.confined_mut()?.interrupt_at(point);
+        Ok(())
+    }
+
+    /// As if `step` of bridge time passed between the measurement a
+    /// dispatch starts with and its next work-bearing send. The confinement
+    /// probe cannot make the history check take that long.
+    #[cfg(feature = "test-fixtures")]
+    pub fn pass_time_before_next_work_for_test(&mut self, step: std::time::Duration) -> Result<()> {
+        self.confined_mut()?.pass_time_before_next_work(step);
         Ok(())
     }
 

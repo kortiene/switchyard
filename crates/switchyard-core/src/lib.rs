@@ -90,3 +90,10 @@ mod acceptance;
 pub use execution::confined_pi::{
     ConfinedPiConfig, ConfinedPiSession, ModelEndpoint, confined_pi_launcher_main,
 };
+#[cfg(all(
+    feature = "test-fixtures",
+    feature = "pi-contract",
+    feature = "linux-execution",
+    target_os = "linux"
+))]
+pub use execution::confined_runtime::CtrlCPoint;

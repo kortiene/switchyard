@@ -44,6 +44,27 @@ pub(crate) struct ConfinedRuntime {
     /// send.
     #[cfg(feature = "test-fixtures")]
     pub(crate) before_next_abort: Option<Box<dyn FnOnce() + Send>>,
+    /// The confinement probe asks for Ctrl-C to arrive at one of the points
+    /// in [`CtrlCPoint`], which no signal can be timed into. Taken there.
+    #[cfg(feature = "test-fixtures")]
+    interrupt_at: Option<CtrlCPoint>,
+    /// The confinement probe lets this much bridge time pass just before the
+    /// next work-bearing send is measured: the time the history check and
+    /// the lookups before a send can take. Taken by that measurement.
+    #[cfg(feature = "test-fixtures")]
+    time_before_next_work: Option<std::time::Duration>,
+}
+
+/// Where the confinement probe can make Ctrl-C arrive inside this host.
+#[cfg(feature = "test-fixtures")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CtrlCPoint {
+    /// The bridge has opened and is in the session map. The inspect that
+    /// asks it about the previous generation's turn has not been sent.
+    AfterOpen,
+    /// The settle has stopped and proved the bridge and made its last
+    /// check. The verification fact has not reached its admission boundary.
+    BeforeSettleFact,
 }
 
 impl ConfinedRuntime {
@@ -78,6 +99,10 @@ impl ConfinedRuntime {
             interrupt_next_open: false,
             #[cfg(feature = "test-fixtures")]
             before_next_abort: None,
+            #[cfg(feature = "test-fixtures")]
+            interrupt_at: None,
+            #[cfg(feature = "test-fixtures")]
+            time_before_next_work: None,
         })
     }
 
@@ -147,6 +172,31 @@ impl ConfinedRuntime {
     #[cfg(feature = "test-fixtures")]
     pub(crate) fn take_interrupt_next_open(&mut self) -> bool {
         std::mem::take(&mut self.interrupt_next_open)
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn interrupt_at(&mut self, point: CtrlCPoint) {
+        self.interrupt_at = Some(point);
+    }
+
+    /// `true` once, at the point the probe asked for.
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn take_interrupt_at(&mut self, point: CtrlCPoint) -> bool {
+        if self.interrupt_at == Some(point) {
+            self.interrupt_at = None;
+            return true;
+        }
+        false
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn pass_time_before_next_work(&mut self, step: std::time::Duration) {
+        self.time_before_next_work = Some(step);
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn take_time_before_next_work(&mut self) -> Option<std::time::Duration> {
+        self.time_before_next_work.take()
     }
 
     /// A send of this request is about to start on this session.

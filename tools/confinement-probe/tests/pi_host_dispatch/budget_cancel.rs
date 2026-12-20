@@ -792,6 +792,107 @@ fn ctrl_c_between_the_settle_abort_and_the_host_fact_does_not_admit_verification
     assert_eq!(receipt["proven"], true, "{receipt}");
 }
 
+/// Ctrl-C lands after the settle made its last check and before the
+/// verification fact is written. The abort was delivered and the bridge is
+/// stopped and proved. The settle used to read the stop before it reloaded
+/// the mission and entered the admission, so a stop in that stretch left
+/// `request_verification` durable, and the cancel came after it. The stop is
+/// read at the admission boundary of that fact now, directly before the
+/// transaction.
+#[test]
+fn ctrl_c_after_the_last_settle_check_does_not_admit_verification() {
+    let (world, mut host) = World::new("answer");
+    idle_bridge(&mut host, &world.mission);
+    host.press_ctrl_c_at_for_test(switchyard_core::CtrlCPoint::BeforeSettleFact)
+        .unwrap();
+    let ctrl_c = CtrlC;
+    let error = request_verification(&mut host, &world.mission, false).unwrap_err();
+    assert!(error.to_string().contains("operator stop"), "{error}");
+    assert!(verification_commands(&world.db(), &world.mission).is_empty());
+    let stopped = host.snapshot(&world.mission).unwrap();
+    assert_eq!(stopped.phase, Phase::Implementing);
+    let value = stopped.to_json();
+    assert_eq!(
+        value["piHost"]["lifecycle"]["termination"]["proven"], true,
+        "the settle did not prove the stop: {value}"
+    );
+    let settled = host.interrupt_operator(&world.mission).unwrap();
+    drop(ctrl_c);
+    assert_eq!(settled.phase, Phase::Cancelled);
+    assert!(verification_commands(&world.db(), &world.mission).is_empty());
+    let receipt = confirm_receipt(&world.db(), &world.mission);
+    assert_eq!(receipt["proven"], true, "{receipt}");
+}
+
+/// Ctrl-C while the history inspect of a dispatch is outstanding. The
+/// inspect returns at once because of the stop, not because the bridge
+/// misbehaved or its history disagrees with the host. That used to be
+/// recorded as `detect_uncertainty` / `execution_uncertain`, and the false
+/// record stayed in the history of a mission that was then cancelled.
+#[test]
+fn ctrl_c_during_the_history_inspect_records_no_uncertainty() {
+    let (world, mut host) = World::new("answer");
+    idle_bridge(&mut host, &world.mission);
+    let before = host.snapshot(&world.mission).unwrap();
+    let ctrl_c = CtrlC::press();
+    let error = host.dispatch_pending(&world.mission).unwrap_err();
+    assert!(error.to_string().contains("operator stop"), "{error}");
+    let after = host.snapshot(&world.mission).unwrap();
+    assert_eq!(after.phase, before.phase, "{}", after.to_json());
+    assert_eq!(after.revision, before.revision, "{}", after.to_json());
+    assert_eq!(
+        commands_of_kind(&host, &world.mission, "detect_uncertainty"),
+        0
+    );
+    let settled = host.interrupt_operator(&world.mission).unwrap();
+    drop(ctrl_c);
+    assert_eq!(settled.phase, Phase::Cancelled);
+    assert_eq!(
+        commands_of_kind(&host, &world.mission, "detect_uncertainty"),
+        0
+    );
+}
+
+/// Ctrl-C right after a bridge opened, while the inspect that asks it about
+/// the previous generation's turn is outstanding. The bridge was not asked,
+/// so nothing is known about that turn. This used to be recorded as
+/// `unsettled_turn` with `unreadable`. Nothing is recorded now, the open
+/// returns the stop, and the cancel settles on that bridge.
+#[test]
+fn ctrl_c_during_the_inspect_after_an_open_records_no_unsettled_turn() {
+    let (world, mut host) = World::new("answer");
+    idle_bridge(&mut host, &world.mission);
+    drop(host);
+    let mut host = world.reopen();
+    let before = host.snapshot(&world.mission).unwrap();
+    host.press_ctrl_c_at_for_test(switchyard_core::CtrlCPoint::AfterOpen)
+        .unwrap();
+    let ctrl_c = CtrlC;
+    // Poll is the open.
+    let error = host.poll_runtime(&world.mission).unwrap_err();
+    assert!(error.to_string().contains("operator stop"), "{error}");
+    let after = host.snapshot(&world.mission).unwrap();
+    assert_eq!(
+        after.to_json()["piHost"]["lifecycle"]["recovered"]["proven"],
+        true,
+        "the open did not prove the previous generation dead: {}",
+        after.to_json()
+    );
+    assert_eq!(after.phase, before.phase, "{}", after.to_json());
+    assert_eq!(after.revision, before.revision, "{}", after.to_json());
+    assert_eq!(
+        commands_of_kind(&host, &world.mission, "detect_uncertainty"),
+        0
+    );
+    let settled = host.interrupt_operator(&world.mission).unwrap();
+    drop(ctrl_c);
+    assert_eq!(settled.phase, Phase::Cancelled);
+    assert_eq!(
+        commands_of_kind(&host, &world.mission, "detect_uncertainty"),
+        0
+    );
+}
+
 /// The cgroup proof of a cancel is the receipt of `confirm_cancelled`, and
 /// the two are one write. The receipt used to be stored by a second
 /// transaction, so a failure between them left the mission `cancelled` with
@@ -863,6 +964,12 @@ fn an_abort_whose_send_began_gets_no_host_marker_from_an_overlapping_inspect() {
         stored_receipt(&world.db(), "cancel"),
         ("pending".to_string(), Value::Null)
     );
+    // The 300 ms is not a cue this test depends on. It only decides which of
+    // Pi's two answers this run sees, "no record" or the receipt, and both
+    // are accepted below. The rule itself, that a stop whose send began in
+    // this process is never put back as "never sent", is covered without any
+    // timing by the unit test
+    // `confined_pi_stop_admitted_on_ctrl_c_is_never_sent_until_a_send_begins`.
     let thaw = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(300));
         std::fs::write(leaf.join("cgroup.freeze"), "0").unwrap();
@@ -1162,20 +1269,98 @@ fn an_attempt_past_its_frozen_wall_sends_no_more_work() {
         after.to_json()["attentionReason"],
         "runtime_budget_exhausted"
     );
-    let unsent: i64 = rusqlite::Connection::open(world.db())
+    assert_eq!(
+        pending_continues(&world),
+        1,
+        "work was sent past the attempt wall"
+    );
+    admit(&mut host, &world.mission, CommandBody::Cancel);
+    host.dispatch_pending(&world.mission).unwrap();
+    assert_eq!(
+        host.snapshot(&world.mission).unwrap().phase,
+        Phase::Cancelled
+    );
+}
+
+fn pending_continues(world: &World) -> i64 {
+    rusqlite::Connection::open(world.db())
         .unwrap()
         .query_row(
             "SELECT COUNT(*) FROM commands WHERE kind='continue' AND state='pending'",
             [],
             |row| row.get(0),
         )
+        .unwrap()
+}
+
+/// The attempt is under its frozen wall when the dispatch starts and
+/// measures, and over it by the time the pending work would be sent: the
+/// history check and the lookups run in between. Only the start of the
+/// dispatch used to measure, so the work was sent past the wall. The
+/// attempt is measured again directly before every work-bearing send.
+#[test]
+fn an_attempt_that_crosses_its_frozen_wall_during_a_dispatch_sends_no_work() {
+    let (world, mut host) = World::with_budgets(
+        "answer",
+        &[("bridgeWallSeconds", 900), ("attemptWallSeconds", 400)],
+    );
+    idle_bridge(&mut host, &world.mission);
+    admit(
+        &mut host,
+        &world.mission,
+        CommandBody::Continue {
+            activity: "implementing".into(),
+        },
+    );
+    host.pass_time_before_next_work_for_test(Duration::from_secs(410))
         .unwrap();
-    assert_eq!(unsent, 1, "work was sent past the attempt wall");
+    host.dispatch_pending(&world.mission).unwrap();
+    let after = host.snapshot(&world.mission).unwrap();
+    assert_eq!(after.phase, Phase::NeedsAttention, "{}", after.to_json());
+    assert_eq!(
+        after.to_json()["attentionReason"],
+        "runtime_budget_exhausted"
+    );
+    assert_eq!(
+        pending_continues(&world),
+        1,
+        "work was sent past the attempt wall"
+    );
     admit(&mut host, &world.mission, CommandBody::Cancel);
     host.dispatch_pending(&world.mission).unwrap();
     assert_eq!(
         host.snapshot(&world.mission).unwrap().phase,
         Phase::Cancelled
+    );
+}
+
+/// The same crossing before the replay of acknowledged work. A reopened
+/// bridge is inert, and the dispatch sends the latest acknowledged work
+/// again to resume it. That send is work too, and it is not made past the
+/// wall. The time passes at the measurement before the replay: without that
+/// measurement nothing here would raise the exhaustion.
+#[test]
+fn an_attempt_that_crosses_its_frozen_wall_before_a_replay_does_not_replay() {
+    let (world, mut host) = World::with_budgets(
+        "answer",
+        &[("bridgeWallSeconds", 900), ("attemptWallSeconds", 400)],
+    );
+    idle_bridge(&mut host, &world.mission);
+    drop(host);
+    let mut host = world.reopen();
+    // Poll is the open. Nothing is pending, so the next dispatch has only
+    // the replay to send.
+    host.poll_runtime(&world.mission).unwrap();
+    let opened = host.snapshot(&world.mission).unwrap();
+    assert_eq!(opened.phase, Phase::Implementing, "{}", opened.to_json());
+    host.pass_time_before_next_work_for_test(Duration::from_secs(410))
+        .unwrap();
+    host.dispatch_pending(&world.mission).unwrap();
+    let after = host.snapshot(&world.mission).unwrap();
+    assert_eq!(after.phase, Phase::NeedsAttention, "{}", after.to_json());
+    assert_eq!(
+        after.to_json()["attentionReason"],
+        "runtime_budget_exhausted"
     );
 }
 
