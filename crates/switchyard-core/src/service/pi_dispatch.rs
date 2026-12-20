@@ -1,8 +1,11 @@
 //! B5 composes the outbox, confined session and Linux effect ledger. Public
 //! runtime observations never acquire mission/verification/quiescence authority.
 //! Rust cgroup proofs are recorded as `CommandOrigin::HostSupervisor`.
+use std::path::Path;
+use std::time::Duration;
+
 use super::*;
-use crate::execution::confined_pi::BRIDGE_WALL;
+use crate::execution::confined_pi::{BRIDGE_WALL, ModelEgress, OpenLimits};
 use crate::execution::confined_runtime::ConfinedRuntime;
 use crate::execution::pi_runtime::{mapped, receipt_from_row};
 use crate::linux_execution::MAX_DEADLINE_MS;
@@ -163,7 +166,7 @@ impl Host {
         Ok(true)
     }
 
-    fn confined_mut(&mut self) -> Result<&mut ConfinedRuntime> {
+    pub(super) fn confined_mut(&mut self) -> Result<&mut ConfinedRuntime> {
         match &mut self.runtime {
             RuntimeAdapter::Confined(runtime) => Ok(runtime),
             _ => Err(Error::guard("Host was not opened with confined Pi")),
@@ -172,6 +175,15 @@ impl Host {
 
     pub(super) fn ensure_confined_session(&mut self, mission_id: &str) -> Result<()> {
         let mission = self.store.load_mission(mission_id)?;
+        // A draft mission has no freeze, so a bridge opened for it would be
+        // granted no model connections, and the planning work admitted next
+        // in this process would be sent on that bridge. Nothing is sent or
+        // asked in draft, so no caller needs a bridge there.
+        if mission.phase == Phase::Draft {
+            return Err(Error::guard(
+                "a draft mission has no freeze; no confined bridge is opened for it",
+            ));
+        }
         let binding = self.binding(&mission);
         self.accept_runtime_binding(&binding, mission_id)?;
         if self.confined_mut()?.is_released(&binding.session_id) {
@@ -181,39 +193,247 @@ impl Host {
             if session.binding() != &binding {
                 return Err(Error::guard("confined session binding mismatch"));
             }
+            // Every confined operation passes here. A refusal this attempt
+            // already has is raised before the operation goes on, also when
+            // no bridge call follows.
+            if session.model_egress_exhausted() {
+                self.exhaust_runtime_budget(mission_id)?;
+            }
             return Ok(());
         }
+        // Ctrl-C was pressed and this process has no bridge for the mission.
+        // Every call on a bridge opened now would return at once, so the
+        // open would fail, and it would use up this generation: a generation
+        // is launched once. Nothing is launched and nothing is recorded. The
+        // stop path clears the flag before it opens a bridge to stop.
+        if crate::operator_stop_requested() {
+            return Err(Error::guard(crate::error::OPERATOR_STOP_NO_OPEN));
+        }
+        #[cfg(feature = "test-fixtures")]
+        if self.confined_mut()?.take_interrupt_next_open() {
+            crate::request_operator_stop();
+        }
         let initialized = self.store.runtime_initialized(&binding.attempt_id)?;
+        // Frozen generation wall and model-request cap. Direct session opens
+        // keep the 60s conformance watchdog. No product-mode flag.
+        // TODO(#217): the product fixture should keep this wall. Do not add a
+        // product-mode flag here; the freeze is the gate.
+        // `open_budgets` checks the freeze against the attempt before it
+        // reads a number. A drifted freeze grants no frozen wall and no
+        // model connections, and the drift is recorded there. Cancel and
+        // pause do not parse budgets. A pre-#218 freeze has no budget keys:
+        // absence is the old wall, and allowance 0 for the model splice. A
+        // mission that is cancelling, pausing, paused, or terminal sends no
+        // work. A bridge opened then exists to stop or release it, or to ask
+        // Pi about unacknowledged commands (`close_confined_work`). It gets
+        // 0. The session subtracts what earlier generations recorded.
+        let granted = self.open_budgets(mission_id)?;
+        let wall = granted.bridge_wall.unwrap_or(BRIDGE_WALL);
+        let model_egress = if self.confined_mut()?.conformance_egress() {
+            ModelEgress::Conformance
+        } else {
+            ModelEgress::Mission {
+                frozen_cap: granted.max_model_requests,
+                no_work: granted.no_work,
+            }
+        };
         let digest = self.confined_mut()?.runtime_digest.clone();
         let runtime = self.confined_mut()?;
         let test_fixtures = runtime.allow_test_fixtures();
-        let opened = ConfinedPiSession::open_required(
+        let opened = ConfinedPiSession::open_keeping(
             &runtime.config,
             binding.clone(),
             &runtime.fixture,
             initialized,
             Some(&digest),
             test_fixtures,
+            OpenLimits { wall, model_egress },
         );
         let session = match opened {
             Ok(session) => session,
-            Err(error) => {
+            Err(failure) => {
+                // Ctrl-C arrived while the bridge was opening. The calls of
+                // the open returned at once because of the flag, not because
+                // the bridge misbehaved, so this is not an uncertain
+                // execution. The bridge was launched, and this generation
+                // cannot be launched again. It is stopped under proof here
+                // and kept as a stopped session. The cancel that follows
+                // proves on it again and confirms, without a second open.
+                // It accepted no command, so the cancel is one Pi never
+                // received.
+                if crate::operator_stop_requested() {
+                    if let Some(mut session) = failure.launched {
+                        self.note_bridge_up(&binding.attempt_id)?;
+                        self.note_bridge_down(&binding.attempt_id);
+                        let _ = session.stop();
+                        let mut lifecycle = session.lifecycle();
+                        self.stamp_attempt_clock(&binding.attempt_id, &mut lifecycle);
+                        self.store.save_pi_host(
+                            &binding.attempt_id,
+                            binding.generation,
+                            &lifecycle,
+                            &Value::Null,
+                        )?;
+                        self.confined_mut()?
+                            .sessions
+                            .insert(binding.session_id.clone(), *session);
+                    }
+                    return Err(failure.error);
+                }
                 if !mission.phase.is_terminal() {
                     self.uncertainty(&mission, AttentionReason::ExecutionUncertain)?;
                 }
-                return Err(error);
+                return Err(failure.error);
             }
         };
+        self.note_bridge_up(&binding.attempt_id)?;
+        let mut lifecycle = session.lifecycle();
+        self.stamp_attempt_clock(&binding.attempt_id, &mut lifecycle);
         self.store.save_pi_host(
             &binding.attempt_id,
             binding.generation,
-            &session.lifecycle(),
+            &lifecycle,
             &Value::Null,
         )?;
         self.store.mark_runtime_initialized(&binding.attempt_id)?;
+        // An earlier generation's refusal is in the history this open folded.
+        // It is raised below, once the session is in the map.
+        let exhausted = session.model_egress_exhausted();
         self.confined_mut()?
             .sessions
-            .insert(binding.session_id, session);
+            .insert(binding.session_id.clone(), session);
+        if exhausted {
+            self.exhaust_runtime_budget(mission_id)?;
+        }
+        #[cfg(feature = "test-fixtures")]
+        if self
+            .confined_mut()?
+            .take_interrupt_at(crate::CtrlCPoint::AfterOpen)
+        {
+            crate::request_operator_stop();
+        }
+        // The previous generation was just proved dead by `rekill_and_prove`
+        // inside `open`. An unsettled submission still in its sqlite belongs
+        // to that generation. This process has not submitted yet, so the
+        // count is not this generation's own turn and it is not a timeout.
+        self.note_unsettled_dead_generation(mission_id)?;
+        Ok(())
+    }
+
+    /// `recovered.proven` is the fresh cgroup proof of the generation that
+    /// just died. A submission still open there is `unsettled_turn`. The way
+    /// out is cancel, then `confirm_cancelled`, on that same stop path.
+    fn note_unsettled_dead_generation(&mut self, mission_id: &str) -> Result<()> {
+        let mission = self.store.load_mission(mission_id)?;
+        if mission.phase.is_terminal()
+            || matches!(
+                mission.phase,
+                Phase::Cancelling | Phase::Pausing | Phase::NeedsAttention
+            )
+        {
+            return Ok(());
+        }
+        let binding = self.binding(&mission);
+        let Some(dead_generation) = self.recovered_dead_generation(&binding)? else {
+            return Ok(());
+        };
+        let ids: Vec<String> = self
+            .store
+            .list_commands(mission_id)?
+            .into_iter()
+            .filter(|command| command.kind.is_runtime_bound())
+            .map(|command| command.request_id)
+            .take(32)
+            .collect();
+        // The confinement probe makes this inspect fail in the bridge: the
+        // frame that names this id is too long to send.
+        #[cfg(feature = "test-fixtures")]
+        let ids = {
+            let mut ids = ids;
+            ids.extend(self.confined_mut()?.take_oversized_turn_inspect_id());
+            ids
+        };
+        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        // One signal: `pi.live.run` on the pi.live document. Inspect failure
+        // is fail-closed in this process; a later ensure would not re-check.
+        let snapshot = match self.confined_inspect(&binding, &id_refs) {
+            Ok(snapshot) => snapshot,
+            // Ctrl-C made the inspect return at once. The bridge was not
+            // asked, so nothing is known about the turn and nothing is
+            // recorded about it. The stop path that follows settles the
+            // mission on this bridge. The error is what says so. An inspect
+            // that failed for another reason while the stop was pending is
+            // unreadable like any other.
+            Err(error) if error.is_operator_stop() => return Err(error),
+            Err(_) => {
+                self.admit_unsettled_turn(mission_id, "unreadable")?;
+                return Ok(());
+            }
+        };
+        let Some(turn) = snapshot["liveRun"].as_str().filter(|turn| !turn.is_empty()) else {
+            return Ok(());
+        };
+        // `pi.live.run` survives SIGKILL because endRun never ran. Flag here,
+        // before replay. The way out is cancel, then `confirm_cancelled`.
+        // Open already compared `network` via `runtime_config_mismatch`.
+        // A stuck tool is unsettled on every mission, including one whose
+        // other tool already kept a receipt. An endpoint mission otherwise
+        // skips this only when the dead generation itself kept a receipt.
+        // A receipt from an older generation does not hide a mid-stream death.
+        let views = self.store.linux_views(mission_id)?;
+        let stuck_tool = views.iter().any(|view| {
+            !view.superseded
+                && !view.receipt_retained
+                && matches!(view.state.as_str(), "entered" | "running" | "uncertain")
+        });
+        let has_endpoint = self.confined_mut()?.config.model_endpoint.is_some();
+        let dead_generation_receipt = views.iter().any(|view| {
+            !view.superseded && view.receipt_retained && view.started_generation == dead_generation
+        });
+        if !stuck_tool && (!has_endpoint || dead_generation_receipt) {
+            return Ok(());
+        }
+        self.admit_unsettled_turn(mission_id, turn)?;
+        Ok(())
+    }
+
+    /// The open proved a previous generation's cgroup empty. That generation
+    /// is dead. `pi.live.run` from it is not cleared here. The number is the
+    /// generation that died, used to tell its own tool receipt from an older one.
+    fn recovered_dead_generation(&mut self, binding: &RuntimeBinding) -> Result<Option<u64>> {
+        let recovered = self
+            .confined_mut()?
+            .sessions
+            .get(&binding.session_id)
+            .map(|session| session.lifecycle()["recovered"].clone())
+            .unwrap_or(Value::Null);
+        if recovered["proven"] != true {
+            return Ok(None);
+        }
+        Ok(recovered["generation"].as_u64())
+    }
+
+    /// Record `unsettled_turn` for a turn the dead generation left open.
+    ///
+    /// `turn` is the Pi run id, the request id of the submit Pi refused as
+    /// busy, or `unreadable` when the bridge could not be asked. It is
+    /// evidence about the turn and not a digest of the content,
+    /// so it goes into the supervisor receipt of this fact. The fact carries
+    /// no content digest: one would replace the mission's digest, and a
+    /// later review or publication is bound to that digest.
+    pub(crate) fn admit_unsettled_turn(&mut self, mission_id: &str, turn: &str) -> Result<()> {
+        let mission = self.store.load_mission(mission_id)?;
+        if mission.phase == Phase::NeedsAttention || mission.phase.is_terminal() {
+            return Ok(());
+        }
+        self.admit_host_fact(
+            &mission,
+            CommandBody::DetectUncertainty {
+                reason: AttentionReason::UnsettledTurn,
+                content_digest: None,
+            },
+            Some(json!({"unsettledTurn": turn}).to_string()),
+        )?;
         Ok(())
     }
 
@@ -253,7 +473,15 @@ impl Host {
                 ConfinedEffectRoute::Rejected => PiEffectOutcome::Rejected,
             }
         });
-        let lifecycle = session.lifecycle();
+        let wall_hit = session.wall_exhausted();
+        let egress_exhausted = session.model_egress_exhausted();
+        // A bridge that exits inside the call is stopped by its session. The
+        // attempt clock stops with it, before the lifecycle is stamped.
+        if session.generation_stopped() {
+            self.note_bridge_down(&binding.attempt_id);
+        }
+        let mut lifecycle = session.lifecycle();
+        self.stamp_attempt_clock(&binding.attempt_id, &mut lifecycle);
         self.confined_mut()?
             .sessions
             .insert(binding.session_id.clone(), session);
@@ -274,7 +502,17 @@ impl Host {
             &lifecycle,
             &observation,
         )?;
-        if let Err(error) = &result
+        if wall_hit {
+            let mission = self.store.load_mission(&binding.mission_id)?;
+            if !mission.phase.is_terminal()
+                && !matches!(
+                    mission.phase,
+                    Phase::NeedsAttention | Phase::Pausing | Phase::Cancelling
+                )
+            {
+                self.exhaust_runtime_budget(&binding.mission_id)?;
+            }
+        } else if let Err(error) = &result
             && lifecycle["phase"] == "stopped"
         {
             self.terminate_linux_writers(&binding.mission_id)?;
@@ -285,6 +523,13 @@ impl Host {
             {
                 self.uncertainty(&mission, AttentionReason::ExecutionUncertain)?;
             }
+        }
+        if egress_exhausted {
+            // The splice refused a connection at the frozen allowance. Every
+            // bridge call lands here, the foreground poll included. This is
+            // `detect_uncertainty` only. It writes nothing once the mission
+            // is in `needs_attention`, stopping, or terminal.
+            self.exhaust_runtime_budget(&binding.mission_id)?;
         }
         result
     }
@@ -323,6 +568,51 @@ impl Host {
         receipt_from_row(request, method, &params, &rows[0])
     }
 
+    /// Bridge wall, attempt wall, and bridge CPU from the freeze. The frozen
+    /// 40 is not counted here. The splice allowance enforces that cap, and
+    /// [`Self::confined_call`] raises its exhaustion.
+    fn enforce_observed(&mut self, binding: &RuntimeBinding) -> Result<()> {
+        let (bridge, verifier) = self.attempt_clock(&binding.attempt_id).components();
+        let (generation, cpu, wall_hit) = self.confined_generation_usage(&binding.session_id);
+        let usage = crate::budget::BudgetUsage {
+            bridge_generation: if wall_hit {
+                Duration::from_secs(crate::BRIDGE_WALL_SECONDS.saturating_add(1))
+            } else {
+                generation
+            },
+            bridge_outside_verify: bridge,
+            verifier,
+            bridge_cpu: cpu,
+        };
+        self.enforce_usage(&binding.mission_id, &usage)
+    }
+
+    /// [`Self::enforce_observed`] for a caller that goes on either way.
+    /// Exhaustion is recorded on the mission and is not an error here.
+    fn record_exhausted_usage(&mut self, binding: &RuntimeBinding) -> Result<()> {
+        match self.enforce_observed(binding) {
+            Err(error) if error.category() == "runtime_budget_exhausted" => Ok(()),
+            other => other,
+        }
+    }
+
+    fn confined_generation_usage(&mut self, session_id: &str) -> (Duration, Duration, bool) {
+        let Ok(runtime) = self.confined_mut() else {
+            return (Duration::ZERO, Duration::ZERO, false);
+        };
+        let Some(session) = runtime.sessions.get(session_id) else {
+            return (Duration::ZERO, Duration::ZERO, false);
+        };
+        let cpu = session
+            .lifecycle()
+            .get("cgroup")
+            .and_then(|cgroup| cgroup.get("path"))
+            .and_then(Value::as_str)
+            .and_then(|path| crate::linux_execution::cgroup::cpu_usage(Path::new(path)))
+            .unwrap_or(Duration::ZERO);
+        (session.generation_elapsed(), cpu, session.wall_exhausted())
+    }
+
     /// Ask Pi what it holds for a command it has not acknowledged to this
     /// host. `None` means Pi has no record of it.
     ///
@@ -348,6 +638,47 @@ impl Host {
         }
     }
 
+    /// What Pi holds for a Pause or Cancel, read without sending it.
+    fn confined_stop_lookup(
+        &mut self,
+        mission: &MissionRecord,
+        binding: &RuntimeBinding,
+        command: &crate::domain::CommandRecord,
+    ) -> Result<StopLookup> {
+        let payload = serde_json::from_str(&command.payload_canonical).map_err(Error::storage)?;
+        let request = super::attach_work_brief(
+            true,
+            mission,
+            &payload,
+            RuntimeRequest {
+                binding: binding.clone(),
+                request_id: command.request_id.clone(),
+                payload_hash: command.payload_hash.clone(),
+                method: "abort",
+                work_brief: None,
+            },
+        )?;
+        crate::execution::PiRuntime::validate_command(&request, &payload)?;
+        let (method, params) = mapped(&request, &payload)?;
+        let row = self.confined_command_row(binding, &command.request_id)?;
+        if pi_has_no_record(&command.request_id, &row)? {
+            return Ok(StopLookup::Absent);
+        }
+        Ok(match receipt_from_row(&request, method, &params, &row)? {
+            Some(receipt) => StopLookup::Settled(receipt),
+            None => StopLookup::Held,
+        })
+    }
+
+    /// Pi cannot hold a record of this stop. See
+    /// [`ConfinedRuntime::note_stop_unsent`]. A host without a confined
+    /// runtime has nothing to note.
+    pub(super) fn note_stop_unsent(&mut self, request_id: &str) {
+        if let Ok(runtime) = self.confined_mut() {
+            runtime.note_stop_unsent(request_id);
+        }
+    }
+
     fn confined_send(
         &mut self,
         request: &RuntimeRequest,
@@ -357,9 +688,18 @@ impl Host {
         crate::execution::PiRuntime::validate_command(request, payload)?;
         let (method, params) = mapped(request, payload)?;
         // Pi may accept this request even when the call fails, so "Pi has no
-        // record of it" stops holding here.
-        self.confined_mut()?
-            .forget_work_absent(&request.binding.session_id, &request.request_id);
+        // record of it" stops holding here, for work and for a stop alike.
+        // Pi may also still be working on it when the call is abandoned.
+        let runtime = self.confined_mut()?;
+        runtime.forget_work_absent(&request.binding.session_id, &request.request_id);
+        runtime.forget_stop_unsent(&request.request_id);
+        runtime.note_send_began(&request.binding.session_id, &request.request_id);
+        #[cfg(feature = "test-fixtures")]
+        if method == "runtime.abort"
+            && let Some(hook) = runtime.before_next_abort.take()
+        {
+            hook();
+        }
         self.confined_call(&request.binding, method, Some(&request.request_id), params)?;
         self.barrier("pi-before-ack");
         // Read the public durable receipt, including hash/binding checks, rather
@@ -370,13 +710,44 @@ impl Host {
 
     fn confined_history(&mut self, mission: &MissionRecord) -> Result<()> {
         let result = self.check_confined_history(mission);
+        #[cfg(feature = "test-fixtures")]
+        if self
+            .confined_mut()?
+            .take_interrupt_at(crate::CtrlCPoint::AfterHistoryCheck)
+        {
+            crate::request_operator_stop();
+        }
+        // Ctrl-C makes the outstanding inspect return at once. That is not
+        // a disagreement between the host and Pi, and the bridge did
+        // nothing wrong, so no uncertainty is recorded for it. The error is
+        // still returned, and the stop path that follows settles the
+        // mission. The error is what says so, not the flag: a disagreement
+        // found while the stop is pending is recorded like any other,
+        // because the stop path does not run this check again.
         if let Err(error) = &result
             && !error.is_transient()
             && !mission.phase.is_terminal()
+            && !error.is_operator_stop()
         {
             self.uncertainty(mission, AttentionReason::ExecutionUncertain)?;
         }
         result
+    }
+
+    /// The last measurement before a work-bearing send: a first submit or
+    /// steer, and the replay of acknowledged work. The dispatch measured
+    /// when it started. The history check, the lookups and the sends of
+    /// earlier commands ran since, so a frozen wall or the CPU limit can
+    /// have been crossed in between. `true` means the attempt is exhausted:
+    /// that is recorded on the mission, and the caller sends nothing more.
+    /// An abort is not work and is never held back by this.
+    fn exhausted_before_work(&mut self, binding: &RuntimeBinding) -> Result<bool> {
+        #[cfg(feature = "test-fixtures")]
+        if let Some(step) = self.confined_mut()?.take_time_before_next_work() {
+            self.pass_bridge_time_for_test(&binding.mission_id, step)?;
+        }
+        self.record_exhausted_usage(binding)?;
+        Ok(self.store.load_mission(&binding.mission_id)?.phase == Phase::NeedsAttention)
     }
 
     fn check_confined_history(&mut self, mission: &MissionRecord) -> Result<()> {
@@ -444,6 +815,8 @@ impl Host {
     /// `rekill_and_prove`), `reconcile_execution`, then `ops_blocked`. Only a
     /// proven empty bridge with reconciled effects admits
     /// `RequestVerification{quiescent:true}` through [`Host::admit_host_fact`].
+    /// A bridge whose splice refused a connection at the frozen allowance
+    /// admits `detect_uncertainty` / `runtime_budget_exhausted` instead.
     pub(super) fn settle_confined_under_proof(
         &mut self,
         request: AdmitRequest,
@@ -471,11 +844,26 @@ impl Host {
         // pending and is remembered as observed absent. A bridge an earlier
         // settle already stopped cannot be asked, so nothing is learned here.
         if !self.bridge_already_stopped(&binding)? {
+            // Bridge CPU is read from the cgroup, which the stop below
+            // empties. Measure the walls and the CPU while it can be read.
+            // An exhausted budget is `detect_uncertainty`, as in the poll,
+            // and verification is not admitted.
+            self.enforce_observed(&binding)?;
             self.confined_history(&mission)?;
             self.recover_lost_work(&mission, &binding, AbsentWork::Remember)?;
         }
         let proof = self.abort_stop_and_prove(&binding)?;
         self.reconcile_execution(&mission.id)?;
+        // `stop` has written the final connection count. A connection the
+        // splice refused at the frozen allowance is budget exhaustion. It is
+        // recorded as `detect_uncertainty` and verification is not admitted.
+        if self.confined_egress_exhausted(&binding.session_id) {
+            self.exhaust_runtime_budget(&mission.id)?;
+            return Err(Error::RuntimeBudgetExhausted);
+        }
+        // The generation's time is final now. Measure the bridge wall and
+        // the attempt wall once more, with the abort and the stop included.
+        self.enforce_observed(&binding)?;
         let current = self.store.load_mission(&mission.id)?;
         if current.phase != Phase::Implementing {
             return Err(Error::SettleNotProven);
@@ -485,11 +873,45 @@ impl Host {
         {
             return Err(Error::SettleNotProven);
         }
+        #[cfg(feature = "test-fixtures")]
+        if self
+            .confined_mut()?
+            .take_interrupt_at(crate::CtrlCPoint::BeforeSettleFact)
+        {
+            crate::request_operator_stop();
+        }
+        // Ctrl-C during the settle: the abort above returned at once and
+        // its result was not read, but the bridge was stopped and proved
+        // all the same. The operator asked to stop, so verification is not
+        // admitted, and the caller cancels on the stopped bridge. The stop
+        // is read once, at the admission boundary of this fact in
+        // `admit_plan`, after the reload below and directly before the
+        // transaction. A check here would miss a stop that arrives while
+        // the mission is reloaded and the admission is prepared.
         let current = self.store.load_mission(&mission.id)?;
         self.admit_host_fact(
             &current,
             CommandBody::RequestVerification { quiescent: true },
+            None,
         )
+    }
+
+    /// The model splice of this session refused a connection at its
+    /// allowance. A session that is not in the map has nothing to report.
+    fn confined_egress_exhausted(&mut self, session_id: &str) -> bool {
+        self.confined_mut()
+            .ok()
+            .and_then(|runtime| runtime.sessions.get(session_id))
+            .is_some_and(ConfinedPiSession::model_egress_exhausted)
+    }
+
+    /// The live bridge of this session has a model splice opened with
+    /// allowance 0 because the mission was sending no work.
+    fn splice_closed_to_work(&mut self, session_id: &str) -> bool {
+        self.confined_mut()
+            .ok()
+            .and_then(|runtime| runtime.sessions.get(session_id))
+            .is_some_and(ConfinedPiSession::splice_closed_to_work)
     }
 
     fn settle_blocked(&self, mission_id: &str) -> Result<bool> {
@@ -597,7 +1019,8 @@ impl Host {
     }
 
     /// Re-run the cgroup proof on a bridge settle already stopped, and store it.
-    /// The session goes back in the map before any error returns.
+    /// The session goes back in the map before any error returns. The attempt
+    /// clock is stamped on the stored lifecycle.
     fn reprove_and_store(&mut self, binding: &RuntimeBinding) -> Result<Value> {
         let session_id = binding.session_id.clone();
         let mut session = self
@@ -605,6 +1028,7 @@ impl Host {
             .sessions
             .remove(&session_id)
             .ok_or_else(|| Error::guard("confined session is unavailable"))?;
+        self.note_bridge_down(&binding.attempt_id);
         let proof = match session.reprove() {
             Ok(evidence) => evidence,
             Err(error) => {
@@ -612,7 +1036,8 @@ impl Host {
                 return Err(error);
             }
         };
-        let lifecycle = session.lifecycle();
+        let mut lifecycle = session.lifecycle();
+        self.stamp_attempt_clock(&binding.attempt_id, &mut lifecycle);
         let observation = match self.store.pi_host_view(&binding.attempt_id) {
             Ok(view) => view
                 .map(|view| view["observation"].clone())
@@ -634,7 +1059,8 @@ impl Host {
 
     /// Abort, then `stop`. `stop` drops the model proxy after the bridge dies
     /// and runs `rekill_and_prove`. A retry calls `reprove` so an unproven
-    /// leaf is proved again. This does not record `needs_attention`.
+    /// leaf is proved again. This does not record `needs_attention`. The
+    /// attempt clock is stamped on the stored lifecycle.
     fn abort_stop_and_prove(&mut self, binding: &RuntimeBinding) -> Result<Value> {
         let session_id = binding.session_id.clone();
         let mut session = self
@@ -648,6 +1074,10 @@ impl Host {
             .to_string();
         if phase != "stopped" && phase != "uncertain" {
             let abort_id = format!("settle-abort-{}", binding.generation);
+            #[cfg(feature = "test-fixtures")]
+            if let Some(hook) = self.confined_mut()?.before_next_abort.take() {
+                hook();
+            }
             // The operator command is not admitted. This abort is the session
             // stop, not a ledger row. `stop` then proves the cgroup.
             let _ = session.call(
@@ -658,6 +1088,8 @@ impl Host {
                 &mut |_| PiEffectOutcome::Rejected,
             );
         }
+        // Fold bridge-alive time before the bridge goes down.
+        self.note_bridge_down(&binding.attempt_id);
         // A retry on a stopped or uncertain bridge must prove again. `stop`
         // would return the recorded proof and would not re-read the leaf.
         let proof = if phase == "stopped" || phase == "uncertain" {
@@ -680,7 +1112,8 @@ impl Host {
                 },
             }
         };
-        let lifecycle = session.lifecycle();
+        let mut lifecycle = session.lifecycle();
+        self.stamp_attempt_clock(&binding.attempt_id, &mut lifecycle);
         let observation = match self.store.pi_host_view(&binding.attempt_id) {
             Ok(view) => view
                 .map(|view| view["observation"].clone())
@@ -714,19 +1147,56 @@ impl Host {
         let binding = self.binding(&mission);
         self.accept_runtime_binding(&binding, mission_id)?;
         self.store.require_workspace_ready(&binding.attempt_id)?;
+        if mission.phase == Phase::Draft {
+            // Nothing is admitted. The bridge opens after `start_planning`
+            // has frozen the budget it reads.
+            return Ok(count);
+        }
         if mission.phase.is_terminal() || mission.phase == Phase::Paused {
             self.close_confined_work(&mission, &binding)?;
             return Ok(count);
         }
+        if matches!(mission.phase, Phase::Pausing | Phase::Cancelling) {
+            // The stop is already in progress. Leave runtime work pending.
+            // `mission recover` re-proves. This is not `settle_not_proven`.
+            return Ok(count);
+        }
         self.ensure_confined_session(mission_id)?;
+        // An attempt that is past a frozen wall sends no more work. The
+        // attempt clock holds the total that earlier generations stored, and
+        // no poll may have measured it since this process opened.
+        self.record_exhausted_usage(&binding)?;
+        if self.store.load_mission(mission_id)?.phase == Phase::NeedsAttention {
+            return Ok(count);
+        }
         if self.bridge_already_stopped(&binding)? {
-            // Prove the stopped leaf again before the outbox changes.
-            // #228's repair guard will later go inside the proven arm.
+            // Do not send on a stopped bridge. Prove the stopped leaf again
+            // before the outbox changes. A fresh proof that is still unproven
+            // leaves the work pending. A proven stop keeps a repair pending.
+            // Other pending work is superseded only when a live bridge was
+            // asked about it and had no record.
             let proof = self.reprove_and_store(&binding)?;
             if proof.get("proven").and_then(Value::as_bool) != Some(true) {
                 return Err(Error::SettleNotProven);
             }
+            let repair_pending = self.store.list_commands(mission_id)?.iter().any(|command| {
+                command.state == CommandState::Pending
+                    && is_runtime_work(command.kind)
+                    && is_post_settle_repair(command.kind)
+            });
+            if repair_pending {
+                return Err(Error::RepairAfterSettle);
+            }
             self.supersede_work_observed_absent(&binding)?;
+            return Ok(count);
+        }
+        if self.splice_closed_to_work(&binding.session_id) {
+            // This bridge was opened while the mission was paused or in
+            // `needs_attention`, and the mission was resumed or recovered in
+            // the same owner generation. Its model splice accepts no
+            // connection, so work sent here could not reach the model. The
+            // work stays pending. The next owner generation opens with the
+            // frozen allowance and sends it.
             return Ok(count);
         }
         self.confined_history(&mission)?;
@@ -760,9 +1230,21 @@ impl Host {
                     // and nothing is sent when no stored plan binds to it.
                     let request =
                         unacknowledged_request(&mission, &outbox, &binding, command, &payload)?;
+                    if self.exhausted_before_work(&binding)? {
+                        return Ok(count);
+                    }
                     match self.confined_send(&request, &payload) {
                         Ok(receipt) => receipt,
                         Err(error) => {
+                            // A dead generation left `pi.live.run` set. Do not
+                            // clear it and do not retry the submit. Cancel is
+                            // the way out.
+                            if self.recovered_dead_generation(&request.binding)?.is_some()
+                                && error.category() == "busy"
+                            {
+                                self.admit_unsettled_turn(mission_id, &command.request_id)?;
+                                return Ok(count);
+                            }
                             let Some(category) = error.rejected_admission().map(str::to_owned)
                             else {
                                 return Err(error);
@@ -827,6 +1309,9 @@ impl Host {
                     },
                 )?;
                 let original = self.confined_receipt(&request, &payload)?;
+                if self.exhausted_before_work(&request.binding)? {
+                    return Ok(count);
+                }
                 if Some(self.confined_send(&request, &payload)?) != original {
                     return Err(Error::guard("confined replay changed receipt"));
                 }
@@ -846,11 +1331,32 @@ impl Host {
                     && matches!(c.kind, CommandKind::Pause | CommandKind::Cancel)
             })
             .collect();
-        if stops.is_empty() {
+        // A pausing or cancelling mission still owes `confirm_stopped` or
+        // `confirm_cancelled`, also when no stop is pending. Pi can
+        // acknowledge the abort and the cgroup proof can then fail, which
+        // leaves the stop acknowledged and the mission in that phase. This
+        // path then runs again without an abort to send. It proves afresh,
+        // on the stopped bridge of this process or by stopping the bridge a
+        // later process opened, and admits the confirmation on that proof.
+        let owes_confirmation = matches!(mission.phase, Phase::Pausing | Phase::Cancelling);
+        if stops.is_empty() && !owes_confirmation {
             return Ok(0);
         }
-        self.ensure_confined_session(mission_id)?;
         let binding = self.binding(&mission);
+        // Ctrl-C with no bridge of this process. No call was abandoned, so
+        // there is nothing the interrupted branch below would have to work
+        // around. The bridge is opened inert, sent the abort, and stopped
+        // the ordinary way. The handler already restored the default Ctrl-C
+        // disposition, so the next one ends the process.
+        if crate::operator_stop_requested()
+            && !self
+                .confined_mut()?
+                .sessions
+                .contains_key(&binding.session_id)
+        {
+            crate::clear_operator_stop();
+        }
+        self.ensure_confined_session(mission_id)?;
         if self.confined_mut()?.is_released(&binding.session_id) {
             return Err(Error::guard(
                 "confined bridge was already released for this generation",
@@ -859,18 +1365,27 @@ impl Host {
         self.stop_confined_linux_writers(mission_id)?;
         self.reconcile_execution(mission_id)?;
         let mut count = 0;
-        // Settle already stopped this bridge. Prove the cgroup again before
-        // confirming. The acknowledgement is a host marker, not a runtime
-        // receipt: the runtime never received this abort. No DNS and no
-        // credential read. An unproven leaf leaves the stop pending so a
-        // retry runs `reprove` again.
+        // One branch for a bridge that is already stopped. `reprove` always
+        // runs `rekill_and_prove`. Nothing is acknowledged unless that fresh
+        // proof is `proven`.
         if self.bridge_already_stopped(&binding)? {
             let proof = self.reprove_and_store(&binding)?;
             self.reconcile_execution(mission_id)?;
             if proof.get("proven").and_then(Value::as_bool) == Some(true)
-                && !self.store.ops_blocked(mission_id)?
+                && !self.stop_confirm_blocked(mission_id)?
             {
+                // The host marker says Pi never received the stop. A stopped
+                // bridge cannot be asked, so the marker is written only for
+                // a stop Pi cannot hold: one this process admitted and never
+                // tried to send, or one a live bridge was asked about in
+                // this owner generation and had no record of, with nothing
+                // sent since. Any other pending stop may be recorded in Pi.
+                // It stays pending for an owner that can ask, and it holds
+                // the confirmation back.
                 for command in &stops {
+                    if !self.confined_mut()?.stop_never_sent(&command.request_id) {
+                        continue;
+                    }
                     self.store.acknowledge(
                         &command.id,
                         &host_settle_acknowledgement(&command.request_id),
@@ -878,76 +1393,160 @@ impl Host {
                     count += 1;
                 }
                 self.supersede_work_observed_absent(&binding)?;
-                let current = self.store.load_mission(mission_id)?;
-                let body = match current.phase {
-                    Phase::Pausing => Some(CommandBody::ConfirmStopped),
-                    Phase::Cancelling => Some(CommandBody::ConfirmCancelled),
-                    _ => None,
-                };
-                if let Some(body) = body {
-                    self.admit_host_fact(&current, body)?;
-                }
+                self.confirm_confined_stop(&binding, &proof)?;
                 self.release_finished_sessions()?;
             }
             return Ok(count);
         }
-        self.confined_history(&mission)?;
-        for command in stops {
-            let payload =
-                serde_json::from_str(&command.payload_canonical).map_err(Error::storage)?;
-            let request = super::attach_work_brief(
-                true,
-                &mission,
-                &payload,
-                RuntimeRequest {
-                    binding: binding.clone(),
-                    request_id: command.request_id,
-                    payload_hash: command.payload_hash,
-                    method: "abort",
-                    work_brief: None,
-                },
-            )?;
-            let receipt = match self.confined_receipt(&request, &payload)? {
-                Some(r) => r,
-                None => self.confined_send(&request, &payload)?,
-            };
-            self.store
-                .acknowledge(&command.id, &receipt_json(&receipt, "pi-confined-v1"))?;
-            count += 1;
+        // Ctrl-C abandoned the in-flight tool call. Another bridge request
+        // returns immediately while that flag is set, so it cannot deliver
+        // abort. `stop` terminates and runs `rekill_and_prove`.
+        // `confirm_cancelled` is still admitted only when that proof is
+        // `proven`.
+        let interrupted = crate::operator_stop_requested();
+        if !interrupted {
+            self.confined_history(&mission)?;
+            for command in &stops {
+                let payload =
+                    serde_json::from_str(&command.payload_canonical).map_err(Error::storage)?;
+                let request = super::attach_work_brief(
+                    true,
+                    &mission,
+                    &payload,
+                    RuntimeRequest {
+                        binding: binding.clone(),
+                        request_id: command.request_id.clone(),
+                        payload_hash: command.payload_hash.clone(),
+                        method: "abort",
+                        work_brief: None,
+                    },
+                )?;
+                let receipt = match self.confined_receipt(&request, &payload)? {
+                    Some(r) => r,
+                    // `confined_send` drops the "never sent" note first.
+                    None => self.confined_send(&request, &payload)?,
+                };
+                self.store
+                    .acknowledge(&command.id, &receipt_json(&receipt, "pi-confined-v1"))?;
+                count += 1;
+            }
         }
         // An abort may follow work whose Pi acknowledgement was lost. Preserve
         // that original receipt before closing the transport; only absent work
         // may be superseded. Never resubmit it merely to discover its receipt.
-        self.recover_lost_work(&mission, &binding, AbsentWork::Supersede)?;
-        let proof = self
+        if !interrupted {
+            self.recover_lost_work(&mission, &binding, AbsentWork::Supersede)?;
+        }
+        if interrupted {
+            // The flag would make this inspect return immediately. The handler
+            // already restored the default Ctrl-C disposition. A receipt is
+            // acknowledged. An inspect error is not proof, so that command
+            // stays pending. So does a record that cannot be compared with
+            // the approved brief. The stop below still runs in every case.
+            //
+            // Absence is superseded only for a command this process never
+            // started to send. Ctrl-C sends no abort, so a submit that was in
+            // flight is still being processed. Pi can commit it after this
+            // inspect and before the stop. That command stays pending, and
+            // the next owner generation settles it against what Pi stored.
+            crate::clear_operator_stop();
+            let commands = self.store.list_commands(mission_id)?;
+            for command in commands
+                .iter()
+                .filter(|c| c.state == CommandState::Pending && is_runtime_work(c.kind))
+            {
+                let payload =
+                    serde_json::from_str(&command.payload_canonical).map_err(Error::storage)?;
+                let found = self.confined_lookup_unacknowledged(
+                    &mission, &commands, &binding, command, &payload,
+                );
+                let send_began = self
+                    .confined_mut()?
+                    .send_began(&binding.session_id, &command.request_id);
+                match interrupted_work(found, send_began) {
+                    InterruptedWork::Acknowledge(receipt) => {
+                        self.store
+                            .acknowledge(&command.id, &receipt_json(&receipt, "pi-confined-v1"))?;
+                    }
+                    InterruptedWork::Supersede => {
+                        self.store
+                            .supersede_pending(&command.id, super::OPERATOR_STOP_NO_RECEIPT)?;
+                    }
+                    InterruptedWork::LeavePending => {}
+                }
+            }
+            // This path sends no abort. A stop Pi cannot hold gets the host
+            // marker after the proof below. Any other pending stop may have
+            // been sent before, so Pi is asked. A settled receipt is stored.
+            // No record at all is the other way a stop becomes one Pi cannot
+            // hold: nothing is sent after this, and the bridge is stopped
+            // next. That does not hold for an abort this process started to
+            // send: Pi can commit it after this inspect, so
+            // `note_stop_unsent` ignores it. An abort Pi holds unfinished, or
+            // a bridge that cannot be asked, leaves the stop pending with no
+            // marker.
+            for command in &stops {
+                if self.confined_mut()?.stop_never_sent(&command.request_id) {
+                    continue;
+                }
+                match self.confined_stop_lookup(&mission, &binding, command) {
+                    Ok(StopLookup::Settled(receipt)) => {
+                        self.store
+                            .acknowledge(&command.id, &receipt_json(&receipt, "pi-confined-v1"))?;
+                        count += 1;
+                    }
+                    Ok(StopLookup::Absent) => {
+                        self.confined_mut()?.note_stop_unsent(&command.request_id);
+                    }
+                    Ok(StopLookup::Held) | Err(_) => {}
+                }
+            }
+        }
+        // Fold bridge-alive time before `stop`. Proof stays `stop` then
+        // `rekill_and_prove`, then reconcile and the blocked-effects check.
+        self.note_bridge_down(&binding.attempt_id);
+        let stopped = self
             .confined_mut()?
             .sessions
             .get_mut(&binding.session_id)
             .ok_or(Error::NotFound)?
-            .stop()?;
-        let lifecycle = self
+            .stop();
+        // Store the lifecycle before the proof result is read. `stop` writes
+        // this generation's connection count into it whether or not the leaf
+        // was proved empty, and an unproven stop returns an error. The
+        // session record already has the count; this keeps the host row the
+        // same.
+        let mut lifecycle = self
             .confined_mut()?
             .sessions
             .get(&binding.session_id)
             .ok_or(Error::NotFound)?
             .lifecycle();
+        self.stamp_attempt_clock(&binding.attempt_id, &mut lifecycle);
         self.store.save_pi_host(
             &binding.attempt_id,
             binding.generation,
             &lifecycle,
             &Value::Null,
         )?;
+        let proof = stopped?;
         self.reconcile_execution(mission_id)?;
-        if proof["proven"] == true && !self.store.ops_blocked(mission_id)? {
-            let current = self.store.load_mission(mission_id)?;
-            let body = match current.phase {
-                Phase::Pausing => Some(CommandBody::ConfirmStopped),
-                Phase::Cancelling => Some(CommandBody::ConfirmCancelled),
-                _ => None,
-            };
-            if let Some(body) = body {
-                self.admit_host_fact(&current, body)?;
+        if proof["proven"] == true && !self.stop_confirm_blocked(mission_id)? {
+            for command in &stops {
+                if !self.confined_mut()?.stop_never_sent(&command.request_id)
+                    || self.store.list_commands(mission_id)?.iter().any(|stored| {
+                        stored.id == command.id && stored.state != CommandState::Pending
+                    })
+                {
+                    continue;
+                }
+                self.store.acknowledge(
+                    &command.id,
+                    &host_settle_acknowledgement(&command.request_id),
+                )?;
+                count += 1;
             }
+            self.confirm_confined_stop(&binding, &proof)?;
         }
         // Cancel is terminal, so this drops the proven-stopped bridge. Pause is
         // not, and its stopped session stays in this generation.
@@ -955,22 +1554,201 @@ impl Host {
         Ok(count)
     }
 
+    /// What holds the stop confirmation back. A pause reads every unresolved
+    /// effect. A cancellation reads [`Host::cancel_blocked`].
+    fn stop_confirm_blocked(&self, mission_id: &str) -> Result<bool> {
+        if self.store.load_mission(mission_id)?.phase == Phase::Cancelling {
+            self.cancel_blocked(mission_id)
+        } else {
+            self.store.ops_blocked(mission_id)
+        }
+    }
+
+    /// The bridge of `binding` was just proved empty and no effect holds the
+    /// confirmation back. Admit `confirm_stopped` or `confirm_cancelled` with
+    /// that proof as its receipt.
+    ///
+    /// A stop that is still pending may be held by Pi with no receipt read
+    /// here. The confirmation waits for it, and the next dispatch by an owner
+    /// that can ask Pi settles that stop first.
+    ///
+    /// A connection the splice refused while the mission was pausing was not
+    /// raised then, and neither was a frozen wall the attempt passed. A
+    /// paused mission can be resumed, so both are raised here, once the pause
+    /// has settled. A cancelled mission needs nothing more.
+    fn confirm_confined_stop(&mut self, binding: &RuntimeBinding, proof: &Value) -> Result<()> {
+        let mission_id = &binding.mission_id;
+        let stop_pending = self.store.list_commands(mission_id)?.iter().any(|command| {
+            command.state == CommandState::Pending
+                && matches!(command.kind, CommandKind::Pause | CommandKind::Cancel)
+        });
+        let current = self.store.load_mission(mission_id)?;
+        let body = match current.phase {
+            _ if stop_pending => None,
+            Phase::Pausing => Some(CommandBody::ConfirmStopped),
+            Phase::Cancelling => Some(CommandBody::ConfirmCancelled),
+            _ => None,
+        };
+        if let Some(body) = body {
+            self.admit_host_fact(&current, body, Some(proof.to_string()))?;
+        }
+        if self.confined_egress_exhausted(&binding.session_id) {
+            self.exhaust_runtime_budget(mission_id)?;
+        }
+        // The stop folded this generation's time into the attempt clock. A
+        // pause that settled past a frozen wall is raised like the refusal
+        // above. Nothing is written for a cancelled mission.
+        self.record_exhausted_usage(binding)
+    }
+
+    /// Stop the live bridge and leave the proven session in memory.
+    ///
+    /// The confinement probe uses this to dispatch a repair after settle
+    /// without admitting cancel. `cfg(test)` is not set when that probe
+    /// builds this crate.
+    #[cfg(feature = "test-fixtures")]
+    pub fn settle_unproven_bridge_for_test(&mut self, mission_id: &str) -> Result<Value> {
+        self.ensure_confined_session(mission_id)?;
+        let mission = self.store.load_mission(mission_id)?;
+        let session_id = mission.attempt.session_id;
+        let session = self
+            .confined_mut()?
+            .sessions
+            .get_mut(&session_id)
+            .ok_or(Error::NotFound)?;
+        session.settle_unproven_for_test()?;
+        Ok(session.lifecycle()["termination"].clone())
+    }
+
+    /// As if `step` of bridge time had passed for this mission: on the wall
+    /// of its bridge generation and on its attempt clock. A stopped bridge
+    /// does not age on either. The confinement probe uses this to reach a
+    /// frozen wall without waiting for it.
+    #[cfg(feature = "test-fixtures")]
+    pub fn pass_bridge_time_for_test(
+        &mut self,
+        mission_id: &str,
+        step: std::time::Duration,
+    ) -> Result<()> {
+        let mission = self.store.load_mission(mission_id)?;
+        self.confined_mut()?
+            .sessions
+            .get_mut(&mission.attempt.session_id)
+            .ok_or(Error::NotFound)?
+            .pass_time_for_test(step);
+        self.attempt_clock(&mission.attempt.id)
+            .advance_for_test(step);
+        Ok(())
+    }
+
+    /// Ctrl-C arrives while the next bridge of this host is opening: after
+    /// the launch, before the handshake. The confinement probe cannot time a
+    /// signal into that window.
+    #[cfg(feature = "test-fixtures")]
+    pub fn press_ctrl_c_during_next_open_for_test(&mut self) -> Result<()> {
+        self.confined_mut()?.interrupt_next_open();
+        Ok(())
+    }
+
+    /// Ctrl-C arrives at `point` inside this host, once. The confinement
+    /// probe cannot time a signal into any of these points.
+    #[cfg(feature = "test-fixtures")]
+    pub fn press_ctrl_c_at_for_test(&mut self, point: crate::CtrlCPoint) -> Result<()> {
+        self.confined_mut()?.interrupt_at(point);
+        Ok(())
+    }
+
+    /// As if `step` of bridge time passed between the measurement a
+    /// dispatch starts with and its next work-bearing send. The confinement
+    /// probe cannot make the history check take that long.
+    #[cfg(feature = "test-fixtures")]
+    pub fn pass_time_before_next_work_for_test(&mut self, step: std::time::Duration) -> Result<()> {
+        self.confined_mut()?.pass_time_before_next_work(step);
+        Ok(())
+    }
+
+    /// The inspect after the next open of this host, the one that asks the
+    /// new bridge about the previous generation's turn, names one request id
+    /// longer than a host frame, once. The bridge refuses to send that
+    /// frame, so the inspect fails and the bridge was not asked. The
+    /// confinement probe has no stored request id of that length to offer.
+    #[cfg(feature = "test-fixtures")]
+    pub fn oversize_turn_inspect_for_test(&mut self) -> Result<()> {
+        self.confined_mut()?.oversize_turn_inspect();
+        Ok(())
+    }
+
+    /// Run `hook` just before the next abort frame of this host is sent, for
+    /// a pending stop or for a settle. The confinement probe cannot time a
+    /// signal and a cgroup freeze into that window.
+    #[cfg(feature = "test-fixtures")]
+    pub fn before_next_abort_for_test(&mut self, hook: Box<dyn FnOnce() + Send>) -> Result<()> {
+        self.confined_mut()?.before_next_abort = Some(hook);
+        Ok(())
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub fn miss_bridge_leaf_for_test(&mut self, mission_id: &str) -> Result<()> {
+        let mission = self.store.load_mission(mission_id)?;
+        let session_id = mission.attempt.session_id;
+        self.confined_mut()?
+            .sessions
+            .get_mut(&session_id)
+            .ok_or(Error::NotFound)?
+            .miss_leaf_for_test();
+        Ok(())
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub fn stop_live_bridge_for_test(&mut self, mission_id: &str) -> Result<Value> {
+        self.ensure_confined_session(mission_id)?;
+        let mission = self.store.load_mission(mission_id)?;
+        let session_id = mission.attempt.session_id;
+        self.confined_mut()?
+            .sessions
+            .get_mut(&session_id)
+            .ok_or(Error::NotFound)?
+            .stop()
+    }
+
     pub(super) fn poll_confined(&mut self, mission_id: &str) -> Result<Vec<NotifyOutcome>> {
         let mission = self.store.load_mission(mission_id)?;
         let binding = self.binding(&mission);
         self.accept_runtime_binding(&binding, mission_id)?;
-        if !self.store.runtime_initialized(&binding.attempt_id)? {
+        // A draft mission has no bridge to poll, whatever an earlier build
+        // opened for it.
+        if mission.phase == Phase::Draft || !self.store.runtime_initialized(&binding.attempt_id)? {
             return Ok(Vec::new());
         }
         self.ensure_confined_session(mission_id)?;
-        if self.confined_mut()?.is_released(&binding.session_id)
+        // A bridge that is released or stopped is not measured. Its session
+        // object stays in this host, and time after the stop is not bridge
+        // time. Settle measures a generation one last time before it admits
+        // verification.
+        let released = self.confined_mut()?.is_released(&binding.session_id);
+        let down = self
+            .confined_mut()?
+            .sessions
+            .get(&binding.session_id)
+            .is_some_and(ConfinedPiSession::generation_stopped);
+        if !released
+            && !down
+            && !matches!(mission.phase, Phase::Cancelling | Phase::Pausing)
+            && let Err(error) = self.enforce_observed(&binding)
+        {
+            if error.category() == "runtime_budget_exhausted" {
+                return Ok(vec![unchanged(&self.store.load_mission(mission_id)?)]);
+            }
+            return Err(error);
+        }
+        if released
             || self
                 .confined_mut()?
                 .sessions
                 .get(&binding.session_id)
                 .is_some_and(|session| session.lifecycle()["phase"] == "stopped")
         {
-            return Ok(vec![unchanged(&mission)]);
+            return Ok(vec![unchanged(&self.store.load_mission(mission_id)?)]);
         }
         // Snapshot resync is diagnostic evidence only: never infer verification,
         // plan acceptance or OS quiescence from runtimeIdle or status=done.
@@ -993,6 +1771,43 @@ impl Host {
         self.reconcile_execution(mission_id)?;
         Ok(vec![unchanged(&self.store.load_mission(mission_id)?)])
     }
+}
+
+/// What the Ctrl-C stop path does with one pending work command.
+#[derive(Debug, PartialEq)]
+enum InterruptedWork<T> {
+    /// Pi holds a settled receipt. Store it.
+    Acknowledge(T),
+    /// Pi has no record and this process never started to send the command.
+    Supersede,
+    /// Left for the next owner generation to settle against Pi's state.
+    LeavePending,
+}
+
+/// `found` is what Pi answered for the command just now. `send_began` says
+/// this process started to send it.
+///
+/// Ctrl-C sends no abort, so a submit that was in flight is still being
+/// processed. "No record" can turn into a committed command between this
+/// answer and the stop. Superseding it would say the work never ran. An
+/// answer that failed is not evidence either way.
+fn interrupted_work<T>(found: Result<Option<T>>, send_began: bool) -> InterruptedWork<T> {
+    match found {
+        Ok(Some(receipt)) => InterruptedWork::Acknowledge(receipt),
+        Ok(None) if !send_began => InterruptedWork::Supersede,
+        Ok(None) | Err(_) => InterruptedWork::LeavePending,
+    }
+}
+
+/// What Pi holds for a Pause or Cancel.
+enum StopLookup {
+    /// Pi finished the abort. This is its receipt.
+    Settled(RuntimeReceipt),
+    /// Pi has no record of the request.
+    Absent,
+    /// Pi recorded the abort and has not finished it. It is not
+    /// acknowledged and not absent: only a replay settles it.
+    Held,
 }
 
 /// What [`Host::recover_lost_work`] does with pending work Pi has no record of.
@@ -1149,6 +1964,36 @@ mod tests {
 
     fn acknowledged(kind: CommandKind, receipt: impl Into<String>) -> CommandRecord {
         command(1, kind, CommandState::Acknowledged, Some(receipt.into()))
+    }
+
+    /// Ctrl-C asks Pi about each pending work command and sends no abort.
+    /// A command this process started to send may be committed by Pi after
+    /// that answer, so "no record" does not supersede it. It used to.
+    #[test]
+    fn confined_pi_ctrl_c_leaves_work_whose_send_began_pending() {
+        let absent = || -> Result<Option<&str>> { Ok(None) };
+        assert_eq!(
+            interrupted_work(absent(), true),
+            InterruptedWork::LeavePending
+        );
+        // Never sent from this process and Pi has no record: it never ran.
+        assert_eq!(
+            interrupted_work(absent(), false),
+            InterruptedWork::Supersede
+        );
+        // Pi's receipt is stored whoever sent the command.
+        for send_began in [false, true] {
+            assert_eq!(
+                interrupted_work(Ok(Some("receipt")), send_began),
+                InterruptedWork::Acknowledge("receipt")
+            );
+            // A failed answer is not evidence either way.
+            let failed: Result<Option<&str>> = Err(Error::guard("bridge interrupted"));
+            assert_eq!(
+                interrupted_work(failed, send_began),
+                InterruptedWork::LeavePending
+            );
+        }
     }
 
     #[test]

@@ -210,6 +210,20 @@ mod os {
     pub(in crate::service) struct LinuxSession {
         config: LinuxExecutionConfig,
         active: std::collections::BTreeMap<String, ActiveExec>,
+        /// Writers the confined stop path took off `active` itself, still
+        /// running, and has not settled yet. Nothing else is entered here. A
+        /// writer that left `active` any other way has an outcome this
+        /// process does not know, and a stop never records it as cancelled.
+        ///
+        /// An entry leads to the `cancelled` receipt in two cases only. The
+        /// second proof of the same pass succeeds. Or the pass returned an
+        /// error before the row was settled, and the next stop in this
+        /// process runs with no reconcile in between. A pass whose second
+        /// proof is unproven too quarantines the row on the spot, and so
+        /// does a reconcile that reaches the row first. No later pass writes
+        /// a receipt for a quarantined row.
+        #[cfg(feature = "pi-contract")]
+        stopping: std::collections::BTreeSet<String>,
     }
 
     struct ActiveExec {
@@ -261,6 +275,8 @@ mod os {
             Self {
                 config,
                 active: std::collections::BTreeMap::new(),
+                #[cfg(feature = "pi-contract")]
+                stopping: std::collections::BTreeSet::new(),
             }
         }
     }
@@ -571,6 +587,18 @@ mod os {
             Ok(())
         }
 
+        /// Stop every writer of this mission the supervisor holds.
+        ///
+        /// Each writer is polled first. One that had already finished is not
+        /// cancelled: with a readable result it keeps the receipt the poll
+        /// captured, and without one it is left to
+        /// `settle_unsupervised_writer`, which quarantines it with no
+        /// receipt. Only a writer still running at that poll is taken, killed
+        /// and recorded as `cancelled`.
+        ///
+        /// The poll and the kill are two steps, and nothing closes the time
+        /// between them. A writer that finishes in that time is still taken
+        /// and recorded as `cancelled`, although it ran to its end.
         #[cfg(feature = "pi-contract")]
         pub(in crate::service) fn stop_confined_linux_writers(
             &mut self,
@@ -589,11 +617,15 @@ mod os {
                 if effect.started_generation != self.generation() {
                     return Err(Error::guard("stale supervised process"));
                 }
-                self.linux
-                    .as_mut()
-                    .expect("active Linux session")
-                    .active
-                    .remove(&id);
+                self.poll_active(&id)?;
+                let session = self.linux.as_mut().expect("active Linux session");
+                if session.active.remove(&id).is_none() {
+                    // It had finished. The stop did not take it.
+                    continue;
+                }
+                // Until its receipt is written this writer is one the stop
+                // path took, which is what a retry in this process reads.
+                session.stopping.insert(id.clone());
                 let proof = self.prove_effect(&effect)?;
                 self.store.save_linux_quiescence(&id, &proof)?;
                 if proof["proven"] == true
@@ -602,6 +634,7 @@ mod os {
                 {
                     let receipt = cancelled_writer_receipt(&id, &effect.payload_hash);
                     self.complete_start_cancelled(&id, &effect.payload_hash, &receipt, &proof)?;
+                    self.forget_stopping(&id);
                 }
             }
             // A host killed between admitting a stop and delivering it is not
@@ -612,23 +645,76 @@ mod os {
             Ok(())
         }
 
-        /// Record one cancellation for an entered `exec_start` this host is not
-        /// supervising. The current generation can settle immediately. A previous
-        /// owner's `started_generation` is rejected by `finish_linux_identity`;
-        /// the receipt is retained so the reconcile that follows this stop can
-        /// complete it without launching the command again.
+        /// Settle every entered `exec_start` this host is not supervising.
+        ///
+        /// Only a writer row is settled here, in any state and whoever
+        /// launched it. A verifier row belongs to the reconcile. A row of
+        /// unknown kind is never interpreted, so it is not killed, proved,
+        /// completed or excused: the reconcile quarantines it and it blocks
+        /// the stop.
+        ///
+        /// A row that is still `entered` or `running` was not quarantined: a
+        /// stop reached it before any reconcile did. Its leaf is killed and
+        /// proved either way.
+        ///
+        /// A `cancelled` receipt is written for one writer only: the one the
+        /// stop path of this process took off the supervisor itself while it
+        /// was running (`LinuxSession::stopping`), and whose row that pass
+        /// did not settle. It was held as live when the stop took it, so
+        /// killing its leaf is the cancellation, as it is in the pass that
+        /// proves at once. Two cases reach this. The first proof of the pass
+        /// was unproven and the proof here, in the same pass, succeeds. Or an
+        /// earlier pass returned an error before it settled the row, and no
+        /// reconcile ran before this one. When the proof here is unproven as
+        /// well, the row is quarantined at once, and no later pass writes it
+        /// a receipt.
+        ///
+        /// Every other writer has an outcome this process does not know, and
+        /// no `cancelled` receipt is written for it. That is a writer of an
+        /// earlier generation, which this process never saw. It is also a
+        /// writer of this generation that left the supervisor some other way:
+        /// its child exited and left no readable result, or its bridge exited
+        /// inside a call and the supervisor dropped it. Any of them may have
+        /// finished before the kill. The row is quarantined with the proof
+        /// stored on it, and from there it is the quarantined row described
+        /// next: a cancellation settles over it in this pass, a pause stays
+        /// blocked.
+        ///
+        /// A quarantined row is different. Its owner died without capturing
+        /// an outcome, and the writer may have finished before anything
+        /// stopped it. That row is never completed here and gets no receipt:
+        /// a proof that its leaf is empty now says nothing about what the
+        /// writer did. A cancellation only needs nothing left running, so
+        /// while the mission is cancelling the leaf is killed and proved, the
+        /// proof is stored on the row, and the row is noted for
+        /// [`Host::cancel_blocked`]. The row stays `uncertain`. A pause leaves
+        /// it untouched and stays blocked by it. This holds for every
+        /// quarantined writer row: a `write_file`, and a start that was
+        /// released and never reported entry. A row with no recorded leaf is
+        /// unproven and keeps blocking.
         #[cfg(feature = "pi-contract")]
         fn settle_unsupervised_writer(&mut self, mission_id: &str) -> Result<()> {
+            let cancelling =
+                self.store.load_mission(mission_id)?.phase == crate::domain::Phase::Cancelling;
             let views = self.store.linux_views(mission_id)?;
+            // The cancel gate reads only what this pass proves.
+            for view in &views {
+                self.cancel_quiescent.remove(&view.operation_id);
+            }
             for view in views {
-                // Uncertain rows were already quarantined. Killing them again
-                // during stop delivery would treat a previous owner's orphan as
-                // a fresh cancellation. Only entered or running rows are settled.
-                if view.method != "exec_start"
-                    || view.receipt_retained
+                // The mission bridge leaf is a different cgroup and is not
+                // this proof. Each writer is proved by `rekill_and_prove` of
+                // its own leaf.
+                //
+                // Only an entered `exec_start` is completed here. A
+                // quarantined row of any writer method is only proved, for a
+                // cancellation, whether or not it reached its sandbox: the
+                // helper joins its leaf before it is released.
+                let quarantined = view.state == "uncertain";
+                if view.receipt_retained
                     || view.superseded
-                    || !view.entered
-                    || !matches!(view.state.as_str(), "entered" | "running")
+                    || !matches!(view.state.as_str(), "entered" | "running" | "uncertain")
+                    || (!quarantined && (view.method != "exec_start" || !view.entered))
                 {
                     continue;
                 }
@@ -644,12 +730,29 @@ mod os {
                     .linux_effect(&view.operation_id)?
                     .ok_or(Error::NotFound)?;
                 if effect.mission_id != mission_id
-                    || effect.entered_at.is_none()
                     || effect.receipt_json.is_some()
+                    || (!quarantined && effect.entered_at.is_none())
                 {
                     continue;
                 }
-                let proof = self.prove_effect(&effect)?;
+                // A verifier row and a row of unknown kind stay blocking,
+                // from either branch below.
+                use crate::persistence::linux_execution::{ExecutionKind, execution_kind};
+                if execution_kind(&effect.request_json) != ExecutionKind::Writer {
+                    continue;
+                }
+                if quarantined {
+                    if cancelling {
+                        let proof = self.rekill_writer_leaf(&effect)?;
+                        self.store
+                            .save_linux_quiescence(&view.operation_id, &proof)?;
+                        if proof["proven"] == true {
+                            self.cancel_quiescent.insert(view.operation_id.clone());
+                        }
+                    }
+                    continue;
+                }
+                let proof = self.rekill_writer_leaf(&effect)?;
                 if proof["proven"] != true {
                     // Missing or mismatched identity never reaches cgroup.kill.
                     // Quarantine instead of failing Pause/Cancel permanently.
@@ -658,25 +761,44 @@ mod os {
                     self.uncertainty(&mission, crate::domain::AttentionReason::ExecutionUncertain)?;
                     continue;
                 }
-                let receipt = cancelled_writer_receipt(&view.operation_id, &effect.payload_hash);
                 self.store
                     .save_linux_quiescence(&view.operation_id, &proof)?;
-                if effect.started_generation == self.generation() {
+                let stop_took_it = effect.started_generation == self.generation()
+                    && self
+                        .linux
+                        .as_ref()
+                        .is_some_and(|session| session.stopping.contains(&view.operation_id));
+                if stop_took_it {
+                    let receipt =
+                        cancelled_writer_receipt(&view.operation_id, &effect.payload_hash);
                     self.complete_start_cancelled(
                         &view.operation_id,
                         &effect.payload_hash,
                         &receipt,
                         &proof,
                     )?;
+                    self.forget_stopping(&view.operation_id);
                 } else {
-                    self.store.remember_linux_receipt(
-                        &view.operation_id,
-                        &effect.payload_hash,
-                        &receipt,
-                    )?;
+                    // The stop path did not take this writer off the
+                    // supervisor. An earlier owner launched it and died, or
+                    // this process dropped it without an outcome. It may
+                    // have finished before this kill. It is quarantined,
+                    // like the reconcile would have done, with its leaf
+                    // proved empty.
+                    self.store.quarantine_linux(&view.operation_id)?;
+                    if cancelling {
+                        self.cancel_quiescent.insert(view.operation_id.clone());
+                    }
                 }
             }
             Ok(())
+        }
+
+        #[cfg(feature = "pi-contract")]
+        fn forget_stopping(&mut self, id: &str) {
+            if let Some(session) = self.linux.as_mut() {
+                session.stopping.remove(id);
+            }
         }
 
         pub(super) fn terminate_linux_writers_os(&mut self, mission_id: &str) -> Result<()> {
@@ -1260,6 +1382,59 @@ mod os {
             effect: &crate::persistence::linux_execution::LinuxEffectRecord,
         ) -> Result<serde_json::Value> {
             self.inspect_effect(effect, true)
+        }
+
+        /// Fresh proof of this writer's own leaf. The same `rekill_and_prove`
+        /// the mission bridge uses. A missing or mismatched leaf is unproven;
+        /// the bridge stop is not evidence that this cgroup is empty.
+        ///
+        /// Only the confined stop path calls this, and that path is
+        /// `pi-contract`.
+        #[cfg(feature = "pi-contract")]
+        fn rekill_writer_leaf(
+            &self,
+            effect: &crate::persistence::linux_execution::LinuxEffectRecord,
+        ) -> Result<serde_json::Value> {
+            let unproven = |reason: &str| {
+                Ok(crate::persistence::linux_execution::quiescence_document(
+                    false, reason, None, "", None,
+                ))
+            };
+            let Some(path) = effect.cgroup_path.as_deref() else {
+                return unproven("missing");
+            };
+            let (Some(dev), Some(ino), Some(boot)) = (
+                effect.cgroup_dev,
+                effect.cgroup_ino,
+                effect.boot_id.as_deref(),
+            ) else {
+                return unproven("missing");
+            };
+            let Ok(dev) = u64::try_from(dev) else {
+                return unproven("missing");
+            };
+            let Ok(ino) = u64::try_from(ino) else {
+                return unproven("missing");
+            };
+            let root = self
+                .linux
+                .as_ref()
+                .ok_or_else(|| Error::guard("linux backend is not enabled"))?
+                .config
+                .cgroup_root
+                .clone();
+            let leaf = PathBuf::from(path);
+            if !cgroup::within_root(&root, &leaf) {
+                return unproven("mismatched");
+            }
+            let identity = CgroupIdentity {
+                path: leaf,
+                dev,
+                ino,
+                boot_id: boot.to_string(),
+            };
+            let proved = cgroup::rekill_and_prove(&identity, Duration::from_secs(5))?;
+            Ok(quiescence_value(&proved, &identity))
         }
 
         fn inspect_effect(
@@ -2149,6 +2324,167 @@ mod os {
         }
     }
 
+    /// A writer finished with a readable result and nothing polled its
+    /// supervisor before a stop reached it. The stop used to take it as
+    /// running and record it as `cancelled` over the result it had left.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_stop_keeps_the_captured_receipt_of_a_writer_that_had_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, mission, start_id, leaf) = host_with_started_writer(dir.path(), "finished");
+        let scratch = dir.path().join("scratch");
+        fs::create_dir(&scratch).unwrap();
+        fs::write(
+            scratch.join("result.json"),
+            br#"{"disposition":"exited","exitCode":0}"#,
+        )
+        .unwrap();
+        let mut finished = exited_active(scratch);
+        finished.cgroup = leaf;
+        let session = host.linux.as_mut().unwrap();
+        session.active.insert(start_id.clone(), finished);
+
+        host.stop_confined_linux_writers(&mission).unwrap();
+
+        let effect = host.store.linux_effect(&start_id).unwrap().unwrap();
+        assert_eq!(effect.state, "completed");
+        let receipt: Value = serde_json::from_str(effect.receipt_json.as_deref().unwrap()).unwrap();
+        assert_eq!(receipt["disposition"], "exited", "{receipt}");
+        assert_eq!(receipt["result"]["exitCode"], 0, "{receipt}");
+        assert!(!host.linux.as_ref().unwrap().stopping.contains(&start_id));
+    }
+
+    /// The same writer without a readable result. Nothing says what it did,
+    /// so the stop writes no receipt: the row is quarantined with its leaf
+    /// proved empty. It used to be recorded as `cancelled`.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_stop_quarantines_a_finished_writer_that_left_no_result() {
+        for case in ["missing", "unparseable"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut host, mission, start_id, leaf) = host_with_started_writer(dir.path(), case);
+            let scratch = dir.path().join("scratch");
+            fs::create_dir(&scratch).unwrap();
+            if case == "unparseable" {
+                fs::write(scratch.join("result.json"), b"{").unwrap();
+            }
+            let mut finished = exited_active(scratch);
+            finished.cgroup = leaf;
+            let session = host.linux.as_mut().unwrap();
+            session.active.insert(start_id.clone(), finished);
+
+            host.stop_confined_linux_writers(&mission).unwrap();
+
+            let effect = host.store.linux_effect(&start_id).unwrap().unwrap();
+            assert_eq!(effect.state, "uncertain", "{case}");
+            assert!(effect.receipt_json.is_none(), "{case}");
+            let proof: Value =
+                serde_json::from_str(effect.quiescence_json.as_deref().unwrap()).unwrap();
+            assert_eq!(proof["proven"], true, "{case}: {proof}");
+            assert!(
+                !host.linux.as_ref().unwrap().stopping.contains(&start_id),
+                "{case}"
+            );
+        }
+    }
+
+    /// The one route to the `cancelled` receipt of
+    /// `settle_unsupervised_writer` this fixture can drive: the stop takes a
+    /// running writer, the pass fails before the row is settled, and the
+    /// next pass in this process, with no reconcile in between, proves the
+    /// leaf and records the cancellation.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_stop_retried_after_a_pass_that_failed_early_records_the_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, mission, start_id, leaf) = host_with_started_writer(dir.path(), "retried");
+        let scratch = dir.path().join("scratch");
+        fs::create_dir(&scratch).unwrap();
+        let session = host.linux.as_mut().unwrap();
+        session
+            .active
+            .insert(start_id.clone(), running_active(scratch));
+        // The proof of the first pass cannot read the leaf.
+        fs::remove_file(leaf.path.join("cgroup.events")).unwrap();
+
+        let error = host.stop_confined_linux_writers(&mission).unwrap_err();
+        assert!(
+            error.to_string().contains("cannot read cgroup.events"),
+            "{error}"
+        );
+        let effect = host.store.linux_effect(&start_id).unwrap().unwrap();
+        assert_eq!(effect.state, "running");
+        assert!(effect.receipt_json.is_none());
+        assert!(host.linux.as_ref().unwrap().stopping.contains(&start_id));
+
+        fs::write(leaf.path.join("cgroup.events"), "populated 0\n").unwrap();
+        host.stop_confined_linux_writers(&mission).unwrap();
+
+        let effect = host.store.linux_effect(&start_id).unwrap().unwrap();
+        assert_eq!(effect.state, "completed");
+        let receipt: Value = serde_json::from_str(effect.receipt_json.as_deref().unwrap()).unwrap();
+        assert_eq!(receipt["disposition"], "cancelled", "{receipt}");
+        assert!(!host.linux.as_ref().unwrap().stopping.contains(&start_id));
+    }
+
+    /// A started writer row with a recorded leaf, and the session that
+    /// supervises it. The leaf is a directory whose `cgroup.events` the test
+    /// writes, so proving it needs no cgroup delegation.
+    #[cfg(all(test, feature = "pi-contract"))]
+    fn host_with_started_writer(dir: &Path, key: &str) -> (Host, String, String, CgroupIdentity) {
+        use std::os::unix::fs::MetadataExt;
+        let (mut host, binding) = implementing_process_host(dir);
+        let root = fs::canonicalize(dir).unwrap();
+        let path = root.join("leaf");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("cgroup.events"), "populated 0\n").unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        let leaf = CgroupIdentity {
+            path,
+            dev: meta.dev(),
+            ino: meta.ino(),
+            boot_id: fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                .unwrap()
+                .trim()
+                .to_string(),
+        };
+        let operation = LinuxOperation::ExecStart {
+            argv: vec!["/bin/true".into()],
+        };
+        let start = LinuxExecutionRequest {
+            binding: binding.clone(),
+            tool_task_id: "start".into(),
+            effect_key: key.into(),
+            capability_scope: operation.scope().into(),
+            deadline_ms: crate::domain::now_ms() + 5000,
+            operation,
+        };
+        let stored = StoredCgroup {
+            path: leaf.path.display().to_string(),
+            dev: i64::try_from(leaf.dev).unwrap(),
+            ino: i64::try_from(leaf.ino).unwrap(),
+            boot_id: leaf.boot_id.clone(),
+        };
+        host.store.prepare_linux(&start, Some(&stored)).unwrap();
+        host.store.mark_linux_released(&start, 1, "1").unwrap();
+        host.store.mark_linux_entered(&start, 1, "1").unwrap();
+        host.store.mark_linux_running(&start).unwrap();
+        host.linux = Some(LinuxSession::new(LinuxExecutionConfig {
+            cgroup_root: root,
+            bubblewrap: "/nonexistent-bwrap".into(),
+            helper: "/nonexistent-helper".into(),
+            crash_at: None,
+            probe_request: None,
+            fail_launch: false,
+        }));
+        (
+            host,
+            binding.mission_id,
+            start.operation_id().unwrap(),
+            leaf,
+        )
+    }
+
     /// Release and entry without a cgroup. Callers cover the ledger transition;
     /// the confined suite covers the live cgroup path.
     #[cfg(all(test, feature = "pi-contract"))]
@@ -2267,6 +2603,35 @@ mod os {
         tx.send("DONE".to_string()).unwrap();
         let stdin = child.stdin.take();
         drop(child.stdout.take());
+        ActiveExec {
+            child,
+            stdin,
+            lines,
+            pidfd,
+            scratch: scratch.clone(),
+            cgroup: CgroupIdentity {
+                path: scratch.join("missing-leaf"),
+                dev: 1,
+                ino: 1,
+                boot_id: "test-boot".into(),
+            },
+        }
+    }
+
+    /// A supervisor entry whose child is still running. `cat` reads until
+    /// the entry is dropped, which closes its stdin.
+    #[cfg(all(test, feature = "pi-contract"))]
+    fn running_active(scratch: PathBuf) -> ActiveExec {
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+        let pidfd = pidfd_open(pid, PidfdFlags::empty()).unwrap();
+        let (_, lines) = mpsc::channel();
+        let stdin = child.stdin.take();
         ActiveExec {
             child,
             stdin,

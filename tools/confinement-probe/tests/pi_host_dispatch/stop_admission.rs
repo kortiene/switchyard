@@ -82,7 +82,9 @@ fn pending_busy_continue() -> (World, Host, String) {
         },
     );
     let error = host.dispatch_pending(&world.mission).unwrap_err();
-    assert_eq!(error.category(), "guard_failed", "{error}");
+    // Protocol category `busy`. Not a durable refusal, so pause and cancel
+    // can still be delivered while this continue stays pending.
+    assert_eq!(error.category(), "busy", "{error}");
     assert!(error.rejected_admission().is_none(), "{error}");
     assert!(error.to_string().contains("bridge: busy"), "{error}");
     let value = host.snapshot(&world.mission).unwrap().to_json();
@@ -637,6 +639,11 @@ fn assert_one_cancellation(
 
 struct LiveStop {
     cancel: bool,
+    /// The host that launched the writer was killed, and another process
+    /// delivers the stop. That process never saw the writer alive, so it
+    /// quarantines the row and writes no `cancelled` receipt for it. A pause
+    /// stays unconfirmed over that row. A cancel settles over it.
+    owner_died: bool,
     continue_request: String,
     operation: String,
     cgroup: PathBuf,
@@ -648,6 +655,8 @@ struct LiveStop {
 fn assert_live_hold_stopped(host: &Host, world: &World, expected: &LiveStop) {
     let cancel = expected.cancel;
     let (_, kind, phase, confirm) = stop_case(cancel);
+    let settled = cancel || !expected.owner_died;
+    let phase = if settled { phase } else { Phase::Pausing };
     let snap = host.snapshot(&world.mission).unwrap();
     assert_eq!(snap.phase, phase, "cancel={cancel}");
     let value = snap.to_json();
@@ -658,19 +667,21 @@ fn assert_live_hold_stopped(host: &Host, world: &World, expected: &LiveStop) {
         events.split('\n').any(|line| line == "populated 0"),
         "{proof}"
     );
-    assert_eq!(value["executionBlocked"], false);
-    assert_eq!(
-        command_origin(host, &world.mission, confirm),
-        "host_supervisor"
-    );
+    assert_eq!(value["executionBlocked"], expected.owner_died);
     let confirms: Vec<_> = value["commands"]
         .as_array()
         .unwrap()
         .iter()
         .filter(|command| command["kind"] == confirm)
         .collect();
-    assert_eq!(confirms.len(), 1);
-    assert_eq!(confirms[0]["origin"], "host_supervisor");
+    assert_eq!(confirms.len(), usize::from(settled), "cancel={cancel}");
+    if settled {
+        assert_eq!(
+            command_origin(host, &world.mission, confirm),
+            "host_supervisor"
+        );
+        assert_eq!(confirms[0]["origin"], "host_supervisor");
+    }
     let stop = row(&value, kind);
     assert_eq!(stop["state"], "acknowledged");
     let (state, receipt) = command_stored(&world.db(), kind);
@@ -709,7 +720,12 @@ fn assert_live_hold_stopped(host: &Host, world: &World, expected: &LiveStop) {
         .iter()
         .find(|effect| effect["operationId"] == expected.operation)
         .unwrap();
-    assert_eq!(writer["state"], "completed");
+    if expected.owner_died {
+        assert_eq!(writer["state"], "uncertain");
+        assert_eq!(writer["receiptRetained"], false);
+    } else {
+        assert_eq!(writer["state"], "completed");
+    }
     assert_eq!(writer["quiescence"], "populated 0");
     assert_eq!(writer["superseded"], false);
     assert_eq!(cgroup_populated(&expected.cgroup), 0);
@@ -723,11 +739,19 @@ fn assert_live_hold_stopped(host: &Host, world: &World, expected: &LiveStop) {
         &frozen,
         expected.heartbeat_interval,
     );
-    assert_one_cancellation(
-        &expected.receipts_before,
-        &world.receipts(),
-        &expected.operation,
-    );
+    if expected.owner_died {
+        assert_eq!(
+            world.receipts(),
+            expected.receipts_before,
+            "a receipt was written for a writer this process never observed"
+        );
+    } else {
+        assert_one_cancellation(
+            &expected.receipts_before,
+            &world.receipts(),
+            &expected.operation,
+        );
+    }
     world.origin();
 }
 
@@ -797,6 +821,7 @@ fn host_pending_continue_cannot_block_pause_or_cancel_during_live_process_hold()
             &world,
             &LiveStop {
                 cancel,
+                owner_died: false,
                 continue_request: continue_id,
                 operation,
                 cgroup,
@@ -990,12 +1015,25 @@ fn host_live_process_hold_stop_stops_descendants_once_after_host_kill() {
         // No abort receipt exists yet. Recovery records one; it does not
         // reuse or re-deliver a stored receipt. The writer is still populated.
         assert!(cgroup_populated(&cgroup) > 0);
-        host.recover(&world.mission).unwrap();
+        // Recovery kills the writer and proves its leaf empty. This process
+        // never saw that writer alive, so it cannot say the kill is what
+        // ended it: the row is quarantined and gets no `cancelled` receipt.
+        // The cancel settles over it. The pause is delivered and stays
+        // unconfirmed, and recovery says so.
+        let recovered = |host: &mut Host| match host.recover(&world.mission) {
+            Ok(_) => assert!(cancel, "a pause settled over a quarantined writer"),
+            Err(error) => {
+                assert!(!cancel, "{error}");
+                assert_eq!(error.category(), "execution_blocked", "{error}");
+            }
+        };
+        recovered(&mut host);
         assert_live_hold_stopped(
             &host,
             &world,
             &LiveStop {
                 cancel,
+                owner_died: true,
                 continue_request: continue_id,
                 operation,
                 cgroup: cgroup.clone(),
@@ -1008,10 +1046,17 @@ fn host_live_process_hold_stop_stops_descendants_once_after_host_kill() {
         let frozen = world.receipts();
         let abort = command_stored(&world.db(), kind);
         assert_eq!(host.dispatch_stops(&world.mission).unwrap(), 0);
-        host.recover(&world.mission).unwrap();
+        recovered(&mut host);
         assert_eq!(command_stored(&world.db(), kind), abort);
         assert_eq!(command_stored(&world.db(), "continue").0, "superseded");
         assert_eq!(world.receipts(), frozen);
+        if !cancel {
+            // The way out of the blocked pause is a cancel, which settles
+            // over the quarantined row and still writes it no receipt.
+            let settled = host.interrupt_operator(&world.mission).unwrap();
+            assert_eq!(settled.phase, Phase::Cancelled);
+            assert_eq!(world.receipts(), frozen);
+        }
         assert_eq!(
             fs::read_to_string(world.workspace.join("process.marker")).unwrap(),
             "once\n"
@@ -1023,6 +1068,216 @@ fn host_live_process_hold_stop_stops_descendants_once_after_host_kill() {
         crash.cgroup = None;
         crash.supervisor = None;
     }
+}
+
+/// State and receipt of one stored Linux effect.
+fn writer_state(db: &Path, operation: &str) -> (String, Option<String>) {
+    rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap()
+        .query_row(
+            "SELECT state, receipt_json FROM linux_execution_effects WHERE operation_id=?1",
+            [operation],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+}
+
+/// The supervisor process of a writer, which is a child of the host.
+fn writer_supervisor(db: &Path, operation: &str) -> u32 {
+    let pid: i64 =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row(
+                "SELECT launcher_pid FROM linux_execution_effects WHERE operation_id=?1",
+                [operation],
+                |row| row.get(0),
+            )
+            .unwrap();
+    assert!(pid > 0, "writer supervisor pid missing");
+    u32::try_from(pid).unwrap()
+}
+
+/// The process has exited. It stays a zombie until the host reaps it, which
+/// is what the host's own `try_wait` then sees.
+fn wait_until_exited(pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let exited = match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            // The state follows the command name, which is in parentheses.
+            Ok(stat) => stat
+                .rsplit_once(')')
+                .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+            Err(_) => true,
+        };
+        if exited {
+            return;
+        }
+        assert!(Instant::now() < deadline, "process {pid} did not exit");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The frozen `exec_start` of a stored writer, as the effect Pi sent for it.
+fn replayed_start(db: &Path, operation: &str) -> Value {
+    let stored: String =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row(
+                "SELECT request_json FROM linux_execution_effects WHERE operation_id=?1",
+                [operation],
+                |row| row.get(0),
+            )
+            .unwrap();
+    let stored: Value = serde_json::from_str(&stored).unwrap();
+    assert_eq!(stored["operation"]["method"], "exec_start", "{stored}");
+    let payload = json!({
+        "method": "process.start",
+        "argv": stored["operation"]["argv"],
+        "capability": "workspace-process",
+        "deadlinePolicy": "attempt-bound",
+    });
+    json!({
+        "operationId": operation,
+        "taskId": stored["toolTaskId"],
+        "effectKey": stored["effectKey"],
+        "payloadHash": payload_hash(&payload).unwrap(),
+        "payload": payload,
+    })
+}
+
+fn current_binding(host: &Host, mission: &str) -> switchyard_core::RuntimeBinding {
+    let snap = host.snapshot(mission).unwrap();
+    switchyard_core::RuntimeBinding {
+        mission_id: snap.mission_id,
+        attempt_id: snap.attempt_id,
+        session_id: snap.session_id,
+        generation: host.generation(),
+    }
+}
+
+/// A writer of this generation finished and left no readable result: its
+/// supervisor was killed before it wrote one. Pi sends the same start
+/// again, the replay finds the child gone, and the supervisor entry is
+/// dropped with the row still `running`. Ctrl-C in the same process then
+/// reaches that row before any reconcile does.
+///
+/// The stop path used to complete it as `cancelled`, on the premise that
+/// only a stop takes a writer of this generation off the supervisor. This
+/// writer was not stopped by anyone and is known to have exited, so that
+/// receipt was untrue. The row is quarantined with no receipt.
+#[test]
+fn a_writer_that_left_no_readable_result_gets_no_cancelled_receipt_from_a_stop() {
+    use switchyard_core::PiEffectOutcome;
+    let (world, mut host) = World::new("process-hold");
+    assert_eq!(host.dispatch_pending(&world.mission).unwrap(), 1);
+    let (operation, _) =
+        wait_for_live_writer(&mut host, &world.mission, &world.workspace, &world.db());
+    let binding = current_binding(&host, &world.mission);
+    let start = replayed_start(&world.db(), &operation);
+    // While the writer is supervised, the replay is the handle Pi was given.
+    let live = host.execute_pi_linux_process(&binding, &start, 0);
+    let PiEffectOutcome::Completed(handle) = &live else {
+        panic!("the replayed start was not accepted as the stored one: {live:?}");
+    };
+    assert_eq!(handle["kind"], "process-handle", "{handle}");
+    let supervisor = writer_supervisor(&world.db(), &operation);
+    signal_process(supervisor, "-KILL");
+    wait_until_exited(supervisor);
+    assert_eq!(
+        host.execute_pi_linux_process(&binding, &start, 0),
+        PiEffectOutcome::Uncertain,
+        "the replay did not find the child gone"
+    );
+    let (state, receipt) = writer_state(&world.db(), &operation);
+    assert_eq!(state, "running", "the replay left the row as it was");
+    assert!(receipt.is_none(), "{receipt:?}");
+    let stopped = host
+        .interrupt_operator(&world.mission)
+        .map(|snapshot| snapshot.phase)
+        .map_err(|error| error.to_string());
+    let (state, receipt) = writer_state(&world.db(), &operation);
+    assert_eq!(state, "uncertain", "the stop returned {stopped:?}");
+    assert!(
+        receipt.is_none(),
+        "the stop returned {stopped:?}: {receipt:?}"
+    );
+}
+
+/// The same finished writer, and this time nothing asks the supervisor about
+/// it before Ctrl-C does: no replay, no status, no reconcile. The entry is
+/// still held when the stop starts. The stop used to take every held entry
+/// as running, prove the leaf and record `cancelled`. It polls first now,
+/// finds the child gone with no readable result, and the row is quarantined
+/// with no receipt.
+#[test]
+fn a_writer_that_finished_unpolled_gets_no_cancelled_receipt_from_a_stop() {
+    let (world, mut host) = World::new("process-hold");
+    assert_eq!(host.dispatch_pending(&world.mission).unwrap(), 1);
+    let (operation, _) =
+        wait_for_live_writer(&mut host, &world.mission, &world.workspace, &world.db());
+    let supervisor = writer_supervisor(&world.db(), &operation);
+    signal_process(supervisor, "-KILL");
+    wait_until_exited(supervisor);
+    let (state, receipt) = writer_state(&world.db(), &operation);
+    assert_eq!(state, "running", "nothing settled the row yet");
+    assert!(receipt.is_none(), "{receipt:?}");
+    let stopped = host
+        .interrupt_operator(&world.mission)
+        .map(|snapshot| snapshot.phase)
+        .map_err(|error| error.to_string());
+    let (state, receipt) = writer_state(&world.db(), &operation);
+    assert_eq!(state, "uncertain", "the stop returned {stopped:?}");
+    assert!(
+        receipt.is_none(),
+        "the stop returned {stopped:?}: {receipt:?}"
+    );
+}
+
+/// The bridge exits inside a call while a writer of this generation runs.
+/// The host drops its supervisors for that mission and writes nothing, so
+/// the row stays `running`. Ctrl-C in the same process then reaches it
+/// before any reconcile does. Nothing stopped that writer under proof and
+/// its outcome is not known, so it gets no `cancelled` receipt: the row is
+/// quarantined. It used to be completed as `cancelled`.
+#[test]
+fn a_writer_dropped_when_its_bridge_exited_gets_no_cancelled_receipt_from_a_stop() {
+    let (world, mut host) = World::new("process-hold");
+    assert_eq!(host.dispatch_pending(&world.mission).unwrap(), 1);
+    let (operation, _) =
+        wait_for_live_writer(&mut host, &world.mission, &world.workspace, &world.db());
+    let bridge = PathBuf::from(
+        host.snapshot(&world.mission).unwrap().to_json()["piHost"]["lifecycle"]["cgroup"]["path"]
+            .as_str()
+            .unwrap(),
+    );
+    fs::write(bridge.join("cgroup.kill"), "1").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        // The poll that finds the bridge gone fails and reconciles nothing.
+        let _ = host.poll_runtime(&world.mission);
+        let value = host.snapshot(&world.mission).unwrap().to_json();
+        if value["piHost"]["lifecycle"]["phase"] == "stopped" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the dead bridge was not noticed: {value}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (state, receipt) = writer_state(&world.db(), &operation);
+    assert_eq!(state, "running", "nothing settled the row yet");
+    assert!(receipt.is_none(), "{receipt:?}");
+    let stopped = host
+        .interrupt_operator(&world.mission)
+        .map(|snapshot| snapshot.phase)
+        .map_err(|error| error.to_string());
+    let (state, receipt) = writer_state(&world.db(), &operation);
+    assert_eq!(state, "uncertain", "the stop returned {stopped:?}");
+    assert!(
+        receipt.is_none(),
+        "the stop returned {stopped:?}: {receipt:?}"
+    );
 }
 
 #[test]

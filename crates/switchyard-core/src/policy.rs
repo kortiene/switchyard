@@ -13,6 +13,14 @@ use crate::transitions::TargetSpec;
 #[derive(Clone, Debug, Default)]
 pub struct Facts {
     pub ops_blocked: bool,
+    /// The gate of `confirm_cancelled`. It is `ops_blocked`, except that a
+    /// quarantined Linux writer effect whose own cgroup this host has just
+    /// proved empty does not hold a cancellation back: an `exec_start`,
+    /// entered or only released, and a `write_file`. That effect stays
+    /// `uncertain`: its outcome is unknown and no receipt is written for it.
+    /// A verifier row and a row of unknown kind still hold it back. Every
+    /// other command reads `ops_blocked`.
+    pub cancel_blocked: bool,
     pub verification: Option<VerificationFact>,
     pub delivery: Option<DeliveryRecord>,
     pub publication_receipt: Option<PublicationProof>,
@@ -222,7 +230,7 @@ pub fn authorize(mission: &MissionRecord, body: &CommandBody, facts: &Facts) -> 
             revalidate_resume(mission, facts, target)
         }
         CommandBody::ConfirmCancelled => {
-            if facts.ops_blocked {
+            if facts.cancel_blocked {
                 return Err(blocked());
             }
             if facts.pending_cancel {
@@ -251,6 +259,12 @@ pub fn authorize(mission: &MissionRecord, body: &CommandBody, facts: &Facts) -> 
             ownership_proven,
             effects,
         } => {
+            // A frozen budget cannot be raised, so recovery cannot return an
+            // exhausted attempt to work. The way out is cancel, then a
+            // successor. This holds for every adapter.
+            if mission.attention_reason == Some(AttentionReason::RuntimeBudgetExhausted) {
+                return Err(Error::RuntimeBudgetExhausted);
+            }
             if !ownership_proven {
                 return Err(Error::guard("recovery requires explicit ownership proof"));
             }

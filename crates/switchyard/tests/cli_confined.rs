@@ -7,7 +7,7 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -46,7 +46,14 @@ fn init_repo(repo: &Path) {
 }
 
 fn run(args: &[&str]) -> (i32, Value, Value) {
-    let output = Command::new(bin())
+    run_fixture(args, None)
+}
+
+/// `fixture` is frozen into the attempt's runtime config on create, and every
+/// later open has to present the same value.
+fn run_fixture(args: &[&str], fixture: Option<&str>) -> (i32, Value, Value) {
+    let mut command = Command::new(bin());
+    command
         .args(args)
         .env("GH_TOKEN", "SENTINEL_GH_TOKEN_SHOULD_NOT_PERSIST")
         .env(
@@ -55,9 +62,11 @@ fn run(args: &[&str]) -> (i32, Value, Value) {
         )
         // The endpoint is the flag alone. A leftover environment value must
         // not change the composed fixture's `network: denied` record.
-        .env_remove("SWITCHYARD_MODEL_ENDPOINT")
-        .output()
-        .unwrap();
+        .env_remove("SWITCHYARD_MODEL_ENDPOINT");
+    if let Some(fixture) = fixture {
+        command.env("SWITCHYARD_CONFINED_FIXTURE", fixture);
+    }
+    let output = command.output().unwrap();
     let stdout = serde_json::from_slice::<Value>(&output.stdout).unwrap_or(Value::Null);
     let stderr = serde_json::from_slice::<Value>(&output.stderr).unwrap_or(Value::Null);
     (output.status.code().unwrap_or(1), stdout, stderr)
@@ -728,6 +737,78 @@ fn product_mission(stub: &ModelStub) -> ProductMission {
     }
 }
 
+/// An endpoint mission that the runtime plans, created by one invocation and
+/// started by the next. The second invocation dispatches once before it
+/// admits `start_planning`. That dispatch used to open the bridge while the
+/// mission was still a draft with no freeze, so its splice was granted no
+/// model connection, and the planning work admitted next was sent on that
+/// bridge. The bridge now opens after the freeze, with the frozen 40.
+#[test]
+fn start_planning_in_its_own_invocation_opens_the_bridge_against_the_freeze() {
+    for key in CONFINED_ENV {
+        require_env(key);
+    }
+    let stub = ModelStub::start(BriefReply::Close);
+    let endpoint = stub.endpoint.as_str();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let db = tmp.path().join("mission.sqlite");
+    init_repo(&repo);
+    let db_arg = db.to_str().unwrap();
+    let (code, created, error) = run(&[
+        "mission",
+        "create",
+        "--runtime",
+        "confined-pi",
+        "--model-endpoint",
+        endpoint,
+        "--db",
+        db_arg,
+        "--repo",
+        repo.to_str().unwrap(),
+        "--issue",
+        "218",
+        "--objective",
+        "runtime planning",
+        "--acceptance",
+        "the planning bridge has the frozen allowance",
+    ]);
+    assert_eq!(code, 0, "{error}");
+    assert_eq!(created["mission"]["phase"], "draft", "{created}");
+    let mission = created["mission"]["missionId"].as_str().unwrap();
+    let revision = created["mission"]["revision"].as_u64().unwrap().to_string();
+    let (code, planned, error) = run(&[
+        "mission",
+        "command",
+        "--runtime",
+        "confined-pi",
+        "--model-endpoint",
+        endpoint,
+        "--db",
+        db_arg,
+        "--mission",
+        mission,
+        "--kind",
+        "start_planning",
+        "--expected-revision",
+        &revision,
+        "--payload",
+        "{}",
+    ]);
+    assert_eq!(code, 0, "{error}");
+    assert_eq!(planned["dispatched"], true, "{planned}");
+    assert_eq!(planned["mission"]["phase"], "planning", "{planned}");
+    assert_eq!(
+        planned["mission"]["piHost"]["lifecycle"]["modelEgressHistory"],
+        json!({
+            "accepted": 0, "unknown": false, "refused": false,
+            "splice": true, "allowance": 40,
+        }),
+        "the planning bridge was not opened against the freeze: {planned}"
+    );
+    stub.finish();
+}
+
 /// In-process confined host on the `product` fixture, so a test can time a
 /// cancel while the stub in the same process holds the model response.
 fn product_host(db: &Path, endpoint: &str) -> switchyard_core::Host {
@@ -964,4 +1045,985 @@ fn product_first_send_carries_the_approved_plan_after_the_stored_plan_changes() 
         Some("tampered plan")
     );
     stub.finish();
+}
+
+/// Real `switchyard` process. SIGINT during the foreground wait admits
+/// cancel and settles with the existing cgroup proof. `process-hold` keeps
+/// the runtime busy so the wait does not finish first. The default fixture
+/// stays `s3-acceptance`.
+#[test]
+fn cli_sigint_during_foreground_wait_cancels_with_cgroup_proof() {
+    for key in [
+        "SWITCHYARD_PI_RUNTIME",
+        "SWITCHYARD_BWRAP",
+        "SWITCHYARD_CGROUP_ROOT",
+        "SWITCHYARD_PI_NODE",
+        "SWITCHYARD_BRIDGE_LAUNCHER",
+        "SWITCHYARD_BRIDGE_POLICY",
+        "SWITCHYARD_EXECUTION_HELPER",
+    ] {
+        require_env(key);
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let db = tmp.path().join("mission.sqlite");
+    let root = tmp.path().join("workspaces");
+    std::fs::create_dir(&root).unwrap();
+    init_repo(&repo);
+    let db_arg = db.to_str().unwrap();
+    let (code, created, error) = run_fixture(
+        &[
+            "mission",
+            "create",
+            "--runtime",
+            "confined-pi",
+            "--db",
+            db_arg,
+            "--repo",
+            repo.to_str().unwrap(),
+            "--issue",
+            "218",
+            "--objective",
+            "hold the bridge open",
+            "--acceptance",
+            "Ctrl-C cancels with a cgroup proof",
+        ],
+        Some("process-hold"),
+    );
+    assert_eq!(code, 0, "{error}");
+    let mission = created["mission"]["missionId"].as_str().unwrap();
+    let attempt = created["mission"]["attemptId"].as_str().unwrap();
+    let (code, prepared, error) = run_fixture(
+        &[
+            "mission",
+            "workspace",
+            "--runtime",
+            "confined-pi",
+            "--db",
+            db_arg,
+            "--mission",
+            mission,
+            "--attempt",
+            attempt,
+            "--root",
+            root.to_str().unwrap(),
+        ],
+        Some("process-hold"),
+    );
+    assert_eq!(code, 0, "{error}");
+    assert_eq!(prepared["workspace"]["state"], "ready");
+    let frozen = switchyard_core::read_attempt_freeze(Path::new(db_arg), mission).unwrap();
+    let digest = switchyard_core::bound_plan_digest("fixture plan", attempt, &frozen).unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE missions SET phase='awaiting_plan_approval' WHERE id=?1",
+        [mission],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE attempts SET frozen_inputs_json=?1, plan_body='fixture plan', plan_digest=?2 WHERE id=?3",
+        rusqlite::params![frozen, digest, attempt],
+    )
+    .unwrap();
+    drop(conn);
+    let (code, status, error) = run_fixture(
+        &[
+            "mission",
+            "status",
+            "--runtime",
+            "confined-pi",
+            "--db",
+            db_arg,
+            "--mission",
+            mission,
+        ],
+        Some("process-hold"),
+    );
+    assert_eq!(code, 0, "{error}");
+    let revision = status["missions"][0]["revision"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+    let payload = json!({"planDigest": digest}).to_string();
+    let mut child = Command::new(bin())
+        .args([
+            "mission",
+            "command",
+            "--runtime",
+            "confined-pi",
+            "--db",
+            db_arg,
+            "--mission",
+            mission,
+            "--kind",
+            "approve_plan",
+            "--expected-revision",
+            &revision,
+            "--payload",
+            &payload,
+        ])
+        .env("SWITCHYARD_CONFINED_FIXTURE", "process-hold")
+        .env("GH_TOKEN", "SENTINEL_GH_TOKEN_SHOULD_NOT_PERSIST")
+        .env(
+            "ANTHROPIC_API_KEY",
+            "SENTINEL_ANTHROPIC_KEY_SHOULD_NOT_PERSIST",
+        )
+        .env_remove("SWITCHYARD_MODEL_ENDPOINT")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let phase: String = rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row("SELECT phase FROM missions WHERE id=?1", [mission], |row| {
+                row.get(0)
+            })
+            .unwrap_or_default();
+        let effects: i64 = rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM linux_execution_effects", [], |row| {
+                row.get(0)
+            })
+            .unwrap_or(0);
+        if phase == "implementing" && effects > 0 {
+            break;
+        }
+        match child.try_wait().unwrap() {
+            Some(status) => {
+                let output = child.wait_with_output().unwrap();
+                panic!(
+                    "foreground wait ended before SIGINT: {status} phase={phase} stderr={}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            None => panic!("process-hold did not enter the foreground wait"),
+        }
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "wait ended before SIGINT"
+    );
+    let status = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let output = child.wait_with_output().unwrap();
+    let stdout = serde_json::from_slice::<Value>(&output.stdout).unwrap_or(Value::Null);
+    assert!(
+        output.status.success(),
+        "stderr {} stdout {stdout}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout["composedScenario"], "cancelled", "{stdout}");
+    assert_eq!(stdout["mission"]["phase"], "cancelled", "{stdout}");
+    let export =
+        switchyard_core::Host::export_document(Path::new(db_arg), mission, "s2-2").unwrap();
+    let receipt = export["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|command| command["kind"] == "confirm_cancelled")
+        .unwrap()["receipt"]
+        .clone();
+    assert_eq!(receipt["proven"], true, "{receipt}");
+    assert!(receipt["cgroup"].is_object(), "{receipt}");
+}
+
+/// A real `switchyard mission command --kind approve_plan` in its foreground
+/// wait. `process-hold` keeps the runtime busy, so the wait does not end by
+/// itself.
+struct HeldWait {
+    _tmp: tempfile::TempDir,
+    db: std::path::PathBuf,
+    mission: String,
+    child: std::process::Child,
+}
+
+fn held_foreground_wait() -> HeldWait {
+    for key in CONFINED_ENV {
+        require_env(key);
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let db = tmp.path().join("mission.sqlite");
+    let root = tmp.path().join("workspaces");
+    std::fs::create_dir(&root).unwrap();
+    init_repo(&repo);
+    let db_arg = db.to_str().unwrap();
+    let (code, created, error) = run_fixture(
+        &[
+            "mission",
+            "create",
+            "--runtime",
+            "confined-pi",
+            "--db",
+            db_arg,
+            "--repo",
+            repo.to_str().unwrap(),
+            "--issue",
+            "218",
+            "--objective",
+            "hold the bridge open",
+            "--acceptance",
+            "Ctrl-C during a poll cancels with a cgroup proof",
+        ],
+        Some("process-hold"),
+    );
+    assert_eq!(code, 0, "{error}");
+    let mission = created["mission"]["missionId"].as_str().unwrap();
+    let attempt = created["mission"]["attemptId"].as_str().unwrap();
+    let (code, prepared, error) = run_fixture(
+        &[
+            "mission",
+            "workspace",
+            "--runtime",
+            "confined-pi",
+            "--db",
+            db_arg,
+            "--mission",
+            mission,
+            "--attempt",
+            attempt,
+            "--root",
+            root.to_str().unwrap(),
+        ],
+        Some("process-hold"),
+    );
+    assert_eq!(code, 0, "{error}");
+    assert_eq!(prepared["workspace"]["state"], "ready");
+    let frozen = switchyard_core::read_attempt_freeze(Path::new(db_arg), mission).unwrap();
+    let digest = switchyard_core::bound_plan_digest("fixture plan", attempt, &frozen).unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE missions SET phase='awaiting_plan_approval' WHERE id=?1",
+        [mission],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE attempts SET frozen_inputs_json=?1, plan_body='fixture plan', plan_digest=?2 WHERE id=?3",
+        rusqlite::params![frozen, digest, attempt],
+    )
+    .unwrap();
+    drop(conn);
+    let (code, status, error) = run_fixture(
+        &[
+            "mission",
+            "status",
+            "--runtime",
+            "confined-pi",
+            "--db",
+            db_arg,
+            "--mission",
+            mission,
+        ],
+        Some("process-hold"),
+    );
+    assert_eq!(code, 0, "{error}");
+    let revision = status["missions"][0]["revision"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+    let payload = json!({"planDigest": digest}).to_string();
+    let mut child = Command::new(bin())
+        .args([
+            "mission",
+            "command",
+            "--runtime",
+            "confined-pi",
+            "--db",
+            db_arg,
+            "--mission",
+            mission,
+            "--kind",
+            "approve_plan",
+            "--expected-revision",
+            &revision,
+            "--payload",
+            &payload,
+        ])
+        .env("SWITCHYARD_CONFINED_FIXTURE", "process-hold")
+        .env_remove("SWITCHYARD_MODEL_ENDPOINT")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let phase: String = rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row("SELECT phase FROM missions WHERE id=?1", [mission], |row| {
+                row.get(0)
+            })
+            .unwrap_or_default();
+        let effects: i64 = rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM linux_execution_effects", [], |row| {
+                row.get(0)
+            })
+            .unwrap_or(0);
+        if phase == "implementing" && effects > 0 {
+            break;
+        }
+        match child.try_wait().unwrap() {
+            Some(status) => {
+                let output = child.wait_with_output().unwrap();
+                panic!(
+                    "foreground wait ended before SIGINT: {status} phase={phase} stderr={}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            None => panic!("process-hold did not enter the foreground wait"),
+        }
+    }
+    let mission = mission.to_string();
+    HeldWait {
+        _tmp: tmp,
+        db,
+        mission,
+        child,
+    }
+}
+
+/// The host row of the bridge: when a bridge call last stored it, and the
+/// leaf of the bridge that is up.
+fn bridge_row(db: &Path) -> Option<(i64, std::path::PathBuf)> {
+    let (observed, lifecycle): (i64, String) = rusqlite::Connection::open(db)
+        .ok()?
+        .query_row(
+            "SELECT observed_at, lifecycle_json FROM pi_host_sessions",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .ok()?;
+    let lifecycle: Value = serde_json::from_str(&lifecycle).ok()?;
+    let leaf = lifecycle["cgroup"]["path"].as_str()?;
+    Some((observed, std::path::PathBuf::from(leaf)))
+}
+
+/// The process has a handler installed for SIGINT. `None` once it is gone.
+fn catches_sigint(pid: u32) -> Option<bool> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let caught = status
+        .lines()
+        .find_map(|line| line.strip_prefix("SigCgt:"))?;
+    let caught = u64::from_str_radix(caught.trim(), 16).ok()?;
+    // Bit n-1 is signal n, and SIGINT is 2.
+    Some(caught & 0b10 != 0)
+}
+
+/// Owner generation and phase of the bridge control record of this ledger.
+/// The phase is `prepared`, then `released` once the bridge is launched,
+/// then `opened` once its handshake is done, and `stopped` or `uncertain`
+/// after the stop. The record is replaced by rename, so a read sees a whole
+/// one. These tests give a ledger one mission, so there is one record.
+fn bridge_control(db: &Path) -> Option<(u64, String)> {
+    let db = std::fs::canonicalize(db).ok()?;
+    let root = db
+        .parent()?
+        .join(format!("{}.pi-bridge", db.file_name()?.to_str()?));
+    std::fs::read_dir(root).ok()?.flatten().find_map(|session| {
+        let record = std::fs::read_to_string(session.path().join("current.json")).ok()?;
+        let record: Value = serde_json::from_str(&record).ok()?;
+        Some((
+            record["generation"].as_u64()?,
+            record["phase"].as_str()?.to_owned(),
+        ))
+    })
+}
+
+/// SIGINT arrives while the foreground wait has an inspect outstanding.
+///
+/// Every process of the bridge is frozen, so the poll that is running gets
+/// no answer and no later poll starts. The signal then lands inside that
+/// bridge read, not between two polls. The read is abandoned and the poll
+/// fails. The wait must act on the stop before it reads that failure: it
+/// used to return `pending` and exit 0 with no cancel admitted.
+///
+/// The cancel is acknowledged with the host marker. A frozen bridge cannot
+/// have answered an abort, so no abort was sent.
+#[test]
+fn cli_sigint_while_an_inspect_is_outstanding_cancels_with_cgroup_proof() {
+    let HeldWait {
+        _tmp,
+        db,
+        mission,
+        mut child,
+    } = held_foreground_wait();
+    // Polls are completing: each bridge call stores the host row again.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut seen = Vec::new();
+    while seen.len() < 3 {
+        if let Some((observed, _)) = bridge_row(&db)
+            && seen.last() != Some(&observed)
+        {
+            seen.push(observed);
+        }
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "wait ended before SIGINT"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "the wait is not polling: {seen:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let leaf = bridge_row(&db).unwrap().1;
+    std::fs::write(leaf.join("cgroup.freeze"), "1").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let events = std::fs::read_to_string(leaf.join("cgroup.events")).unwrap();
+        if events.lines().any(|line| line.trim() == "frozen 1") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the leaf did not freeze: {events}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // A poll that was already answered may still store its row. The one
+    // after it is sent to a frozen bridge and stays outstanding. The bridge
+    // call gives up after 8 seconds, so this has to be seen well before that.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let before = bridge_row(&db).unwrap().0;
+        std::thread::sleep(Duration::from_millis(400));
+        if bridge_row(&db).unwrap().0 == before {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the wait kept polling a frozen bridge"
+        );
+    }
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "wait ended before SIGINT"
+    );
+    let status = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let output = child.wait_with_output().unwrap();
+    // A failed run must not leave the leaf frozen for whoever cleans it up.
+    let _ = std::fs::write(leaf.join("cgroup.freeze"), "0");
+    let stdout = serde_json::from_slice::<Value>(&output.stdout).unwrap_or(Value::Null);
+    assert!(
+        output.status.success(),
+        "stderr {} stdout {stdout}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout["composedScenario"], "cancelled", "{stdout}");
+    assert_eq!(stdout["mission"]["phase"], "cancelled", "{stdout}");
+    let cancel: String = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT runtime_receipt_json FROM commands WHERE kind='cancel'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let cancel: Value = serde_json::from_str(&cancel).unwrap();
+    assert_eq!(cancel["adapter"], "host-settle-proof", "{cancel}");
+    assert_eq!(cancel["delivered"], false, "{cancel}");
+    let export = switchyard_core::Host::export_document(&db, &mission, "s2-2").unwrap();
+    let receipt = export["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|command| command["kind"] == "confirm_cancelled")
+        .expect("confirm_cancelled")["receipt"]
+        .clone();
+    assert_eq!(receipt["proven"], true, "{receipt}");
+    assert!(receipt["cgroup"].is_object(), "{receipt}");
+}
+
+/// A spawned command that is killed and reaped when a failed assertion drops
+/// it while it still runs.
+struct Reaped(Option<std::process::Child>);
+
+impl Reaped {
+    /// The pid, after checking that the command has not ended.
+    fn running(&mut self, waiting_for: &str) -> u32 {
+        let child = self.0.as_mut().expect("the command was collected");
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the command ended before {waiting_for}"
+        );
+        child.id()
+    }
+
+    fn finish(mut self) -> std::process::Output {
+        let child = self.0.take().expect("the command was collected");
+        child.wait_with_output().unwrap()
+    }
+}
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// `mission command --kind request_verification --persist-only`. The flag
+/// skips both dispatches, and the admission still settles: it opens the
+/// bridge and stops it under proof. Ctrl-C used to keep its default
+/// disposition for this combination, so a SIGINT during the settle ended the
+/// process with the bridge up. It is handled now: verification is not
+/// admitted, cancel is delivered under the cgroup proof, and the exit is 2.
+///
+/// The signal is not timed against the settle. Once the handler is armed
+/// this test takes the write lock of the ledger, checks under the lock that
+/// verification is not admitted, and keeps the lock until the handler has
+/// run. The settle cannot commit anything in between: not the host row it
+/// writes after the handshake and after every bridge call, and not
+/// `request_verification`. The signal is sent once the control record shows
+/// the bridge of this invocation opened. So the stop is set with the bridge
+/// up and before the admission, whatever the load on the runner. A lifecycle
+/// row used to be the cue, and it only showed that the bridge had opened: on
+/// a loaded runner the signal could land after the admission or after the
+/// process had exited.
+///
+/// The stop makes the inspect that follows the open return at once. That is
+/// not an uncertain execution, so no `detect_uncertainty` is recorded.
+#[test]
+fn cli_sigint_during_a_persist_only_request_verification_cancels_with_cgroup_proof() {
+    for key in CONFINED_ENV {
+        require_env(key);
+    }
+    let stub = ModelStub::start(BriefReply::Close);
+    let product = product_mission(&stub);
+    let db_arg = product.db.to_str().unwrap();
+    let command = |kind: &'static str, revision: String, payload: String| {
+        let mut command = Command::new(bin());
+        command
+            .args(["mission", "command", "--runtime", "confined-pi"])
+            .args(["--model-endpoint", stub.endpoint.as_str(), "--db", db_arg])
+            .args(["--mission", product.mission.as_str(), "--kind", kind])
+            .args(["--expected-revision", revision.as_str()])
+            .args(["--payload", payload.as_str(), "--persist-only"])
+            .env_remove("SWITCHYARD_MODEL_ENDPOINT")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    };
+    let phase_and_revision = || {
+        let (code, status, error) = run(&[
+            "mission",
+            "status",
+            "--db",
+            db_arg,
+            "--mission",
+            &product.mission,
+        ]);
+        assert_eq!(code, 0, "{error}");
+        let mission = &status["missions"][0];
+        (
+            mission["phase"].as_str().unwrap().to_string(),
+            mission["revision"].as_u64().unwrap().to_string(),
+        )
+    };
+    // Admitted and never sent, so the mission is implementing with no
+    // bridge up. Earlier invocations opened one and stopped it at their exit.
+    let approved = command(
+        "approve_plan",
+        phase_and_revision().1,
+        json!({"planDigest": product.digest}).to_string(),
+    )
+    .output()
+    .unwrap();
+    assert!(
+        approved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&approved.stderr)
+    );
+    let (phase, revision) = phase_and_revision();
+    assert_eq!(phase, "implementing");
+    let earlier = bridge_control(&product.db);
+    assert!(
+        earlier.as_ref().is_none_or(|(_, phase)| phase != "opened"),
+        "an earlier invocation left its bridge open: {earlier:?}"
+    );
+    let earlier = earlier.map(|(generation, _)| generation);
+    let mut child = Reaped(Some(
+        command(
+            "request_verification",
+            revision,
+            json!({"quiescent": false}).to_string(),
+        )
+        .spawn()
+        .unwrap(),
+    ));
+    let pid = child.0.as_ref().expect("just spawned").id();
+    // Armed: the command has opened its host and is about to admit. The
+    // settle writes nothing before its bridge has answered the handshake.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while catches_sigint(pid) != Some(true) {
+        child.running("it armed Ctrl-C");
+        assert!(Instant::now() < deadline, "Ctrl-C was not armed");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // The barrier. A failed assertion drops this connection, which releases
+    // the lock, and then kills and reaps the command, so nothing is left
+    // held or running.
+    let barrier = rusqlite::Connection::open(&product.db).unwrap();
+    barrier.busy_timeout(Duration::from_secs(10)).unwrap();
+    barrier.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let admitted: i64 = barrier
+        .query_row(
+            "SELECT COUNT(*) FROM commands WHERE kind='request_verification'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(admitted, 0, "the settle finished before the barrier");
+    // The bridge of this invocation is up and has answered the handshake.
+    // The settle is at its next write, or about to reach it, and stays there.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !bridge_control(&product.db)
+        .is_some_and(|(generation, phase)| Some(generation) != earlier && phase == "opened")
+    {
+        child.running("its bridge opened");
+        assert!(
+            Instant::now() < deadline,
+            "the settle did not open a bridge"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // The command's next ledger write waits behind the barrier from about
+    // here, for at most the 5 seconds of its busy timeout. The lock has to
+    // be released within that, or the command fails with `database is
+    // locked` for a reason that is this test's and not the stop's.
+    let opened = Instant::now();
+    let status = Command::new("kill")
+        .args(["-INT", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    // The handler restores the default disposition after it has set the
+    // stop, so this shows that the stop is set.
+    let deadline = opened + Duration::from_secs(4);
+    while catches_sigint(pid) != Some(false) {
+        child.running("its handler ran");
+        assert!(
+            Instant::now() < deadline,
+            "the handler did not run within 4 s of the bridge opening; the ledger lock this test holds would outlast the command's 5 s busy timeout"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    barrier.execute_batch("ROLLBACK").unwrap();
+    drop(barrier);
+    let held = opened.elapsed();
+    let output = child.finish();
+    let error = serde_json::from_slice::<Value>(&output.stderr).unwrap_or(Value::Null);
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "SIGINT was not handled (this test held the ledger lock for {held:?} after the bridge opened; past 5 s the command fails with `database is locked`): stderr {error} stdout {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let message = error["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("operator stop"), "{error}");
+    assert_eq!(phase_and_revision().0, "cancelled");
+    let export =
+        switchyard_core::Host::export_document(&product.db, &product.mission, "s2-2").unwrap();
+    let commands = export["commands"].as_array().unwrap();
+    assert!(
+        commands.iter().all(|command| {
+            command["kind"] != "request_verification" && command["kind"] != "detect_uncertainty"
+        }),
+        "{export}"
+    );
+    let receipt = &commands
+        .iter()
+        .find(|command| command["kind"] == "confirm_cancelled")
+        .expect("confirm_cancelled")["receipt"];
+    assert_eq!(receipt["proven"], true, "{receipt}");
+    stub.finish();
+}
+
+/// SIGKILL while a turn is still open. The next open must record
+/// `unsettled_turn` instead of failing the following submit with
+/// `bridge: busy`. Cancel then uses the same cgroup proof.
+#[test]
+fn cli_sigkill_mid_turn_reopens_uncertain_and_cancel_needs_proof() {
+    for key in [
+        "SWITCHYARD_PI_RUNTIME",
+        "SWITCHYARD_BWRAP",
+        "SWITCHYARD_CGROUP_ROOT",
+        "SWITCHYARD_PI_NODE",
+        "SWITCHYARD_BRIDGE_LAUNCHER",
+        "SWITCHYARD_BRIDGE_POLICY",
+        "SWITCHYARD_EXECUTION_HELPER",
+    ] {
+        require_env(key);
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let db = tmp.path().join("mission.sqlite");
+    let root = tmp.path().join("workspaces");
+    std::fs::create_dir(&root).unwrap();
+    init_repo(&repo);
+    let db_arg = db.to_str().unwrap();
+    let (code, created, error) = run_fixture(
+        &[
+            "mission",
+            "create",
+            "--runtime",
+            "confined-pi",
+            "--db",
+            db_arg,
+            "--repo",
+            repo.to_str().unwrap(),
+            "--issue",
+            "227",
+            "--objective",
+            "die mid turn",
+            "--acceptance",
+            "reopen names the unsettled turn",
+        ],
+        Some("process-hold"),
+    );
+    assert_eq!(code, 0, "{error}");
+    let mission = created["mission"]["missionId"].as_str().unwrap();
+    let attempt = created["mission"]["attemptId"].as_str().unwrap();
+    let (code, prepared, error) = run_fixture(
+        &[
+            "mission",
+            "workspace",
+            "--runtime",
+            "confined-pi",
+            "--db",
+            db_arg,
+            "--mission",
+            mission,
+            "--attempt",
+            attempt,
+            "--root",
+            root.to_str().unwrap(),
+        ],
+        Some("process-hold"),
+    );
+    assert_eq!(code, 0, "{error}");
+    assert_eq!(prepared["workspace"]["state"], "ready");
+    let frozen = switchyard_core::read_attempt_freeze(Path::new(db_arg), mission).unwrap();
+    let digest = switchyard_core::bound_plan_digest("fixture plan", attempt, &frozen).unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE missions SET phase='awaiting_plan_approval' WHERE id=?1",
+        [mission],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE attempts SET frozen_inputs_json=?1, plan_body='fixture plan', plan_digest=?2 WHERE id=?3",
+        rusqlite::params![frozen, digest, attempt],
+    )
+    .unwrap();
+    drop(conn);
+    let (code, status, error) = run_fixture(
+        &[
+            "mission",
+            "status",
+            "--runtime",
+            "confined-pi",
+            "--db",
+            db_arg,
+            "--mission",
+            mission,
+        ],
+        Some("process-hold"),
+    );
+    assert_eq!(code, 0, "{error}");
+    let revision = status["missions"][0]["revision"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+    let payload = json!({"planDigest": digest}).to_string();
+    let mut child = Command::new(bin())
+        .args([
+            "mission",
+            "command",
+            "--runtime",
+            "confined-pi",
+            "--db",
+            db_arg,
+            "--mission",
+            mission,
+            "--kind",
+            "approve_plan",
+            "--expected-revision",
+            &revision,
+            "--payload",
+            &payload,
+        ])
+        .env("SWITCHYARD_CONFINED_FIXTURE", "process-hold")
+        .env_remove("SWITCHYARD_MODEL_ENDPOINT")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let phase: String = rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row("SELECT phase FROM missions WHERE id=?1", [mission], |row| {
+                row.get(0)
+            })
+            .unwrap_or_default();
+        let effects: i64 = rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM linux_execution_effects", [], |row| {
+                row.get(0)
+            })
+            .unwrap_or(0);
+        if phase == "implementing" && effects > 0 {
+            break;
+        }
+        match child.try_wait().unwrap() {
+            Some(status) => {
+                let output = child.wait_with_output().unwrap();
+                panic!(
+                    "turn ended before SIGKILL: {status} phase={phase} stderr={}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            None => panic!("process-hold did not enter the turn"),
+        }
+    }
+    let status = Command::new("kill")
+        .args(["-KILL", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let killed = child.wait_with_output().unwrap();
+    assert!(!killed.status.success());
+    // What a later review or publication is bound to. Recovery reports the
+    // turn the dead generation left open and must not put it here.
+    let content_digest = |db: &Path| -> String {
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .query_row(
+                "SELECT content_digest FROM missions WHERE id=?1",
+                [mission],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let digest_before_recovery = content_digest(&db);
+    assert!(!digest_before_recovery.is_empty());
+    let (code, recovered, error) = run_fixture(
+        &[
+            "mission",
+            "recover",
+            "--runtime",
+            "confined-pi",
+            "--db",
+            db_arg,
+            "--mission",
+            mission,
+        ],
+        Some("process-hold"),
+    );
+    let recovered_text = format!("{recovered} {error}");
+    assert!(
+        !recovered_text.contains("bridge: busy"),
+        "reopen must not surface bridge: busy ({code}): {recovered_text}"
+    );
+    let (code, status, error) = run_fixture(
+        &[
+            "mission",
+            "status",
+            "--runtime",
+            "confined-pi",
+            "--db",
+            db_arg,
+            "--mission",
+            mission,
+        ],
+        Some("process-hold"),
+    );
+    assert_eq!(code, 0, "{error}");
+    assert_eq!(
+        status["missions"][0]["phase"], "needs_attention",
+        "{status}"
+    );
+    assert_eq!(
+        status["missions"][0]["attentionReason"], "unsettled_turn",
+        "{status}"
+    );
+    let (payload, turn): (String, Option<String>) = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT payload_canonical, runtime_receipt_json FROM commands WHERE kind='detect_uncertainty' ORDER BY created_at DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(payload.contains("unsettled_turn"), "{payload}");
+    assert!(payload.contains("contentDigest"), "{payload}");
+    // The fact carries no digest, so the mission keeps the one it had. The
+    // turn is in the supervisor receipt of the fact.
+    let fact: Value = serde_json::from_str(&payload).unwrap();
+    assert!(fact["body"]["contentDigest"].is_null(), "{fact}");
+    assert_eq!(
+        content_digest(&db),
+        digest_before_recovery,
+        "recovery replaced the content digest"
+    );
+    assert_eq!(
+        status["missions"][0]["contentDigest"], digest_before_recovery,
+        "{status}"
+    );
+    let turn: Value = serde_json::from_str(&turn.expect("the turn evidence")).unwrap();
+    assert!(
+        turn["unsettledTurn"]
+            .as_str()
+            .is_some_and(|turn| !turn.is_empty()),
+        "{turn}"
+    );
+    let revision = status["missions"][0]["revision"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+    let (code, cancelled, error) = run_fixture(
+        &[
+            "mission",
+            "command",
+            "--runtime",
+            "confined-pi",
+            "--db",
+            db_arg,
+            "--mission",
+            mission,
+            "--kind",
+            "cancel",
+            "--expected-revision",
+            &revision,
+        ],
+        Some("process-hold"),
+    );
+    assert_eq!(code, 0, "{error}");
+    assert_eq!(cancelled["mission"]["phase"], "cancelled", "{cancelled}");
+    let export =
+        switchyard_core::Host::export_document(Path::new(db_arg), mission, "s2-2").unwrap();
+    let receipt = export["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|command| command["kind"] == "confirm_cancelled")
+        .expect("confirm_cancelled")["receipt"]
+        .clone();
+    assert_eq!(receipt["proven"], true, "{receipt}");
 }

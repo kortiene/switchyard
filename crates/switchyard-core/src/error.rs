@@ -88,6 +88,21 @@ pub enum Error {
     #[error("plan revision limit reached ({count}/{max}); a higher cap needs a successor attempt")]
     PlanRevisionLimitReached { count: u32, max: u32 },
 
+    /// A frozen runtime budget is exhausted. The mission is in `needs_attention`
+    /// after the first observation. The freeze is not rewritten, and this is
+    /// not a verification edge. Way out: `cancel`, then `confirm_cancelled`,
+    /// then a successor with new limits.
+    #[error("runtime budget exhausted; cancel, then confirm_cancelled, then a successor")]
+    RuntimeBudgetExhausted,
+
+    /// A stored repair was dispatched after this bridge generation had already
+    /// settled. The command stays pending. It is not superseded.
+    /// Way out: run mission recover, or cancel then confirm_cancelled.
+    #[error(
+        "repair after settle was not sent; the command stays pending; run mission recover, or cancel then confirm_cancelled"
+    )]
+    RepairAfterSettle,
+
     /// `mission successor` on a source that is not published, rejected, or cancelled.
     #[error("successor requires a terminal source; cancel, then confirm_cancelled")]
     SuccessorSourceNotTerminal,
@@ -166,6 +181,11 @@ pub enum Error {
     #[error("admission rejected: {category}")]
     AdmissionRejected { category: String },
 
+    /// Pi protocol category `busy`. The conversation still has `pi.live.run`.
+    /// Retryable for a live generation. A dead generation becomes `unsettled_turn`.
+    #[error("bridge: busy")]
+    BridgeBusy,
+
     #[error("guard failed: {detail}")]
     GuardFailed { detail: String },
 
@@ -217,6 +237,8 @@ impl Error {
             Self::PlanSourceNotOperator => "plan_source_not_operator",
             Self::StalePlanDigest => "stale_plan_digest",
             Self::PlanRevisionLimitReached { .. } => "plan_revision_limit_reached",
+            Self::RuntimeBudgetExhausted => "runtime_budget_exhausted",
+            Self::RepairAfterSettle => "repair_after_settle",
             Self::SuccessorSourceNotTerminal => "successor_source_not_terminal",
             Self::SuccessorExists { .. } => "successor_exists",
             Self::SourceChangedDuringCreate => "source_changed_during_create",
@@ -232,6 +254,7 @@ impl Error {
             Self::ModelEndpointNotAllowed { .. } => "model_endpoint_not_allowed",
             Self::ModelAddressNotAllowed => "model_address_not_allowed",
             Self::AdmissionRejected { .. } => "admission_rejected",
+            Self::BridgeBusy => "busy",
             Self::GuardFailed { .. } => "guard_failed",
             Self::UnknownNotification { .. } => "unknown_notification",
             Self::NotFound => "not_found",
@@ -307,6 +330,21 @@ impl Error {
         }
     }
 
+    /// True for the two returns an operator stop itself produces: a bridge
+    /// call that returned at once because Ctrl-C was pressed, and the
+    /// refusal to open a bridge after it. Neither says anything about the
+    /// bridge or about what Pi holds. Any other error is a real one, also
+    /// when it is returned while the stop is pending.
+    pub fn is_operator_stop(&self) -> bool {
+        match self {
+            Self::GuardFailed { detail } => {
+                detail == OPERATOR_STOP_CALL || detail == OPERATOR_STOP_NO_OPEN
+            }
+            Self::WithContext { source, .. } => source.is_operator_stop(),
+            _ => false,
+        }
+    }
+
     /// Storage and IO failures can be retried. Semantic rejections cannot.
     pub fn is_transient(&self) -> bool {
         if let Self::WithContext { source, .. } = self {
@@ -331,3 +369,55 @@ impl Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Guard detail of a bridge call that returned because Ctrl-C was pressed.
+/// [`Error::is_operator_stop`] reads it.
+pub(crate) const OPERATOR_STOP_CALL: &str = "operator stop";
+
+/// Guard detail of the refusal to open a bridge after Ctrl-C.
+/// [`Error::is_operator_stop`] reads it.
+pub(crate) const OPERATOR_STOP_NO_OPEN: &str =
+    "operator stop was requested; the confined bridge was not opened";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Ctrl-C guards read the error, not the stop flag. Only the two
+    /// returns the stop itself produces are excused, and what the CLI
+    /// prints for them is unchanged.
+    #[test]
+    fn only_the_returns_an_operator_stop_produces_are_an_operator_stop() {
+        let call = Error::guard(OPERATOR_STOP_CALL);
+        assert!(call.is_operator_stop());
+        assert_eq!(call.category(), "guard_failed");
+        assert_eq!(call.to_string(), "guard failed: operator stop");
+        let no_open = Error::guard(OPERATOR_STOP_NO_OPEN);
+        assert!(no_open.is_operator_stop());
+        assert_eq!(no_open.category(), "guard_failed");
+        assert!(
+            Error::guard(OPERATOR_STOP_CALL)
+                .with_context("the cleanup failed as well")
+                .is_operator_stop()
+        );
+        for real in [
+            Error::guard("Host/Pi receipt disagreement"),
+            Error::guard("acknowledged confined command is missing"),
+            Error::guard(
+                "Host/Pi receipt disagreement: Pi holds a record of a stop the host proved without delivering it",
+            ),
+            Error::guard("oversized host frame"),
+            Error::guard("bridge interrupted or deadline exceeded"),
+            Error::guard("operator stop, and then something else"),
+            Error::storage("database is locked"),
+            Error::BridgeBusy,
+        ] {
+            assert!(!real.is_operator_stop(), "{real}");
+            assert!(
+                !real
+                    .with_context("found while a stop was pending")
+                    .is_operator_stop()
+            );
+        }
+    }
+}

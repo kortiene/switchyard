@@ -61,6 +61,9 @@ pub struct NewCommand {
     pub actor: String,
     pub rationale: String,
     pub decision_digest: Option<String>,
+    /// A supervisor proof stored with the command, in the transaction that
+    /// commits its transition. Cancel's cgroup proof is this receipt.
+    pub supervisor_receipt: Option<String>,
 }
 
 #[cfg(test)]
@@ -121,6 +124,9 @@ pub struct CreatedMission {
     pub expected_source: Option<ExpectedSource>,
     /// `operator` is stored on the policy in this insert. `runtime` omits the key.
     pub plan_source: PlanSource,
+    /// Endpoint missions freeze `modelHarness` with retries off.
+    /// `restartLimit` is not set. No-endpoint missions omit the object.
+    pub model_endpoint: bool,
 }
 
 /// Source row a successor must still match when its insert transaction starts.
@@ -588,13 +594,22 @@ impl Store {
         }
         let now = now_ms();
         let mut policy_value = json!({
-            "maxRepairs": created.max_repairs,
+            "attemptWallSeconds": crate::budget::ATTEMPT_WALL_SECONDS,
+            "bridgeCpuSeconds": crate::budget::BRIDGE_CPU_SECONDS,
+            "bridgeWallSeconds": crate::budget::BRIDGE_WALL_SECONDS,
+            "credentials": "none",
+            "maxModelRequests": crate::budget::MAX_MODEL_REQUESTS,
             "maxPlanRevisions": created.max_plan_revisions,
-            "planningTools": "read-only",
-            "credentials": "none"
+            "maxRepairs": created.max_repairs,
+            "maxRequestBytes": crate::budget::MAX_REQUEST_BYTES,
+            "maxResponseBytes": crate::budget::MAX_RESPONSE_BYTES,
+            "planningTools": "read-only"
         });
         if created.plan_source == PlanSource::Operator {
             policy_value["planSource"] = json!("operator");
+        }
+        if created.model_endpoint {
+            policy_value["modelHarness"] = crate::freeze::model_harness_off();
         }
         let policy_json = canonicalize(&policy_value)?;
         let policy_hash = payload_hash(&policy_value)?;
@@ -1844,7 +1859,7 @@ fn insert_command(tx: &Transaction<'_>, command: &NewCommand) -> Result<()> {
          ) VALUES (
             ?1, ?2, ?3,
             (SELECT COALESCE(MAX(seq), 0) + 1 FROM commands),
-            ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, ?12
+            ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?13, ?12, ?12
          )",
         params![
             command.id,
@@ -1858,7 +1873,8 @@ fn insert_command(tx: &Transaction<'_>, command: &NewCommand) -> Result<()> {
             command.state.as_str(),
             command.request_id,
             command.origin.as_str(),
-            now
+            now,
+            command.supervisor_receipt
         ],
     )
     .map_err(Error::storage)?;
@@ -2693,6 +2709,7 @@ mod tests {
                     actor: "operator".into(),
                     rationale: "pause".into(),
                     decision_digest: None,
+                    supervisor_receipt: None,
                 },
                 None,
                 None,
@@ -2704,6 +2721,26 @@ mod tests {
         assert_eq!(mission.revision, 1);
         assert_eq!(mission.attempt.frozen_inputs_json.as_deref(), Some(stored));
         assert!(store.list_commands("m-1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn create_with_a_model_endpoint_stores_model_harness() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("mission.sqlite");
+        let mut store = Store::open_writer(&db).unwrap();
+        store.migrate().unwrap();
+        let mut created = sample_mission();
+        created.model_endpoint = true;
+        store.create_mission(created).unwrap();
+        let policy: String = store
+            .conn
+            .query_row("SELECT policy_json FROM attempts", [], |row| row.get(0))
+            .unwrap();
+        let policy: serde_json::Value = serde_json::from_str(&policy).unwrap();
+        assert_eq!(policy["modelHarness"]["retryEnabled"], false);
+        assert_eq!(policy["modelHarness"]["retryMaxRetries"], 0);
+        assert_eq!(policy["modelHarness"]["streamMaxRetries"], 0);
+        assert!(policy["modelHarness"].get("restartLimit").is_none());
     }
 
     fn sample_mission() -> CreatedMission {
@@ -2738,6 +2775,7 @@ mod tests {
             decision_rationale: None,
             expected_source: None,
             plan_source: PlanSource::Runtime,
+            model_endpoint: false,
         }
     }
 }
