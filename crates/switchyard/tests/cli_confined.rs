@@ -737,6 +737,78 @@ fn product_mission(stub: &ModelStub) -> ProductMission {
     }
 }
 
+/// An endpoint mission that the runtime plans, created by one invocation and
+/// started by the next. The second invocation dispatches once before it
+/// admits `start_planning`. That dispatch used to open the bridge while the
+/// mission was still a draft with no freeze, so its splice was granted no
+/// model connection, and the planning work admitted next was sent on that
+/// bridge. The bridge now opens after the freeze, with the frozen 40.
+#[test]
+fn start_planning_in_its_own_invocation_opens_the_bridge_against_the_freeze() {
+    for key in CONFINED_ENV {
+        require_env(key);
+    }
+    let stub = ModelStub::start(BriefReply::Close);
+    let endpoint = stub.endpoint.as_str();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let db = tmp.path().join("mission.sqlite");
+    init_repo(&repo);
+    let db_arg = db.to_str().unwrap();
+    let (code, created, error) = run(&[
+        "mission",
+        "create",
+        "--runtime",
+        "confined-pi",
+        "--model-endpoint",
+        endpoint,
+        "--db",
+        db_arg,
+        "--repo",
+        repo.to_str().unwrap(),
+        "--issue",
+        "218",
+        "--objective",
+        "runtime planning",
+        "--acceptance",
+        "the planning bridge has the frozen allowance",
+    ]);
+    assert_eq!(code, 0, "{error}");
+    assert_eq!(created["mission"]["phase"], "draft", "{created}");
+    let mission = created["mission"]["missionId"].as_str().unwrap();
+    let revision = created["mission"]["revision"].as_u64().unwrap().to_string();
+    let (code, planned, error) = run(&[
+        "mission",
+        "command",
+        "--runtime",
+        "confined-pi",
+        "--model-endpoint",
+        endpoint,
+        "--db",
+        db_arg,
+        "--mission",
+        mission,
+        "--kind",
+        "start_planning",
+        "--expected-revision",
+        &revision,
+        "--payload",
+        "{}",
+    ]);
+    assert_eq!(code, 0, "{error}");
+    assert_eq!(planned["dispatched"], true, "{planned}");
+    assert_eq!(planned["mission"]["phase"], "planning", "{planned}");
+    assert_eq!(
+        planned["mission"]["piHost"]["lifecycle"]["modelEgressHistory"],
+        json!({
+            "accepted": 0, "unknown": false, "refused": false,
+            "splice": true, "allowance": 40,
+        }),
+        "the planning bridge was not opened against the freeze: {planned}"
+    );
+    stub.finish();
+}
+
 /// In-process confined host on the `product` fixture, so a test can time a
 /// cancel while the stub in the same process holds the model response.
 fn product_host(db: &Path, endpoint: &str) -> switchyard_core::Host {
@@ -1441,6 +1513,115 @@ fn cli_sigint_while_an_inspect_is_outstanding_cancels_with_cgroup_proof() {
         .clone();
     assert_eq!(receipt["proven"], true, "{receipt}");
     assert!(receipt["cgroup"].is_object(), "{receipt}");
+}
+
+/// `mission command --kind request_verification --persist-only`. The flag
+/// skips both dispatches, and the admission still settles: it opens the
+/// bridge and stops it under proof. Ctrl-C used to keep its default
+/// disposition for this combination, so a SIGINT during the settle ended the
+/// process with the bridge up. It is handled now: verification is not
+/// admitted, cancel is delivered under the cgroup proof, and the exit is 2.
+#[test]
+fn cli_sigint_during_a_persist_only_request_verification_cancels_with_cgroup_proof() {
+    for key in CONFINED_ENV {
+        require_env(key);
+    }
+    let stub = ModelStub::start(BriefReply::Close);
+    let product = product_mission(&stub);
+    let db_arg = product.db.to_str().unwrap();
+    let command = |kind: &'static str, revision: String, payload: String| {
+        let mut command = Command::new(bin());
+        command
+            .args(["mission", "command", "--runtime", "confined-pi"])
+            .args(["--model-endpoint", stub.endpoint.as_str(), "--db", db_arg])
+            .args(["--mission", product.mission.as_str(), "--kind", kind])
+            .args(["--expected-revision", revision.as_str()])
+            .args(["--payload", payload.as_str(), "--persist-only"])
+            .env_remove("SWITCHYARD_MODEL_ENDPOINT")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    };
+    let phase_and_revision = || {
+        let (code, status, error) = run(&[
+            "mission",
+            "status",
+            "--db",
+            db_arg,
+            "--mission",
+            &product.mission,
+        ]);
+        assert_eq!(code, 0, "{error}");
+        let mission = &status["missions"][0];
+        (
+            mission["phase"].as_str().unwrap().to_string(),
+            mission["revision"].as_u64().unwrap().to_string(),
+        )
+    };
+    // Admitted and never sent, so the mission is implementing with no host.
+    let approved = command(
+        "approve_plan",
+        phase_and_revision().1,
+        json!({"planDigest": product.digest}).to_string(),
+    )
+    .output()
+    .unwrap();
+    assert!(
+        approved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&approved.stderr)
+    );
+    let (phase, revision) = phase_and_revision();
+    assert_eq!(phase, "implementing");
+    let before = bridge_row(&product.db).map(|row| row.1);
+    let child = command(
+        "request_verification",
+        revision,
+        json!({"quiescent": false}).to_string(),
+    )
+    .spawn()
+    .unwrap();
+    // The settle has opened its bridge once the host row names a new leaf.
+    // The handler has to be armed before that.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while bridge_row(&product.db).map(|row| row.1) == before {
+        assert!(
+            Instant::now() < deadline,
+            "the settle did not open a bridge"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let status = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let output = child.wait_with_output().unwrap();
+    let error = serde_json::from_slice::<Value>(&output.stderr).unwrap_or(Value::Null);
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "SIGINT was not handled: stderr {error} stdout {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let message = error["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("operator stop"), "{error}");
+    assert_eq!(phase_and_revision().0, "cancelled");
+    let export =
+        switchyard_core::Host::export_document(&product.db, &product.mission, "s2-2").unwrap();
+    let commands = export["commands"].as_array().unwrap();
+    assert!(
+        commands
+            .iter()
+            .all(|command| command["kind"] != "request_verification"),
+        "{export}"
+    );
+    let receipt = &commands
+        .iter()
+        .find(|command| command["kind"] == "confirm_cancelled")
+        .expect("confirm_cancelled")["receipt"];
+    assert_eq!(receipt["proven"], true, "{receipt}");
+    stub.finish();
 }
 
 /// SIGKILL while a turn is still open. The next open must record

@@ -47,6 +47,7 @@ extern "C" fn on_operator_stop(_: libc::c_int) {
     )
 ))]
 fn arm_operator_stop() {
+    STOP_ARMED.store(true, std::sync::atomic::Ordering::SeqCst);
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = on_operator_stop as *const () as usize;
@@ -54,6 +55,38 @@ fn arm_operator_stop() {
         libc::sigemptyset(&mut action.sa_mask);
         libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
         libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
+    }
+}
+
+/// This process installed the stop handler at some point.
+#[cfg(any(
+    test,
+    all(
+        feature = "pi-contract",
+        feature = "linux-execution",
+        target_os = "linux"
+    )
+))]
+static STOP_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Give Ctrl-C and SIGTERM back their default disposition, when this process
+/// armed them. A stop that arrives afterwards ends the process. With the
+/// handler still installed it would be caught with nothing left to act on it.
+#[cfg(any(
+    test,
+    all(
+        feature = "pi-contract",
+        feature = "linux-execution",
+        target_os = "linux"
+    )
+))]
+fn disarm_operator_stop() {
+    if !STOP_ARMED.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_DFL);
+        libc::signal(libc::SIGTERM, libc::SIG_DFL);
     }
 }
 
@@ -127,9 +160,18 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(value) => {
             println!("{value}");
-            // A stop that arrived after the last check was caught by the
-            // handler and nothing acted on it. The result above stands, and
-            // the exit says that no cancel was admitted for that stop.
+            // The handler is still installed here. The default disposition
+            // is restored before the last check, so a stop that arrives
+            // after that check ends the process and is not swallowed.
+            #[cfg(all(
+                feature = "pi-contract",
+                feature = "linux-execution",
+                target_os = "linux"
+            ))]
+            disarm_operator_stop();
+            // A stop that arrived after the last check in `run` was caught by
+            // the handler and nothing acted on it. The result above stands,
+            // and the exit says that no cancel was admitted for that stop.
             if operator_stop_unhandled() {
                 let body = json!({
                     "ok": false,
@@ -442,16 +484,23 @@ fn run(cli: Cli) -> switchyard_core::Result<Value> {
                 // after it. Ctrl-C is armed before the first of them. With
                 // the default disposition it would end the process with the
                 // bridge up and its connection count unwritten.
-                if !persist_only {
+                // `--persist-only` skips both dispatches and not the settle.
+                let settles = matches!(body, CommandBody::RequestVerification { .. });
+                if !persist_only || settles {
                     arm_for_confined(runtime);
                 }
-                if !persist_only && !is_stop && workspace_error.is_none() {
-                    let reconciled = host.dispatch_reconciled(&mission);
-                    if operator_stop_unhandled() {
-                        return Err(stopped_before_admission(&mut host, &mission));
-                    }
-                    reconciled?;
+                let reconciled = if !persist_only && !is_stop && workspace_error.is_none() {
+                    host.dispatch_reconciled(&mission).map(|_| ())
+                } else {
+                    Ok(())
+                };
+                // Read on every path, also the ones with no dispatch before
+                // the admission: a stop that arrived since arming refuses the
+                // command instead of applying it and then cancelling.
+                if operator_stop_unhandled() {
+                    return Err(stopped_before_admission(&mut host, &mission));
                 }
+                reconciled?;
                 let current = host.snapshot(&mission)?;
                 let admitted = match host.admit(AdmitRequest {
                     command_id,
@@ -1278,11 +1327,10 @@ fn settle_confined(
         target_os = "linux"
     ))]
     {
-        // A stop already requested restored the default disposition. Arming
-        // again would catch the next Ctrl-C instead of ending the process.
-        if !operator_stop_unhandled() {
-            arm_operator_stop();
-        }
+        // Both callers armed Ctrl-C before the dispatch that precedes this
+        // wait. It is not armed again here: a stop that arrived in between
+        // restored the default disposition, and arming after it would catch
+        // the next Ctrl-C instead of letting it end the process.
         let budgets = host.frozen_budgets(mission).ok().flatten();
         let s3_acceptance = host.s3_acceptance_replay(mission);
         wait_for_outcome(
@@ -1659,12 +1707,19 @@ mod operator_stop_tests {
             "the first Ctrl-C restores the default disposition"
         );
         switchyard_core::clear_operator_stop();
+        // The handler is installed again and no signal arrives. `main`
+        // restores the default disposition before its last stop check.
+        arm_operator_stop();
         unsafe {
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = libc::SIG_DFL;
-            libc::sigemptyset(&mut action.sa_mask);
-            libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
-            libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
+            libc::sigaction(libc::SIGINT, std::ptr::null(), &mut current);
+        }
+        assert_ne!(current.sa_sigaction, libc::SIG_DFL);
+        super::disarm_operator_stop();
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            unsafe {
+                libc::sigaction(signal, std::ptr::null(), &mut current);
+            }
+            assert_eq!(current.sa_sigaction, libc::SIG_DFL, "{signal}");
         }
     }
 }
