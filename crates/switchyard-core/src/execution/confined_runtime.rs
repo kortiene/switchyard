@@ -23,11 +23,22 @@ pub(crate) struct ConfinedRuntime {
     /// dropped before that request is sent. Not persisted: the next generation
     /// asks its own bridge.
     absent_work: BTreeSet<(String, String)>,
-    /// Request ids of stops this process admitted on Ctrl-C and has not tried
-    /// to send. The row did not exist before this process wrote it, so no
-    /// other process can have sent it either. An entry is dropped before an
-    /// abort for that request is sent. Not persisted.
+    /// Request ids of stops that Pi cannot hold a record of. Two ways in.
+    /// This process admitted the stop and has not tried to send it: the row
+    /// did not exist before, so no other process can have sent it either. Or
+    /// a live bridge was asked about the stop in this owner generation and
+    /// had no record of it. An entry is dropped before an abort for that
+    /// request is sent. Not persisted: the next generation asks its own
+    /// bridge.
     unsent_stops: BTreeSet<String>,
+    /// Requests, as `(session id, request id)`, that this process started to
+    /// send. Pi may hold such a request even when the call failed or was
+    /// abandoned, and may still be working on it. Never dropped.
+    sent: BTreeSet<(String, String)>,
+    /// The confinement probe asks for Ctrl-C to arrive while the next bridge
+    /// is opening. Taken by that open.
+    #[cfg(feature = "test-fixtures")]
+    interrupt_next_open: bool,
 }
 
 impl ConfinedRuntime {
@@ -57,6 +68,9 @@ impl ConfinedRuntime {
             released: BTreeSet::new(),
             absent_work: BTreeSet::new(),
             unsent_stops: BTreeSet::new(),
+            sent: BTreeSet::new(),
+            #[cfg(feature = "test-fixtures")]
+            interrupt_next_open: false,
         })
     }
 
@@ -93,7 +107,8 @@ impl ConfinedRuntime {
         self.released.insert(session_id.to_string());
     }
 
-    /// Ctrl-C admitted this stop in this process and nothing was sent for it.
+    /// Pi cannot hold a record of this stop: this process admitted it and
+    /// has sent nothing for it, or a live bridge was just asked and had none.
     pub(crate) fn note_stop_unsent(&mut self, request_id: &str) {
         self.unsent_stops.insert(request_id.to_string());
     }
@@ -104,10 +119,33 @@ impl ConfinedRuntime {
         self.unsent_stops.remove(request_id);
     }
 
-    /// This process admitted the stop on Ctrl-C and has sent nothing for it,
-    /// so Pi cannot hold a record of it.
+    /// Pi cannot hold a record of this stop. See [`Self::note_stop_unsent`].
+    /// Only such a stop may be acknowledged with the host marker.
     pub(crate) fn stop_never_sent(&self, request_id: &str) -> bool {
         self.unsent_stops.contains(request_id)
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn interrupt_next_open(&mut self) {
+        self.interrupt_next_open = true;
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn take_interrupt_next_open(&mut self) -> bool {
+        std::mem::take(&mut self.interrupt_next_open)
+    }
+
+    /// A send of this request is about to start on this session.
+    pub(crate) fn note_send_began(&mut self, session_id: &str, request_id: &str) {
+        self.sent
+            .insert((session_id.to_string(), request_id.to_string()));
+    }
+
+    /// This process started to send this request on this session. Pi may
+    /// still be working on it, so "no record yet" is not "never will have".
+    pub(crate) fn send_began(&self, session_id: &str, request_id: &str) -> bool {
+        self.sent
+            .contains(&(session_id.to_string(), request_id.to_string()))
     }
 
     /// Pi was asked while the bridge was live and has no record of this request.
@@ -191,6 +229,38 @@ mod tests {
         assert!(runtime.stop_never_sent("attempt:cancel"));
         runtime.forget_stop_unsent("attempt:cancel");
         assert!(!runtime.stop_never_sent("attempt:cancel"));
+        // A live bridge that had no record of a stop puts it back.
+        runtime.note_stop_unsent("attempt:pause");
+        assert!(runtime.stop_never_sent("attempt:pause"));
+    }
+
+    /// A request this process started to send stays "sent" for the rest of
+    /// the owner generation, on that session only.
+    #[test]
+    fn confined_pi_a_send_that_began_is_remembered_for_the_generation() {
+        let path = || PathBuf::from("/uninstalled-conformance-fixture");
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = super::super::confined_pi::fixture_runtime(tmp.path(), "inert");
+        let config = ConfinedPiConfig {
+            root: path(),
+            cgroup_root: path(),
+            runtime,
+            node: path(),
+            bubblewrap: path(),
+            launcher: path(),
+            policy: path(),
+            model_endpoint: None,
+        };
+        let mut runtime = ConfinedRuntime::new(config, "product").unwrap();
+        assert!(!runtime.send_began("session", "attempt:continue"));
+        runtime.note_send_began("session", "attempt:continue");
+        assert!(runtime.send_began("session", "attempt:continue"));
+        assert!(!runtime.send_began("other-session", "attempt:continue"));
+        assert!(!runtime.send_began("session", "attempt:steer"));
+        // Being observed absent later does not undo the send.
+        runtime.note_work_absent("session", "attempt:continue");
+        runtime.forget_work_absent("session", "attempt:continue");
+        assert!(runtime.send_began("session", "attempt:continue"));
     }
 
     #[test]

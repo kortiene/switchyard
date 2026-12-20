@@ -11,6 +11,17 @@ use super::*;
 use crate::budget::{BudgetUsage, FrozenBudgets};
 use crate::domain::AttentionReason;
 
+/// Limits one bridge open reads from the freeze. `None` is "not granted".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OpenBudgets {
+    /// Frozen generation wall. Absent keeps the conformance watchdog.
+    pub bridge_wall: Option<std::time::Duration>,
+    /// Frozen model-request cap. Absent is allowance 0.
+    pub max_model_requests: Option<u64>,
+    /// The mission sends no work in the phase this open happens in.
+    pub no_work: bool,
+}
+
 impl Host {
     pub fn frozen_budgets(&self, mission_id: &str) -> Result<Option<FrozenBudgets>> {
         let mission = self.store.load_mission(mission_id)?;
@@ -23,6 +34,58 @@ impl Host {
                 Ok(Some(FrozenBudgets::parse(&value)))
             }
         }
+    }
+
+    /// What one bridge open may take from the freeze.
+    ///
+    /// The stored freeze is compared with the attempt's own inputs before any
+    /// number is read from it. A freeze that drifted grants nothing: no
+    /// frozen wall and no model connections. The first open that sees the
+    /// drift records `detect_uncertainty` / `frozen_input_drift`, as
+    /// admission does. The bridge may still open, so cancel stays available.
+    ///
+    /// A mission that is cancelling or pausing does not parse budgets. A
+    /// mission that sends no work ([`crate::budget::opens_without_work`])
+    /// gets no model connections.
+    #[cfg_attr(
+        not(any(
+            test,
+            all(
+                feature = "pi-contract",
+                feature = "linux-execution",
+                target_os = "linux"
+            )
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn open_budgets(&mut self, mission_id: &str) -> Result<OpenBudgets> {
+        let mission = self.store.load_mission(mission_id)?;
+        let no_work = crate::budget::opens_without_work(mission.phase);
+        let nothing = OpenBudgets {
+            bridge_wall: None,
+            max_model_requests: None,
+            no_work,
+        };
+        if matches!(mission.phase, Phase::Cancelling | Phase::Pausing) {
+            return Ok(nothing);
+        }
+        // A freeze that cannot be recomputed is not known to be intact.
+        if self.frozen_input_drifted(&mission).unwrap_or(true) {
+            if !no_work && mission.phase != Phase::NeedsAttention {
+                self.record_frozen_input_drift(&mission)?;
+            }
+            return Ok(nothing);
+        }
+        let budgets = self.frozen_budgets(mission_id).ok().flatten();
+        Ok(OpenBudgets {
+            bridge_wall: budgets.as_ref().and_then(|budgets| budgets.bridge_wall),
+            max_model_requests: if no_work {
+                None
+            } else {
+                budgets.and_then(|budgets| budgets.max_model_requests)
+            },
+            no_work,
+        })
     }
 
     /// `detect_uncertainty` with `runtime_budget_exhausted`, then
@@ -73,8 +136,17 @@ impl Host {
         }
     }
 
+    /// The clock of one attempt. A host can hold several attempts, and a
+    /// charge or a stop on one must not move another's clock.
+    pub(crate) fn attempt_clock(&mut self, attempt_id: &str) -> &mut crate::budget::AttemptClock {
+        self.attempt_clocks
+            .entry(attempt_id.to_string())
+            .or_default()
+    }
+
     pub fn enforce_attempt_wall(&mut self, mission_id: &str) -> Result<()> {
-        let (bridge, verifier) = self.attempt_clock.components();
+        let attempt_id = self.store.load_mission(mission_id)?.attempt.id;
+        let (bridge, verifier) = self.attempt_clock(&attempt_id).components();
         self.enforce_usage(
             mission_id,
             &BudgetUsage {
@@ -105,7 +177,9 @@ impl Host {
             return self.snapshot(mission_id);
         }
         if mission.phase != Phase::Cancelling {
-            let admitted = self.admit(AdmitRequest {
+            // `admit` notes a stop this process wrote and has not sent. The
+            // confined stop path may then prove it without asking Pi.
+            self.admit(AdmitRequest {
                 command_id: None,
                 mission_id: mission_id.to_string(),
                 attempt_id: Some(mission.attempt.id.clone()),
@@ -114,22 +188,6 @@ impl Host {
                 origin: CommandOrigin::Operator,
                 body: CommandBody::Cancel,
             })?;
-            // This process wrote the row just now and has sent nothing for
-            // it. The confined stop path may then prove it without asking Pi.
-            #[cfg(all(
-                feature = "pi-contract",
-                feature = "linux-execution",
-                target_os = "linux"
-            ))]
-            if !admitted.idempotent {
-                self.note_operator_stop_unsent(&admitted.request_id);
-            }
-            #[cfg(not(all(
-                feature = "pi-contract",
-                feature = "linux-execution",
-                target_os = "linux"
-            )))]
-            let _ = admitted;
         }
         self.dispatch_stops(mission_id)?;
         self.snapshot(mission_id)
@@ -182,8 +240,9 @@ impl Host {
             .unwrap_or(Value::Null);
         // First call only. Later saves must not reload a stale total over
         // time this process has already charged.
-        self.attempt_clock.restore(&lifecycle);
-        self.attempt_clock.bridge_up();
+        let clock = self.attempt_clock(attempt_id);
+        clock.restore(&lifecycle);
+        clock.bridge_up();
         Ok(())
     }
 
@@ -192,8 +251,8 @@ impl Host {
         feature = "linux-execution",
         target_os = "linux"
     ))]
-    pub(crate) fn note_bridge_down(&mut self) {
-        self.attempt_clock.bridge_down();
+    pub(crate) fn note_bridge_down(&mut self, attempt_id: &str) {
+        self.attempt_clock(attempt_id).bridge_down();
     }
 
     #[cfg(all(
@@ -201,8 +260,8 @@ impl Host {
         feature = "linux-execution",
         target_os = "linux"
     ))]
-    pub(crate) fn stamp_attempt_clock(&mut self, lifecycle: &mut Value) {
-        let (bridge, verifier) = self.attempt_clock.components();
+    pub(crate) fn stamp_attempt_clock(&mut self, attempt_id: &str, lifecycle: &mut Value) {
+        let (bridge, verifier) = self.attempt_clock(attempt_id).components();
         let Some(object) = lifecycle.as_object_mut() else {
             return;
         };
@@ -217,24 +276,35 @@ impl Host {
     }
 
     #[cfg(test)]
-    pub(crate) fn begin_bridge_for_test(&mut self) {
-        self.attempt_clock.mark_restored();
-        self.attempt_clock.bridge_up();
+    fn clock_for_test(&mut self, mission_id: &str) -> &mut crate::budget::AttemptClock {
+        let attempt_id = self.store.load_mission(mission_id).unwrap().attempt.id;
+        self.attempt_clock(&attempt_id)
     }
 
     #[cfg(test)]
-    pub(crate) fn begin_verify_for_test(&mut self) {
-        self.attempt_clock.begin_verify();
+    pub(crate) fn begin_bridge_for_test(&mut self, mission_id: &str) {
+        let clock = self.clock_for_test(mission_id);
+        clock.mark_restored();
+        clock.bridge_up();
     }
 
     #[cfg(test)]
-    pub(crate) fn end_verify_for_test(&mut self) {
-        self.attempt_clock.end_verify();
+    pub(crate) fn begin_verify_for_test(&mut self, mission_id: &str) {
+        self.clock_for_test(mission_id).begin_verify();
     }
 
     #[cfg(test)]
-    pub(crate) fn advance_attempt_clock_for_test(&mut self, step: std::time::Duration) {
-        self.attempt_clock.advance_for_test(step);
+    pub(crate) fn end_verify_for_test(&mut self, mission_id: &str) {
+        self.clock_for_test(mission_id).end_verify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_attempt_clock_for_test(
+        &mut self,
+        mission_id: &str,
+        step: std::time::Duration,
+    ) {
+        self.clock_for_test(mission_id).advance_for_test(step);
     }
 }
 

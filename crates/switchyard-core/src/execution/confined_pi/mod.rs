@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -80,7 +80,8 @@ pub struct ConfinedPiSession {
     /// Host-side splice to the pinned model address. Absent when egress is denied.
     proxy: Option<egress::ModelProxy>,
     stopped: bool,
-    opened_at: Instant,
+    /// Runs from the open until `stop`.
+    generation: crate::budget::GenerationTimer,
     wall_exhausted: Arc<AtomicBool>,
     /// This bridge has a model splice that was opened with allowance 0
     /// because the mission was sending no work.
@@ -112,12 +113,14 @@ pub(crate) enum ModelEgress {
 }
 
 /// Construction site for the host splice. The splice counts connections and
-/// refuses past `allowance`. This function only chooses that number.
+/// refuses past `allowance`. This function only chooses that number and
+/// returns it with the splice, so the session record can say what was granted.
 ///
 /// A mission open gets the frozen per-mission cap minus every connection
 /// earlier generations recorded, saturating at 0. It gets 0 with no frozen
-/// budget, with an earlier count that is unknown, and when the open sends no
-/// work. Old ledgers keep cancel and get no model egress.
+/// budget, with an earlier count that is unknown, after an earlier refusal,
+/// and when the open sends no work. Old ledgers keep cancel and get no model
+/// egress.
 ///
 /// A conformance open has no ledger, and its fixtures need a connection in
 /// every generation. It keeps the one use of
@@ -126,20 +129,21 @@ fn start_model_proxy(
     endpoint: &egress::ModelEndpoint,
     limit: &ModelEgress,
     history: crate::budget::EgressHistory,
-) -> Result<egress::ModelProxy> {
-    match limit {
-        ModelEgress::Conformance => {
-            egress::ModelProxy::start(endpoint, egress::UNWIRED_CONNECTION_ALLOWANCE, "generation")
-        }
+) -> Result<(egress::ModelProxy, u32)> {
+    let (allowance, scope) = match limit {
+        ModelEgress::Conformance => (egress::UNWIRED_CONNECTION_ALLOWANCE, "generation"),
         ModelEgress::Mission {
             frozen_cap,
             no_work,
-        } => egress::ModelProxy::start(
-            endpoint,
+        } => (
             crate::budget::model_connection_allowance(*frozen_cap, history, *no_work),
             "mission",
         ),
-    }
+    };
+    Ok((
+        egress::ModelProxy::start(endpoint, allowance, scope)?,
+        allowance,
+    ))
 }
 
 impl ConfinedPiSession {
@@ -177,6 +181,67 @@ impl ConfinedPiSession {
         test_fixtures: bool,
         limits: OpenLimits,
     ) -> Result<Self> {
+        Self::open_keeping(
+            config,
+            binding,
+            fixture,
+            require_original,
+            expected_digest,
+            test_fixtures,
+            limits,
+        )
+        .map_err(|failure| failure.error)
+    }
+
+    /// [`Self::open_required`], except that a failure after the launch hands
+    /// the launched session back with the error.
+    ///
+    /// A generation is launched once: the next open of the same generation is
+    /// refused as stale. A caller that has to stop and prove this generation
+    /// after a failed open needs that session, because nothing else in the
+    /// process holds its leaf. Dropping it stops it under proof, as before.
+    pub(crate) fn open_keeping(
+        config: &ConfinedPiConfig,
+        binding: RuntimeBinding,
+        fixture: &str,
+        require_original: bool,
+        expected_digest: Option<&str>,
+        test_fixtures: bool,
+        limits: OpenLimits,
+    ) -> std::result::Result<Self, OpenFailure> {
+        let (mut session, require_existing) = Self::launch(
+            config,
+            binding,
+            fixture,
+            require_original,
+            expected_digest,
+            test_fixtures,
+            limits,
+        )
+        .map_err(|error| OpenFailure {
+            error,
+            launched: None,
+        })?;
+        match session.open_inert(require_existing) {
+            Ok(()) => Ok(session),
+            Err(error) => Err(OpenFailure {
+                error,
+                launched: Some(Box::new(session)),
+            }),
+        }
+    }
+
+    /// Recover the previous generation, write this one's record, and launch
+    /// its bridge. Nothing has been asked of the bridge yet.
+    fn launch(
+        config: &ConfinedPiConfig,
+        binding: RuntimeBinding,
+        fixture: &str,
+        require_original: bool,
+        expected_digest: Option<&str>,
+        test_fixtures: bool,
+        limits: OpenLimits,
+    ) -> Result<(Self, bool)> {
         validate_fixture(&binding, fixture, test_fixtures || cfg!(test))?;
         if fixture == "product" && config.model_endpoint.is_none() {
             return Err(Error::guard(
@@ -266,13 +331,13 @@ impl ConfinedPiSession {
         // Connections the earlier generations of this attempt recorded. Read
         // from the record this open is about to replace.
         let egress_history = crate::budget::EgressHistory::fold(previous.as_ref());
-        let proxy = match &config.model_endpoint {
-            Some(endpoint) => Some(start_model_proxy(
-                endpoint,
-                &limits.model_egress,
-                egress_history,
-            )?),
-            None => None,
+        let (proxy, granted) = match &config.model_endpoint {
+            Some(endpoint) => {
+                let (proxy, allowance) =
+                    start_model_proxy(endpoint, &limits.model_egress, egress_history)?;
+                (Some(proxy), Some(allowance))
+            }
+            None => (None, None),
         };
         let argv = policy::argv(
             config,
@@ -290,10 +355,11 @@ impl ConfinedPiSession {
                 limits.model_egress,
                 ModelEgress::Mission { no_work: true, .. }
             );
-        // The running total goes into the first write of the new record, so
-        // replacing the old record cannot drop it. `splice` marks that this
-        // generation owes a `modelEgress` count of its own.
-        record["modelEgressHistory"] = egress_history.record(proxy.is_some());
+        // The running total and any earlier refusal go into the first write
+        // of the new record, so replacing the old record cannot drop them.
+        // `splice` marks that this generation owes a `modelEgress` count of
+        // its own, and `allowance` is what its splice was granted.
+        record["modelEgressHistory"] = egress_history.record(granted);
         if let Some(proxy) = &proxy {
             // Host path of the model-proxy directory. `stop` drops the proxy
             // and removes this directory. The field stays on the lifecycle
@@ -355,7 +421,7 @@ impl ConfinedPiSession {
                 let _ = cgroup::rekill_and_prove(&watched, Duration::from_secs(5));
             }
         });
-        let mut session = Self {
+        let session = Self {
             bridge,
             control,
             record,
@@ -364,12 +430,17 @@ impl ConfinedPiSession {
             launch_supervisor: Some(launch_supervisor),
             proxy,
             stopped: false,
-            opened_at: Instant::now(),
+            generation: crate::budget::GenerationTimer::start(),
             wall_exhausted,
             splice_closed_to_work,
         };
-        session.bridge.hello()?;
-        let opened = session.bridge.call(
+        Ok((session, require_existing))
+    }
+
+    /// Handshake with the launched bridge and open the Pi session inert.
+    fn open_inert(&mut self, require_existing: bool) -> Result<()> {
+        self.bridge.hello()?;
+        let opened = self.bridge.call(
             "runtime.open",
             None,
             json!({"requireExisting":require_existing}),
@@ -378,20 +449,33 @@ impl ConfinedPiSession {
         if opened["opened"] != true || opened["scheduling"] != "paused" {
             return Err(Error::guard("confined bridge did not open inert"));
         }
-        session.record["phase"] = json!("opened");
-        session.record["requiresExisting"] = json!(true);
-        session.control.write("current.json", &session.record)?;
-        Ok(session)
+        self.record["phase"] = json!("opened");
+        self.record["requiresExisting"] = json!(true);
+        self.control.write("current.json", &self.record)?;
+        Ok(())
     }
 
     pub fn binding(&self) -> &RuntimeBinding {
         self.bridge.binding()
     }
 
-    /// Time since this generation was released. The frozen bridge wall is
-    /// measured from here, not from `mission verify`.
+    /// Time this generation's bridge has been up: from its release until
+    /// `stop`, and no longer after that. The frozen bridge wall is measured
+    /// on this, not from `mission verify`.
     pub fn generation_elapsed(&self) -> Duration {
-        self.opened_at.elapsed()
+        self.generation.elapsed()
+    }
+
+    /// `stop` has run on this session, proven or not. Its bridge is down and
+    /// its generation time no longer grows.
+    pub fn generation_stopped(&self) -> bool {
+        self.generation.stopped()
+    }
+
+    /// As if `step` of bridge time had passed.
+    #[cfg(feature = "test-fixtures")]
+    pub fn pass_time_for_test(&mut self, step: Duration) {
+        self.generation.pass_time_for_test(step);
     }
 
     pub fn wall_exhausted(&self) -> bool {
@@ -406,8 +490,9 @@ impl ConfinedPiSession {
         self.splice_closed_to_work
     }
 
-    /// The splice refused a connection at its allowance. Read from the live
-    /// splice, and from the recorded count once `stop` has taken it.
+    /// A splice of this attempt refused a connection at its allowance. Read
+    /// from the live splice, from the recorded count once `stop` has taken
+    /// it, and from the history an earlier generation's refusal is kept in.
     pub fn model_egress_exhausted(&self) -> bool {
         self.proxy
             .as_ref()
@@ -477,6 +562,7 @@ impl ConfinedPiSession {
             let _ = watchdog.join();
         }
         self.bridge.terminate();
+        self.generation.stop();
         if let Some(proxy) = self.proxy.take() {
             self.record["modelEgress"] = proxy.finish();
         }
@@ -520,6 +606,8 @@ impl ConfinedPiSession {
                 .map_err(|_| Error::guard("bridge watchdog failed"))?;
         }
         self.bridge.terminate();
+        // The bridge is down from here on, whatever the proof says.
+        self.generation.stop();
         // Drop the proxy only after the bridge is dead so an in-flight splice
         // is not the thing that decides termination. `finish` joins the
         // accept thread before reading the counts, so a connection still in
@@ -584,6 +672,14 @@ impl Drop for ConfinedPiSession {
     fn drop(&mut self) {
         let _ = self.stop();
     }
+}
+
+/// Why [`ConfinedPiSession::open_keeping`] failed.
+pub(crate) struct OpenFailure {
+    pub(crate) error: Error,
+    /// The session this open launched, when the failure came after the
+    /// launch. Its bridge is still up until the holder stops or drops it.
+    pub(crate) launched: Option<Box<ConfinedPiSession>>,
 }
 
 struct PendingLaunch {

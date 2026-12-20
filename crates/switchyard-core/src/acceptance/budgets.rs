@@ -44,8 +44,11 @@ fn attempt_wall_exhausts_without_a_provider_and_does_not_verify() {
     let digest = frozen.content_digest.clone();
     let revision = frozen.revision;
 
-    host.begin_bridge_for_test();
-    host.advance_attempt_clock_for_test(Duration::from_secs(ATTEMPT_WALL_SECONDS + 1));
+    host.begin_bridge_for_test(&created.mission_id);
+    host.advance_attempt_clock_for_test(
+        &created.mission_id,
+        Duration::from_secs(ATTEMPT_WALL_SECONDS + 1),
+    );
     let error = host.enforce_attempt_wall(&created.mission_id).unwrap_err();
     assert_eq!(error.category(), "runtime_budget_exhausted");
     let attention = host.snapshot(&created.mission_id).unwrap();
@@ -113,6 +116,255 @@ fn attempt_wall_exhausts_without_a_provider_and_does_not_verify() {
     assert_eq!(source.frozen_inputs_json, before);
 }
 
+fn budget_mission(
+    host: &mut crate::Host,
+    world: &super::fixtures::World,
+) -> crate::MissionSnapshot {
+    let created = host
+        .create_mission(CreateMission {
+            repo: world.repo.clone(),
+            issue_number: 218,
+            issue_title: "budgets".into(),
+            objective: "Freeze the runtime budgets".into(),
+            acceptance: "Caps exhaust without a provider".into(),
+            actor: "operator".into(),
+            max_repairs: DEFAULT_MAX_REPAIRS,
+            max_plan_revisions: DEFAULT_MAX_PLAN_REVISIONS,
+        })
+        .unwrap();
+    admit(host, &created.mission_id, CommandBody::StartPlanning);
+    host.snapshot(&created.mission_id).unwrap()
+}
+
+/// The numbers a bridge open reads come from the stored freeze. A stored
+/// freeze that no longer matches the attempt must not be read: changing only
+/// `maxModelRequests` from 40 to 80 used to hand the splice 80.
+#[test]
+fn a_drifted_freeze_grants_a_bridge_open_nothing_and_cancel_still_settles() {
+    let world = open_world();
+    let mut host = crate::Host::open(&world.db).unwrap();
+    let frozen = budget_mission(&mut host, &world);
+    let intact = host.open_budgets(&frozen.mission_id).unwrap();
+    assert_eq!(intact.max_model_requests, Some(40));
+    assert_eq!(intact.bridge_wall, Some(Duration::from_secs(1200)));
+    assert!(!intact.no_work);
+    assert_eq!(
+        host.snapshot(&frozen.mission_id).unwrap().revision,
+        frozen.revision,
+        "an intact freeze records nothing"
+    );
+
+    let stored = frozen.frozen_inputs_json.clone().unwrap();
+    let raised = stored.replace(r#""maxModelRequests":40"#, r#""maxModelRequests":80"#);
+    assert_ne!(raised, stored);
+    let raised = raised.replace(r#""bridgeWallSeconds":1200"#, r#""bridgeWallSeconds":9000"#);
+    rusqlite::Connection::open(&world.db)
+        .unwrap()
+        .execute(
+            "UPDATE attempts SET frozen_inputs_json = ?1 WHERE id = ?2",
+            rusqlite::params![raised, frozen.attempt_id],
+        )
+        .unwrap();
+    // The plain read still shows the stored number. That is what the open
+    // used to pass to the splice.
+    assert_eq!(
+        host.frozen_budgets(&frozen.mission_id)
+            .unwrap()
+            .unwrap()
+            .max_model_requests,
+        Some(80)
+    );
+    let drifted = host.open_budgets(&frozen.mission_id).unwrap();
+    assert_eq!(drifted.max_model_requests, None);
+    assert_eq!(drifted.bridge_wall, None);
+    assert_eq!(
+        crate::budget::model_connection_allowance(
+            drifted.max_model_requests,
+            crate::budget::EgressHistory::fold(None),
+            drifted.no_work,
+        ),
+        0
+    );
+    let attention = host.snapshot(&frozen.mission_id).unwrap();
+    assert_eq!(attention.phase, Phase::NeedsAttention);
+    assert_eq!(
+        attention.attention_reason.as_deref(),
+        Some("frozen_input_drift")
+    );
+    assert_eq!(
+        attention.frozen_inputs_json.as_deref(),
+        Some(raised.as_str())
+    );
+
+    // A second open grants nothing and writes nothing.
+    assert_eq!(host.open_budgets(&frozen.mission_id).unwrap(), drifted);
+    assert_eq!(
+        host.snapshot(&frozen.mission_id).unwrap().revision,
+        attention.revision
+    );
+
+    // Cancel is still the way out. The open that delivers it parses nothing.
+    admit(&mut host, &frozen.mission_id, CommandBody::Cancel);
+    let stopping = host.open_budgets(&frozen.mission_id).unwrap();
+    assert_eq!(
+        (
+            stopping.max_model_requests,
+            stopping.bridge_wall,
+            stopping.no_work
+        ),
+        (None, None, true)
+    );
+    deliver(&mut host, &frozen.mission_id);
+    admit(&mut host, &frozen.mission_id, CommandBody::ConfirmCancelled);
+    assert_eq!(
+        host.snapshot(&frozen.mission_id).unwrap().phase,
+        Phase::Cancelled
+    );
+}
+
+/// Recovery returns a mission to the phase it left. A frozen budget cannot
+/// be raised, so an exhausted attempt must not get back to work that way,
+/// on any adapter.
+#[test]
+fn explicit_recovery_does_not_leave_budget_exhaustion() {
+    let world = open_world();
+    let mut host = crate::Host::open(&world.db).unwrap();
+    let frozen = budget_mission(&mut host, &world);
+    host.begin_bridge_for_test(&frozen.mission_id);
+    host.advance_attempt_clock_for_test(
+        &frozen.mission_id,
+        Duration::from_secs(ATTEMPT_WALL_SECONDS + 1),
+    );
+    host.enforce_attempt_wall(&frozen.mission_id).unwrap_err();
+    let attention = host.snapshot(&frozen.mission_id).unwrap();
+    assert_eq!(attention.phase, Phase::NeedsAttention);
+    assert_eq!(attention.permitted_recovery_target, Some(Phase::Planning));
+    let error = host
+        .admit(crate::AdmitRequest {
+            command_id: None,
+            mission_id: frozen.mission_id.clone(),
+            attempt_id: Some(frozen.attempt_id.clone()),
+            expected_revision: attention.revision,
+            actor: "operator".into(),
+            origin: crate::CommandOrigin::Operator,
+            body: CommandBody::ExplicitRecovery {
+                expected_target: Phase::Planning,
+                ownership_proven: true,
+                effects: crate::domain::EffectProof::Reconciled,
+            },
+        })
+        .unwrap_err();
+    assert_eq!(error.category(), "runtime_budget_exhausted", "{error}");
+    let still = host.snapshot(&frozen.mission_id).unwrap();
+    assert_eq!(still.phase, Phase::NeedsAttention);
+    assert_eq!(still.revision, attention.revision);
+    admit(&mut host, &frozen.mission_id, CommandBody::Cancel);
+    assert_eq!(
+        host.snapshot(&frozen.mission_id).unwrap().phase,
+        Phase::Cancelling
+    );
+}
+
+/// SIGKILL recovery records `unsettled_turn` for the turn the dead generation
+/// left open. The Pi run id used to be passed as the fact's content digest,
+/// so the mission's content digest became `turn-7` or `unreadable`. The
+/// digest stays what it was, and the run id is in the supervisor receipt.
+#[cfg(all(
+    feature = "pi-contract",
+    feature = "linux-execution",
+    target_os = "linux"
+))]
+#[test]
+fn confined_pi_unsettled_turn_keeps_the_content_digest() {
+    for turn in ["turn-7", "unreadable"] {
+        let world = open_world();
+        let mut host = crate::Host::open(&world.db).unwrap();
+        let frozen = budget_mission(&mut host, &world);
+        let digest = frozen.content_digest.clone();
+        assert_ne!(digest, turn);
+        host.admit_unsettled_turn(&frozen.mission_id, turn).unwrap();
+        let attention = host.snapshot(&frozen.mission_id).unwrap();
+        assert_eq!(attention.phase, Phase::NeedsAttention);
+        assert_eq!(
+            attention.attention_reason.as_deref(),
+            Some("unsettled_turn")
+        );
+        assert_eq!(
+            attention.content_digest, digest,
+            "the turn evidence replaced the content digest"
+        );
+        let (payload, receipt): (String, Option<String>) = rusqlite::Connection::open(&world.db)
+            .unwrap()
+            .query_row(
+                "SELECT payload_canonical, runtime_receipt_json FROM commands
+                 WHERE kind = 'detect_uncertainty'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(
+            payload["body"],
+            serde_json::json!({"reason": "unsettled_turn", "contentDigest": null})
+        );
+        let receipt: serde_json::Value = serde_json::from_str(&receipt.unwrap()).unwrap();
+        assert_eq!(receipt, serde_json::json!({"unsettledTurn": turn}));
+        // A second report does not write.
+        host.admit_unsettled_turn(&frozen.mission_id, "other")
+            .unwrap();
+        assert_eq!(
+            host.snapshot(&frozen.mission_id).unwrap().revision,
+            attention.revision
+        );
+    }
+}
+
+/// One host can hold two attempts, one after the other: a mission that
+/// ended and the next mission, or a mission and its successor. Each attempt
+/// has its own wall. The host used to keep one clock, so the first attempt's
+/// charge was the second one's as well.
+#[test]
+fn attempt_wall_is_charged_per_attempt_in_one_host() {
+    let world = open_world();
+    let mut host = crate::Host::open(&world.db).unwrap();
+    let first = budget_mission(&mut host, &world);
+    host.begin_bridge_for_test(&first.mission_id);
+    host.advance_attempt_clock_for_test(
+        &first.mission_id,
+        Duration::from_secs(ATTEMPT_WALL_SECONDS + 1),
+    );
+    let error = host.enforce_attempt_wall(&first.mission_id).unwrap_err();
+    assert_eq!(error.category(), "runtime_budget_exhausted");
+    admit(&mut host, &first.mission_id, CommandBody::Cancel);
+    deliver(&mut host, &first.mission_id);
+    admit(&mut host, &first.mission_id, CommandBody::ConfirmCancelled);
+    assert_eq!(
+        host.snapshot(&first.mission_id).unwrap().phase,
+        Phase::Cancelled
+    );
+
+    // The same host, a new attempt. Its bridge is up and nothing was charged.
+    let second = budget_mission(&mut host, &world);
+    assert_ne!(second.attempt_id, first.attempt_id);
+    host.begin_bridge_for_test(&second.mission_id);
+    host.enforce_attempt_wall(&second.mission_id)
+        .expect("the second attempt has not used the first attempt's wall");
+    assert_eq!(
+        host.snapshot(&second.mission_id).unwrap().phase,
+        Phase::Planning
+    );
+    // One second short of its own wall is still inside it.
+    host.advance_attempt_clock_for_test(
+        &second.mission_id,
+        Duration::from_secs(ATTEMPT_WALL_SECONDS - 1),
+    );
+    host.enforce_attempt_wall(&second.mission_id)
+        .expect("the second attempt is charged only its own time");
+    host.advance_attempt_clock_for_test(&second.mission_id, Duration::from_secs(2));
+    let error = host.enforce_attempt_wall(&second.mission_id).unwrap_err();
+    assert_eq!(error.category(), "runtime_budget_exhausted");
+}
+
 #[test]
 fn attempt_wall_does_not_count_two_verifier_deadlines() {
     const {
@@ -133,18 +385,21 @@ fn attempt_wall_does_not_count_two_verifier_deadlines() {
         })
         .unwrap();
     admit(&mut host, &created.mission_id, CommandBody::StartPlanning);
-    host.begin_bridge_for_test();
-    host.advance_attempt_clock_for_test(Duration::from_secs(20 * 60));
-    host.begin_verify_for_test();
+    host.begin_bridge_for_test(&created.mission_id);
+    host.advance_attempt_clock_for_test(&created.mission_id, Duration::from_secs(20 * 60));
+    host.begin_verify_for_test(&created.mission_id);
     // Original verify plus the one repair verify. Each deadline is 1800s.
-    host.advance_attempt_clock_for_test(Duration::from_secs(1800 * 2));
-    host.end_verify_for_test();
+    host.advance_attempt_clock_for_test(&created.mission_id, Duration::from_secs(1800 * 2));
+    host.end_verify_for_test(&created.mission_id);
     host.enforce_attempt_wall(&created.mission_id).unwrap();
     let running = host.snapshot(&created.mission_id).unwrap();
     assert_eq!(running.phase, Phase::Planning);
     assert!(running.attention_reason.is_none());
 
-    host.advance_attempt_clock_for_test(Duration::from_secs(ATTEMPT_WALL_SECONDS - 20 * 60 + 1));
+    host.advance_attempt_clock_for_test(
+        &created.mission_id,
+        Duration::from_secs(ATTEMPT_WALL_SECONDS - 20 * 60 + 1),
+    );
     let error = host.enforce_attempt_wall(&created.mission_id).unwrap_err();
     assert_eq!(error.category(), "runtime_budget_exhausted");
     let attention = host.snapshot(&created.mission_id).unwrap();

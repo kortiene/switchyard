@@ -182,6 +182,29 @@ fn idle(host: &mut Host, mission: &str) {
     assert_eq!(host.snapshot(mission).unwrap().phase, Phase::Implementing);
 }
 
+/// `modelEgressHistory` of a generation that has a splice: what earlier
+/// generations accepted, whether one of them refused a connection, and the
+/// allowance this generation's splice was granted.
+fn history(accepted: u64, refused: bool, allowance: u64) -> Value {
+    json!({
+        "accepted": accepted, "unknown": false, "refused": refused,
+        "splice": true, "allowance": allowance,
+    })
+}
+
+/// The last `continue` the ledger holds: state, request id, receipt.
+fn latest_continue(world: &World) -> (String, String, Option<String>) {
+    rusqlite::Connection::open(world.db())
+        .unwrap()
+        .query_row(
+            "SELECT state, request_id, runtime_receipt_json FROM commands
+             WHERE kind='continue' ORDER BY seq DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+}
+
 fn session_record(world: &World) -> Value {
     let directory = std::fs::read_dir(world.dir.path().join("bridge"))
         .unwrap()
@@ -207,7 +230,7 @@ fn the_41st_model_connection_is_refused_and_recorded_as_budget_exhaustion() {
     let opened = lifecycle(&host, &world.mission);
     assert_eq!(
         opened["modelEgressHistory"],
-        json!({"accepted": 0, "unknown": false, "splice": true}),
+        history(0, false, 40),
         "{opened}"
     );
     let socket = splice_socket(&host, &world.mission);
@@ -294,6 +317,10 @@ fn settle_after_a_refused_connection_does_not_admit_verification() {
 /// session record and in the host row anyway. The next generation adds it to
 /// its history instead of marking the history unknown. That generation opens
 /// while the mission is cancelling, so its own allowance is 0.
+///
+/// Pi acknowledged the cancel before the proof failed, so no stop is pending
+/// afterwards. The mission still owes `confirm_cancelled`. The next owner
+/// generation stops its own bridge under a fresh proof and admits it.
 #[test]
 fn the_connection_count_survives_an_unproven_stop() {
     let endpoint = Endpoint::new();
@@ -309,15 +336,12 @@ fn the_connection_count_survives_an_unproven_stop() {
         host.snapshot(&world.mission).unwrap().phase,
         Phase::Cancelling
     );
+    assert_eq!(stored_command(&world.db(), "cancel").0, "acknowledged");
     let counted = json!({"allowance": 40, "accepted": 3, "refused": 0, "scope": "mission"});
     let row = lifecycle(&host, &world.mission);
     assert_eq!(row["termination"]["proven"], false, "{row}");
     assert_eq!(row["modelEgress"], counted, "{row}");
-    assert_eq!(
-        row["modelEgressHistory"],
-        json!({"accepted": 0, "unknown": false, "splice": true}),
-        "{row}"
-    );
+    assert_eq!(row["modelEgressHistory"], history(0, false, 40), "{row}");
     let record = session_record(&world);
     assert_eq!(record["modelEgress"], counted, "{record}");
     drop(host);
@@ -325,11 +349,7 @@ fn the_connection_count_survives_an_unproven_stop() {
     let mut host = reopen(&world, &endpoint);
     host.poll_runtime(&world.mission).unwrap();
     let next = lifecycle(&host, &world.mission);
-    assert_eq!(
-        next["modelEgressHistory"],
-        json!({"accepted": 3, "unknown": false, "splice": true}),
-        "{next}"
-    );
+    assert_eq!(next["modelEgressHistory"], history(3, false, 0), "{next}");
     assert!(next.get("modelEgress").is_none(), "{next}");
     let socket = splice_socket(&host, &world.mission);
     refused(&socket, &endpoint);
@@ -338,6 +358,20 @@ fn the_connection_count_survives_an_unproven_stop() {
         host.snapshot(&world.mission).unwrap().phase,
         Phase::Cancelling
     );
+    // No stop is pending. The acknowledged cancel is confirmed on the proof
+    // of this generation's bridge.
+    host.dispatch_stops(&world.mission).unwrap();
+    let cancelled = host.snapshot(&world.mission).unwrap();
+    assert_eq!(cancelled.phase, Phase::Cancelled);
+    let closed = lifecycle(&host, &world.mission);
+    assert_eq!(closed["termination"]["proven"], true, "{closed}");
+    let confirmed = cancelled.to_json()["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|command| command["kind"] == "confirm_cancelled")
+        .count();
+    assert_eq!(confirmed, 1);
     drop(host);
     let record = session_record(&world);
     assert_eq!(
@@ -350,29 +384,205 @@ fn the_connection_count_survives_an_unproven_stop() {
     );
     assert_eq!(
         record["modelEgressHistory"],
-        json!({"accepted": 3, "unknown": false, "splice": true}),
+        history(3, false, 0),
         "{record}"
     );
     assert_eq!(endpoint.count(), 3);
 }
 
+/// The main property of the allowance: it is one number for the mission. A
+/// generation uses part of it and stops. The next one is granted exactly
+/// what is left, that many connections reach the endpoint, and the next one
+/// is refused without a dial.
+#[test]
+fn a_reopened_bridge_is_granted_exactly_the_remaining_allowance() {
+    const USED: usize = 15;
+    let left = FROZEN_CAP - USED;
+    let endpoint = Endpoint::new();
+    let (world, mut host) = configured(&endpoint);
+    idle(&mut host, &world.mission);
+    let socket = splice_socket(&host, &world.mission);
+    splice(&socket, &endpoint, USED);
+    drop(host);
+    let record = session_record(&world);
+    assert_eq!(
+        record["modelEgress"],
+        json!({"allowance": 40, "accepted": USED, "refused": 0, "scope": "mission"}),
+        "{record}"
+    );
+
+    let mut host = reopen(&world, &endpoint);
+    host.poll_runtime(&world.mission).unwrap();
+    assert_eq!(
+        host.snapshot(&world.mission).unwrap().phase,
+        Phase::Implementing
+    );
+    let opened = lifecycle(&host, &world.mission);
+    assert_eq!(
+        opened["modelEgressHistory"],
+        history(USED as u64, false, left as u64),
+        "{opened}"
+    );
+    let socket = splice_socket(&host, &world.mission);
+    splice(&socket, &endpoint, left);
+    assert_eq!(endpoint.count(), FROZEN_CAP);
+    host.poll_runtime(&world.mission).unwrap();
+    assert_eq!(
+        host.snapshot(&world.mission).unwrap().phase,
+        Phase::Implementing,
+        "the last connection of the remainder is inside the frozen cap"
+    );
+    refused(&socket, &endpoint);
+    let exhausted = until(&mut host, &world.mission, |value| {
+        value["phase"] == "needs_attention"
+    });
+    assert_eq!(
+        exhausted["attentionReason"], "runtime_budget_exhausted",
+        "{exhausted}"
+    );
+    admit(&mut host, &world.mission, CommandBody::Cancel);
+    host.dispatch_pending(&world.mission).unwrap();
+    assert_eq!(
+        host.snapshot(&world.mission).unwrap().phase,
+        Phase::Cancelled
+    );
+    let closed = lifecycle(&host, &world.mission);
+    assert_eq!(
+        closed["modelEgress"],
+        json!({
+            "allowance": left, "accepted": left, "refused": 1, "scope": "mission",
+            "reason": "runtime_budget_exhausted",
+        }),
+        "{closed}"
+    );
+    assert_eq!(endpoint.count(), FROZEN_CAP);
+}
+
+/// The splice refuses a connection and the host goes away before any bridge
+/// call has seen it. The refusal is in the session record. The next owner
+/// generation is asked for verification straight away, with no poll in
+/// between. Its bridge gets no connections and verification is not admitted.
+#[test]
+fn a_refusal_survives_a_host_drop_and_the_next_generation_does_not_verify() {
+    let endpoint = Endpoint::new();
+    let (world, mut host) = configured(&endpoint);
+    idle(&mut host, &world.mission);
+    let socket = splice_socket(&host, &world.mission);
+    splice(&socket, &endpoint, FROZEN_CAP);
+    refused(&socket, &endpoint);
+    assert_eq!(
+        host.snapshot(&world.mission).unwrap().phase,
+        Phase::Implementing,
+        "no bridge call has run since the refusal"
+    );
+    drop(host);
+    let record = session_record(&world);
+    assert_eq!(record["modelEgress"]["refused"], 1, "{record}");
+
+    let mut host = reopen(&world, &endpoint);
+    let error = request_verification(&mut host, &world.mission, false).unwrap_err();
+    assert_eq!(error.category(), "runtime_budget_exhausted", "{error}");
+    let settled = host.snapshot(&world.mission).unwrap();
+    assert_eq!(settled.phase, Phase::NeedsAttention);
+    assert_eq!(
+        settled.to_json()["attentionReason"],
+        "runtime_budget_exhausted"
+    );
+    assert!(verification_commands(&world.db(), &world.mission).is_empty());
+    let opened = lifecycle(&host, &world.mission);
+    assert_eq!(
+        opened["modelEgressHistory"],
+        history(FROZEN_CAP as u64, true, 0),
+        "{opened}"
+    );
+    // The refusal stays in every later generation's history.
+    drop(host);
+    let mut host = reopen(&world, &endpoint);
+    assert!(request_verification(&mut host, &world.mission, false).is_err());
+    assert!(verification_commands(&world.db(), &world.mission).is_empty());
+    admit(&mut host, &world.mission, CommandBody::Cancel);
+    host.dispatch_pending(&world.mission).unwrap();
+    assert_eq!(
+        host.snapshot(&world.mission).unwrap().phase,
+        Phase::Cancelled
+    );
+    let closed = lifecycle(&host, &world.mission);
+    assert_eq!(
+        closed["modelEgressHistory"],
+        history(FROZEN_CAP as u64, true, 0),
+        "{closed}"
+    );
+    assert_eq!(endpoint.count(), FROZEN_CAP);
+}
+
+/// A pause is admitted after the refusal and before any bridge call saw it.
+/// The exhaustion is not raised while the mission is pausing. It is raised
+/// once the pause has settled, so the mission cannot be resumed into work or
+/// into verification.
+#[test]
+fn a_refusal_before_a_pause_is_raised_once_the_pause_has_settled() {
+    let endpoint = Endpoint::new();
+    let (world, mut host) = configured(&endpoint);
+    idle(&mut host, &world.mission);
+    let socket = splice_socket(&host, &world.mission);
+    splice(&socket, &endpoint, FROZEN_CAP);
+    refused(&socket, &endpoint);
+    admit(&mut host, &world.mission, CommandBody::Pause);
+    host.dispatch_stops(&world.mission).unwrap();
+    let paused = host.snapshot(&world.mission).unwrap();
+    let value = paused.to_json();
+    assert_eq!(stored_command(&world.db(), "pause").0, "acknowledged");
+    assert!(
+        value["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|command| command["kind"] == "confirm_stopped"),
+        "{value}"
+    );
+    assert_eq!(paused.phase, Phase::NeedsAttention, "{value}");
+    assert_eq!(value["attentionReason"], "runtime_budget_exhausted");
+    let resume = host.admit(switchyard_core::AdmitRequest {
+        command_id: None,
+        mission_id: world.mission.clone(),
+        attempt_id: None,
+        expected_revision: paused.revision,
+        actor: "operator".into(),
+        origin: switchyard_core::CommandOrigin::Operator,
+        body: CommandBody::Resume { authorized: true },
+    });
+    assert!(resume.is_err(), "an exhausted mission was resumed");
+    assert!(request_verification(&mut host, &world.mission, false).is_err());
+    assert!(verification_commands(&world.db(), &world.mission).is_empty());
+    admit(&mut host, &world.mission, CommandBody::Cancel);
+    host.dispatch_pending(&world.mission).unwrap();
+    assert_eq!(
+        host.snapshot(&world.mission).unwrap().phase,
+        Phase::Cancelled
+    );
+    assert_eq!(endpoint.count(), FROZEN_CAP);
+}
+
 /// A paused mission with a command Pi never acknowledged to the host opens a
 /// bridge only to ask Pi about it. That bridge gets allowance 0. The mission
-/// is then resumed in the same owner generation. The resume is not sent on
-/// that bridge, where the splice would refuse the model and the refusal would
-/// read as budget exhaustion. The next owner generation opens with the frozen
+/// is then resumed in the same owner generation. `resume` is a ledger
+/// decision and is reconciled when it is admitted. The work it resumes is
+/// the `continue` it generates. That command is not sent on this bridge,
+/// where the splice would refuse the model and the refusal would read as
+/// budget exhaustion. The next owner generation opens with the frozen
 /// allowance and sends it.
 #[test]
 fn a_bridge_opened_only_to_ask_gets_no_model_connections_and_no_work() {
     let endpoint = Endpoint::new();
     let (world, mut host) = configured(&endpoint);
     idle(&mut host, &world.mission);
-    request_verification(&mut host, &world.mission, true).unwrap();
-    let receipt = lose_acknowledgement(&world.db(), "approve_plan");
     admit(&mut host, &world.mission, CommandBody::Pause);
     host.dispatch_stops(&world.mission).unwrap();
     assert_eq!(host.snapshot(&world.mission).unwrap().phase, Phase::Paused);
     drop(host);
+    // Pi accepted `approve_plan`. Its host acknowledgement is lost while no
+    // host is running, so the paused mission has something to ask about.
+    let receipt = lose_acknowledgement(&world.db(), "approve_plan");
 
     let mut host = reopen(&world, &endpoint);
     host.dispatch_pending(&world.mission).unwrap();
@@ -388,15 +598,22 @@ fn a_bridge_opened_only_to_ask_gets_no_model_connections_and_no_work() {
         &world.mission,
         CommandBody::Resume { authorized: true },
     );
+    assert_eq!(stored_command(&world.db(), "resume").0, "reconciled");
+    let generated = latest_continue(&world);
+    assert_eq!(generated.0, "pending");
     host.dispatch_reconciled(&world.mission).unwrap();
     let resumed = host.snapshot(&world.mission).unwrap();
-    assert_eq!(resumed.phase, Phase::Verifying);
+    assert_eq!(resumed.phase, Phase::Implementing);
     assert!(
         resumed.to_json()["attentionReason"].is_null(),
         "{}",
         resumed.to_json()
     );
-    assert_eq!(stored_command(&world.db(), "resume").0, "pending");
+    assert_eq!(
+        latest_continue(&world),
+        generated,
+        "the work was sent on a bridge with no model connections"
+    );
     drop(host);
     let record = session_record(&world);
     assert_eq!(
@@ -407,9 +624,16 @@ fn a_bridge_opened_only_to_ask_gets_no_model_connections_and_no_work() {
 
     let mut host = reopen(&world, &endpoint);
     host.dispatch_pending(&world.mission).unwrap();
-    assert_eq!(stored_command(&world.db(), "resume").0, "acknowledged");
+    let sent = latest_continue(&world);
+    assert_eq!(
+        (sent.0.as_str(), sent.1.as_str()),
+        ("acknowledged", generated.1.as_str()),
+        "the same command, sent by the next generation"
+    );
+    let delivered: Value = serde_json::from_str(sent.2.as_deref().unwrap()).unwrap();
+    assert_eq!(delivered["adapter"], "pi-confined-v1", "{delivered}");
     let after = host.snapshot(&world.mission).unwrap();
-    assert_eq!(after.phase, Phase::Verifying);
+    assert_eq!(after.phase, Phase::Implementing);
     assert!(
         after.to_json()["attentionReason"].is_null(),
         "{}",

@@ -223,7 +223,14 @@ pub struct Host {
     execution_evidence: execution::ExecutionEvidence,
     /// Bridge-alive time versus host `mission verify` time. The attempt wall
     /// reads this through [`crate::budget::attempt_wall_charge`].
-    attempt_clock: crate::budget::AttemptClock,
+    /// One clock per attempt id. A host can hold a mission and its
+    /// successor, or two missions, and each attempt has its own wall.
+    attempt_clocks: std::collections::BTreeMap<String, crate::budget::AttemptClock>,
+    /// Operation ids of quarantined Linux `exec_start` effects whose own
+    /// cgroup the stop path of this process proved empty while the mission
+    /// was cancelling. Read only by the `confirm_cancelled` gate. Each stop
+    /// dispatch proves again, so an entry is never older than that dispatch.
+    cancel_quiescent: std::collections::BTreeSet<String>,
     /// Test seam: after a successor insert, bump the source revision so the
     /// post-write check returns `source_changed_during_create`.
     #[cfg(test)]
@@ -701,7 +708,8 @@ impl Host {
             lock,
             ledger_path: db_path.to_path_buf(),
             execution_evidence: Default::default(),
-            attempt_clock: crate::budget::AttemptClock::default(),
+            attempt_clocks: std::collections::BTreeMap::new(),
+            cancel_quiescent: std::collections::BTreeSet::new(),
             #[cfg(test)]
             successor_source_tamper: false,
             #[cfg(test)]
@@ -948,6 +956,26 @@ impl Host {
         {
             return self.settle_under_proof(request);
         }
+        #[cfg(all(
+            feature = "pi-contract",
+            feature = "linux-execution",
+            target_os = "linux"
+        ))]
+        {
+            let stop = matches!(request.body, CommandBody::Pause | CommandBody::Cancel);
+            let admitted = self.admit_attached(request, None)?;
+            // This process wrote the row just now and has sent nothing for
+            // it, so no bridge can hold a record of it yet.
+            if stop && !admitted.idempotent {
+                self.note_stop_unsent(&admitted.request_id);
+            }
+            Ok(admitted)
+        }
+        #[cfg(not(all(
+            feature = "pi-contract",
+            feature = "linux-execution",
+            target_os = "linux"
+        )))]
         self.admit_attached(request, None)
     }
 
@@ -1694,12 +1722,12 @@ impl Host {
             }
             _ => return Ok(()),
         };
-        self.note_bridge_down();
+        self.note_bridge_down(&binding.attempt_id);
         let stopped = session.stop();
         // Store the lifecycle whether or not the stop was proven. `stop`
         // writes this generation's model connection count into it either way.
         let mut lifecycle = session.lifecycle();
-        self.stamp_attempt_clock(&mut lifecycle);
+        self.stamp_attempt_clock(&binding.attempt_id, &mut lifecycle);
         let saved = self
             .store
             .pi_host_view(&binding.attempt_id)
@@ -2188,7 +2216,9 @@ impl Host {
         // Always closes the interval, including on an early refusal that never
         // opened one. Confirmed: the 45-minute attempt wall counts only
         // bridge-alive time and excludes mission verify.
-        self.attempt_clock.end_verify();
+        if let Ok(mission) = self.store.load_mission(mission_id) {
+            self.attempt_clock(&mission.attempt.id).end_verify();
+        }
         result
     }
 
@@ -2217,7 +2247,7 @@ impl Host {
                 command: "verify".into(),
             });
         }
-        self.attempt_clock.begin_verify();
+        self.attempt_clock(&mission.attempt.id).begin_verify();
         let tree = PathBuf::from(self.ready_workspace(mission_id)?.path);
         let mission = self.store.load_mission(mission_id)?;
         let verifier =
@@ -2939,6 +2969,33 @@ impl Host {
         })
     }
 
+    /// What holds `confirm_cancelled` back. Every unresolved effect does,
+    /// with one exception: a quarantined Linux effect whose own cgroup the
+    /// stop path of this process has just proved empty. Nothing of that
+    /// effect is running, which is what a cancellation needs. Its outcome
+    /// is still unknown, so the row stays `uncertain` and gets no receipt.
+    /// Pause, resume, verification, and recovery read `ops_blocked` and stay
+    /// blocked by it.
+    pub(crate) fn cancel_blocked(&self, mission_id: &str) -> Result<bool> {
+        if self.store.generic_ops_blocked(mission_id)?
+            || self.store.simulated_execution_blocked(mission_id)?
+        {
+            return Ok(true);
+        }
+        if self.cancel_quiescent.is_empty() {
+            return self.store.linux_execution_blocked(mission_id);
+        }
+        Ok(self.store.linux_views(mission_id)?.iter().any(|view| {
+            !view.superseded
+                && matches!(
+                    view.state.as_str(),
+                    "prepared" | "entered" | "running" | "uncertain"
+                )
+                && !(view.state == "uncertain"
+                    && self.cancel_quiescent.contains(&view.operation_id))
+        }))
+    }
+
     fn facts(&self, mission: &MissionRecord) -> Result<Facts> {
         let delivery = self.store.load_delivery(&mission.id)?;
         let publication_receipt = if let Some(delivery) = &delivery {
@@ -2951,6 +3008,7 @@ impl Host {
         let commands = self.store.list_commands(&mission.id)?;
         Ok(Facts {
             ops_blocked: self.store.ops_blocked(&mission.id)?,
+            cancel_blocked: self.cancel_blocked(&mission.id)?,
             verification: self.store.latest_verification(&mission.id)?,
             delivery,
             publication_receipt,

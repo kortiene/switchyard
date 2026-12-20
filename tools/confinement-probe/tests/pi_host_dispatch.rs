@@ -92,6 +92,19 @@ impl World {
         fixture: &str,
         configure: impl FnOnce(&Path, &mut ConfinedPiConfig),
     ) -> (Self, Host) {
+        Self::frozen_with(fixture, configure, &[])
+    }
+    /// A mission whose freeze carries these execution limits in place of the
+    /// defaults. They are set on the attempt policy before the freeze is
+    /// computed, so the stored freeze matches the attempt.
+    fn with_budgets(fixture: &str, budgets: &[(&str, u64)]) -> (Self, Host) {
+        Self::frozen_with(fixture, |_, _| {}, budgets)
+    }
+    fn frozen_with(
+        fixture: &str,
+        configure: impl FnOnce(&Path, &mut ConfinedPiConfig),
+        budgets: &[(&str, u64)],
+    ) -> (Self, Host) {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         fs::create_dir(&repo).unwrap();
@@ -124,9 +137,35 @@ impl World {
         fs::create_dir(&workspaces).unwrap();
         host.prepare_workspace(&m.mission_id, &m.attempt_id, &workspaces)
             .unwrap();
+        if !budgets.is_empty() {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let policy: String = conn
+                .query_row(
+                    "SELECT policy_json FROM attempts WHERE id=?1",
+                    [&m.attempt_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let mut policy: Value = serde_json::from_str(&policy).unwrap();
+            for (key, value) in budgets {
+                assert!(policy.get(*key).is_some(), "unknown budget {key}: {policy}");
+                policy[*key] = json!(value);
+            }
+            conn.execute(
+                "UPDATE attempts SET policy_json=?1 WHERE id=?2",
+                rusqlite::params![policy.to_string(), m.attempt_id],
+            )
+            .unwrap();
+        }
         // S4 planning is not this fixture. Seed the freeze and the bound plan
         // digest so approve_plan can admit the composed scenario.
         let frozen = host.canonical_attempt_freeze(&m.mission_id).unwrap();
+        for (key, value) in budgets {
+            assert!(
+                frozen.contains(&format!("\"{key}\":{value}")),
+                "the freeze does not carry {key}={value}: {frozen}"
+            );
+        }
         let digest =
             switchyard_core::bound_plan_digest("fixture plan", &m.attempt_id, &frozen).unwrap();
         let conn = rusqlite::Connection::open(&db).unwrap();

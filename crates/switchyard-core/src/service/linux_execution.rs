@@ -612,18 +612,39 @@ mod os {
             Ok(())
         }
 
-        /// Record one cancellation for an entered `exec_start` this host is not
-        /// supervising. The current generation can settle immediately. A previous
-        /// owner's `started_generation` is rejected by `finish_linux_identity`;
-        /// the receipt is retained so the reconcile that follows this stop can
-        /// complete it without launching the command again.
+        /// Settle every entered `exec_start` this host is not supervising.
+        ///
+        /// A row that is still `entered` or `running` was not quarantined: a
+        /// stop reached it before any reconcile did, after its host died or
+        /// after an unproven stop in this process. Killing that leaf is the
+        /// cancellation, and one receipt records it. The current generation
+        /// can settle immediately. A previous owner's `started_generation` is
+        /// rejected by `finish_linux_identity`; the receipt is retained so the
+        /// reconcile that follows this stop can complete it without launching
+        /// the command again.
+        ///
+        /// A quarantined row is different. Its owner died without capturing
+        /// an outcome, and the writer may have finished before anything
+        /// stopped it. That row is never completed here and gets no receipt:
+        /// a proof that its leaf is empty now says nothing about what the
+        /// writer did. A cancellation only needs nothing left running, so
+        /// while the mission is cancelling the leaf is killed and proved, the
+        /// proof is stored on the row, and the row is noted for
+        /// [`Host::cancel_blocked`]. The row stays `uncertain`. A pause leaves
+        /// it untouched and stays blocked by it.
         #[cfg(feature = "pi-contract")]
         fn settle_unsupervised_writer(&mut self, mission_id: &str) -> Result<()> {
+            let cancelling =
+                self.store.load_mission(mission_id)?.phase == crate::domain::Phase::Cancelling;
             let views = self.store.linux_views(mission_id)?;
+            // The cancel gate reads only what this pass proves.
+            for view in &views {
+                self.cancel_quiescent.remove(&view.operation_id);
+            }
             for view in views {
-                // A quarantined writer stays uncertain unless `rekill_and_prove`
-                // of its own leaf returns proven. The mission bridge leaf is a
-                // different cgroup and is not this proof.
+                // The mission bridge leaf is a different cgroup and is not
+                // this proof. Each writer is proved by `rekill_and_prove` of
+                // its own leaf.
                 if view.method != "exec_start"
                     || view.receipt_retained
                     || view.superseded
@@ -649,11 +670,19 @@ mod os {
                 {
                     continue;
                 }
+                if view.state == "uncertain" {
+                    if cancelling {
+                        let proof = self.rekill_writer_leaf(&effect)?;
+                        self.store
+                            .save_linux_quiescence(&view.operation_id, &proof)?;
+                        if proof["proven"] == true {
+                            self.cancel_quiescent.insert(view.operation_id.clone());
+                        }
+                    }
+                    continue;
+                }
                 let proof = self.rekill_writer_leaf(&effect)?;
                 if proof["proven"] != true {
-                    if view.state == "uncertain" {
-                        continue;
-                    }
                     // Missing or mismatched identity never reaches cgroup.kill.
                     // Quarantine instead of failing Pause/Cancel permanently.
                     self.store.quarantine_linux(&view.operation_id)?;

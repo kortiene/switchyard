@@ -193,13 +193,102 @@ impl AttemptClock {
     }
 
     /// Move the active timer forward without sleeping. Used by the verify
-    /// exclusion test and the attempt-wall exhaustion test.
-    #[cfg(test)]
+    /// exclusion test, the attempt-wall exhaustion tests, and the
+    /// confinement probe.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    #[cfg_attr(
+        not(any(
+            test,
+            all(
+                feature = "pi-contract",
+                feature = "linux-execution",
+                target_os = "linux"
+            )
+        )),
+        allow(dead_code)
+    )]
     pub(crate) fn advance_for_test(&mut self, step: Duration) {
         if self.verify_started.is_some() {
             self.verifier = self.verifier.saturating_add(step);
         } else if self.bridge_up {
             self.bridge_charged = self.bridge_charged.saturating_add(step);
+        }
+    }
+}
+
+/// Wall time of one bridge generation, for the frozen bridge wall.
+///
+/// It runs from the open to the moment the bridge is stopped and then holds
+/// that value. A session object outlives its bridge (a paused or settled
+/// mission keeps it), and time after the stop is not bridge time.
+// Used by the confined session and by the timer test. The default library
+// target does not open a bridge.
+#[cfg_attr(
+    not(any(
+        test,
+        all(
+            feature = "pi-contract",
+            feature = "linux-execution",
+            target_os = "linux"
+        )
+    )),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, Debug)]
+pub struct GenerationTimer {
+    opened: std::time::Instant,
+    stopped: Option<std::time::Instant>,
+    /// Time a test added while the bridge was up.
+    added: Duration,
+}
+
+#[cfg_attr(
+    not(any(
+        test,
+        all(
+            feature = "pi-contract",
+            feature = "linux-execution",
+            target_os = "linux"
+        )
+    )),
+    allow(dead_code)
+)]
+impl GenerationTimer {
+    pub fn start() -> Self {
+        Self {
+            opened: std::time::Instant::now(),
+            stopped: None,
+            added: Duration::ZERO,
+        }
+    }
+
+    /// The bridge is going down. Only the first call counts.
+    pub fn stop(&mut self) {
+        if self.stopped.is_none() {
+            self.stopped = Some(std::time::Instant::now());
+        }
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.stopped.is_some()
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.elapsed_at(std::time::Instant::now())
+    }
+
+    fn elapsed_at(&self, now: std::time::Instant) -> Duration {
+        self.stopped
+            .unwrap_or(now)
+            .saturating_duration_since(self.opened)
+            .saturating_add(self.added)
+    }
+
+    /// As if `step` had passed. A stopped bridge does not age.
+    #[cfg_attr(not(any(test, feature = "test-fixtures")), allow(dead_code))]
+    pub fn pass_time_for_test(&mut self, step: Duration) {
+        if self.stopped.is_none() {
+            self.added = self.added.saturating_add(step);
         }
     }
 }
@@ -263,8 +352,13 @@ pub struct BudgetUsage {
 pub struct EgressHistory {
     /// Connections spliced by every earlier generation that left a count.
     pub accepted: u64,
-    /// An earlier generation had a splice and left no count. Never cleared.
+    /// An earlier generation had a splice and left no count, or its record
+    /// contradicts itself. Never cleared.
     pub unknown: bool,
+    /// A splice of an earlier generation refused a connection at its
+    /// allowance. Never cleared: the frozen cap cannot be raised, so the
+    /// attempt stays exhausted in every later generation.
+    pub refused: bool,
 }
 
 impl EgressHistory {
@@ -276,37 +370,85 @@ impl EgressHistory {
     /// no `modelEgress` was killed before `stop` could count, so its total is
     /// unknown as well. One exception: `"prepared"` is written before the
     /// launcher is released, so that bridge never ran and owes no count.
+    ///
+    /// A record says in three places whether its generation had a splice:
+    /// `modelEgressHistory.splice`, the endpoint in `configuration.egress`,
+    /// and `proxyDirectory`. The three must agree, and a `modelEgress` count
+    /// needs a splice. `modelEgressHistory.allowance` is what that splice
+    /// was granted. It is present exactly when there is a splice, and a
+    /// count must name the same allowance and read as `accepted <=
+    /// allowance`. A record that breaks any of this is unknown.
+    ///
+    /// A splice granted 0 could not connect, so a generation that had one
+    /// and left no count spliced nothing. Its total is carried forward.
+    ///
+    /// A refusal is kept from any part of the record that still shows it.
     pub fn fold(previous: Option<&Value>) -> Self {
         let Some(previous) = previous else {
             return Self {
                 accepted: 0,
                 unknown: false,
+                refused: false,
             };
         };
         let stored = &previous["modelEgressHistory"];
-        let (Some(accepted), Some(unknown), Some(splice)) = (
+        let counts = previous.get("modelEgress");
+        let refused = stored["refused"] == true
+            || counts.is_some_and(|counts| {
+                counts["reason"] == "runtime_budget_exhausted"
+                    || counts["refused"].as_u64() != Some(0)
+            });
+        let (Some(accepted), Some(unknown), Some(splice), Some(_)) = (
             stored["accepted"].as_u64(),
             stored["unknown"].as_bool(),
             stored["splice"].as_bool(),
+            stored["refused"].as_bool(),
         ) else {
             return Self {
                 accepted: 0,
                 unknown: true,
+                refused,
             };
         };
-        let mut history = Self { accepted, unknown };
-        match previous.get("modelEgress") {
+        let mut history = Self {
+            accepted,
+            unknown,
+            refused,
+        };
+        let granted = stored["allowance"].as_u64();
+        let endpoint = previous["configuration"]["egress"]["mode"] == "model-endpoint";
+        let directory = previous["proxyDirectory"].is_string();
+        if splice != endpoint
+            || splice != directory
+            || splice != granted.is_some()
+            || (!splice && !stored["allowance"].is_null())
+            || (counts.is_some() && !splice)
+        {
+            history.unknown = true;
+        }
+        match counts {
             Some(counts) => {
-                match counts["accepted"]
-                    .as_u64()
-                    .and_then(|count| history.accepted.checked_add(count))
-                {
+                let count = match (
+                    counts["allowance"].as_u64(),
+                    counts["accepted"].as_u64(),
+                    counts["refused"].as_u64(),
+                ) {
+                    (Some(allowance), Some(count), Some(_))
+                        if count <= allowance && Some(allowance) == granted =>
+                    {
+                        Some(count)
+                    }
+                    _ => None,
+                };
+                match count.and_then(|count| history.accepted.checked_add(count)) {
                     Some(total) => history.accepted = total,
                     None => history.unknown = true,
                 }
             }
             None => {
-                if splice && previous["phase"] != "prepared" {
+                let had_splice = splice || endpoint || directory;
+                let ran = previous["phase"] != "prepared";
+                if had_splice && ran && granted != Some(0) {
                     history.unknown = true;
                 }
             }
@@ -314,13 +456,16 @@ impl EgressHistory {
         history
     }
 
-    /// The `modelEgressHistory` value for a new session record. `splice` says
-    /// this generation has a model splice, so it owes a `modelEgress` count.
-    pub fn record(&self, splice: bool) -> Value {
+    /// The `modelEgressHistory` value for a new session record. `splice` is
+    /// the allowance this generation's model splice was granted, or `None`
+    /// with no splice. A generation with a splice owes a `modelEgress` count.
+    pub fn record(&self, splice: Option<u32>) -> Value {
         serde_json::json!({
             "accepted": self.accepted,
             "unknown": self.unknown,
-            "splice": splice,
+            "refused": self.refused,
+            "splice": splice.is_some(),
+            "allowance": splice,
         })
     }
 }
@@ -329,15 +474,15 @@ impl EgressHistory {
 ///
 /// The frozen per-mission cap minus every connection earlier generations
 /// recorded. It is 0 when the attempt has no frozen cap, when an earlier
-/// count is unknown, when the open sends no work
-/// ([`opens_without_work`]), and when the remainder does not fit the
-/// splice's `u32`.
+/// count is unknown, when an earlier splice refused a connection, when the
+/// open sends no work ([`opens_without_work`]), and when the remainder does
+/// not fit the splice's `u32`.
 pub fn model_connection_allowance(
     frozen_cap: Option<u64>,
     history: EgressHistory,
     no_work: bool,
 ) -> u32 {
-    if no_work || history.unknown {
+    if no_work || history.unknown || history.refused {
         return 0;
     }
     let Some(cap) = frozen_cap else {
@@ -354,10 +499,13 @@ pub fn opens_without_work(phase: Phase) -> bool {
     phase.is_terminal() || matches!(phase, Phase::Cancelling | Phase::Pausing | Phase::Paused)
 }
 
-/// `true` when a session record says the splice refused a connection at its
-/// allowance. `stop` writes that reason with the final count.
+/// `true` when a session record says a splice of this attempt refused a
+/// connection at its allowance. `stop` writes that reason with the final
+/// count of its own generation. `modelEgressHistory.refused` carries a
+/// refusal of an earlier generation into every later record.
 pub fn model_egress_exhausted(lifecycle: &Value) -> bool {
     lifecycle["modelEgress"]["reason"] == "runtime_budget_exhausted"
+        || lifecycle["modelEgressHistory"]["refused"] == true
 }
 
 fn seconds(limits: Option<&Value>, key: &str) -> Option<Duration> {
@@ -406,6 +554,39 @@ mod tests {
         assert!(charged < Duration::from_secs(ATTEMPT_WALL_SECONDS));
     }
 
+    /// A session object stays in the host after its bridge stops. Time that
+    /// passes afterwards used to count toward the bridge wall, so a paused
+    /// or settled mission aged into a false exhaustion.
+    #[test]
+    fn generation_timer_stops_with_the_bridge() {
+        let mut timer = GenerationTimer::start();
+        let opened = timer.opened;
+        let later = |seconds| opened + Duration::from_secs(seconds);
+        assert_eq!(timer.elapsed_at(later(600)), Duration::from_secs(600));
+        assert!(!timer.stopped());
+        timer.stopped = Some(later(700));
+        assert!(timer.stopped());
+        // Twenty-one minutes after the open, eleven of them after the stop.
+        assert_eq!(timer.elapsed_at(later(1260)), Duration::from_secs(700));
+        let wall = Duration::from_secs(BRIDGE_WALL_SECONDS);
+        assert!(timer.elapsed_at(later(1260)) < wall);
+        // A second stop does not move the first.
+        timer.stop();
+        assert_eq!(timer.stopped, Some(later(700)));
+        timer.pass_time_for_test(Duration::from_secs(3600));
+        assert_eq!(timer.elapsed_at(later(9000)), Duration::from_secs(700));
+
+        let mut live = GenerationTimer::start();
+        let opened = live.opened;
+        live.pass_time_for_test(wall + Duration::from_secs(1));
+        assert!(live.elapsed_at(opened) > wall);
+        live.stop();
+        let at_stop = live.elapsed();
+        assert!(at_stop > wall, "time the bridge was up is still counted");
+        live.pass_time_for_test(Duration::from_secs(3600));
+        assert_eq!(live.elapsed(), at_stop);
+    }
+
     #[test]
     fn section_3_4_numbers_are_the_frozen_caps() {
         assert_eq!(DEFAULT_MAX_PLAN_REVISIONS, 2);
@@ -418,6 +599,13 @@ mod tests {
         assert_eq!(BRIDGE_CPU_SECONDS, 120);
     }
 
+    /// Source text, on purpose. The property is that the stop path never
+    /// resolves a name, opens a socket, or reads a credential. A behaviour
+    /// test would have to observe that none of those happened inside the
+    /// host process, which the test harness cannot see. What the stop path
+    /// does do (stop under proof, hold the confirmation back on a blocked
+    /// effect, admit no verification) is covered by the confined tests in
+    /// `pi_host_dispatch`.
     #[test]
     fn stop_and_rekill_do_not_resolve_dns_or_open_a_credential_file() {
         let session = include_str!("execution/confined_pi/mod.rs");
@@ -436,95 +624,7 @@ mod tests {
         assert_local(rekill);
         let dispatch = include_str!("service/pi_dispatch.rs");
         let cancel = slice_fn(dispatch, "fn dispatch_confined_stops", "fn poll_confined");
-        assert!(cancel.contains(".stop()"));
-        assert!(cancel.contains("reconcile_execution"));
-        assert!(cancel.contains("ops_blocked"));
-        assert!(
-            !cancel.contains("RequestVerification"),
-            "cancel must not admit verification"
-        );
         assert_local(cancel);
-    }
-
-    /// The settle path reads the splice count after the stop and before the
-    /// only `RequestVerification` it can admit. The confined tests that run
-    /// this path need Linux x86_64; this check runs everywhere.
-    #[test]
-    fn settle_reads_the_splice_count_before_it_admits_verification() {
-        let dispatch = include_str!("service/pi_dispatch.rs");
-        let settle = without_comments(slice_fn(
-            dispatch,
-            "fn settle_confined_under_proof",
-            "fn confined_egress_exhausted",
-        ));
-        let stop = settle.find("abort_stop_and_prove").expect("settle stops");
-        let check = settle
-            .find("confined_egress_exhausted")
-            .expect("settle reads the splice count");
-        let raise = settle
-            .find("exhaust_runtime_budget")
-            .expect("settle records the exhaustion");
-        let refuse = settle
-            .find("Error::RuntimeBudgetExhausted")
-            .expect("settle returns the exhaustion");
-        let admit = settle
-            .find("RequestVerification { quiescent: true }")
-            .expect("settle admits the host fact");
-        assert_eq!(
-            settle.matches("RequestVerification {").count(),
-            1,
-            "one admission site"
-        );
-        assert!(stop < check && check < raise && raise < refuse && refuse < admit);
-        // Every bridge call raises the same exhaustion, the poll included.
-        let call = without_comments(slice_fn(
-            dispatch,
-            "fn confined_call",
-            "fn confined_inspect",
-        ));
-        assert!(call.contains("model_egress_exhausted"));
-        assert!(call.contains("exhaust_runtime_budget"));
-        assert!(!call.contains("RequestVerification"));
-    }
-
-    /// The live stop path writes the host marker in one place: after the
-    /// proof, and only for the stops it collected as never sent. Every other
-    /// stop is read from Pi before the bridge is stopped. A stop that is
-    /// still pending holds back the confirm fact. The confined tests that run
-    /// this path need Linux x86_64; this check runs everywhere.
-    #[test]
-    fn ctrl_c_stop_path_marks_only_the_stops_that_were_never_sent() {
-        let dispatch = include_str!("service/pi_dispatch.rs");
-        let stops = without_comments(slice_fn(
-            dispatch,
-            "fn dispatch_confined_stops",
-            "fn settle_unproven_bridge_for_test",
-        ));
-        let from = stops
-            .find("let interrupted = crate::operator_stop_requested()")
-            .expect("the live path reads the flag");
-        let live = &stops[from..];
-        let position = |needle: &str| {
-            live.find(needle)
-                .unwrap_or_else(|| panic!("missing {needle}"))
-        };
-        let never_sent = position("stop_never_sent");
-        let receipt = position("confined_stop_receipt");
-        let stop = position(".stop()");
-        let proven = position("proof[\"proven\"] == true");
-        let marked = position("for command in never_sent");
-        let marker = position("host_settle_acknowledgement");
-        let pending = position("let stop_pending");
-        let confirm = position("CommandBody::ConfirmCancelled");
-        assert!(never_sent < receipt && receipt < stop && stop < proven);
-        assert!(proven < marked && marked < marker && marker < pending && pending < confirm);
-        assert_eq!(live.matches("host_settle_acknowledgement").count(), 1);
-        assert!(live.contains("_ if stop_pending => None"));
-        // The one send in this function drops the "never sent" entry first.
-        let forget = stops.find("forget_stop_unsent").expect("send forgets");
-        let send = stops.find("confined_send").expect("the abort send");
-        assert!(forget < send);
-        assert_eq!(stops.matches("confined_send").count(), 1);
     }
 
     fn slice_fn<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
@@ -602,7 +702,19 @@ mod tests {
     }
 
     fn history(accepted: u64, unknown: bool) -> EgressHistory {
-        EgressHistory { accepted, unknown }
+        EgressHistory {
+            accepted,
+            unknown,
+            refused: false,
+        }
+    }
+
+    fn refused(accepted: u64, unknown: bool) -> EgressHistory {
+        EgressHistory {
+            accepted,
+            unknown,
+            refused: true,
+        }
     }
 
     #[test]
@@ -734,13 +846,28 @@ mod tests {
         }
     }
 
+    /// A session record as `open_required` writes it. With `splice` the
+    /// generation has an endpoint, a proxy directory, and an allowance of 40.
     fn generation(history: EgressHistory, splice: bool, phase: &str) -> Value {
-        serde_json::json!({
+        granted(history, splice.then_some(40), phase)
+    }
+
+    fn granted(history: EgressHistory, splice: Option<u32>, phase: &str) -> Value {
+        let mut record = serde_json::json!({
             "version": 1,
             "generation": 3,
             "phase": phase,
+            "configuration": {"egress": {"mode": "denied"}},
             "modelEgressHistory": history.record(splice),
-        })
+        });
+        if splice.is_some() {
+            record["configuration"]["egress"] = serde_json::json!({
+                "mode": "model-endpoint", "url": "http://127.0.0.1:9/v1", "pinned": "127.0.0.1:9",
+            });
+            record["proxyDirectory"] =
+                serde_json::json!("/tmp/sy-0123456789abcdef0123456789abcdef");
+        }
+        record
     }
 
     fn counted(mut record: Value, accepted: u64) -> Value {
@@ -768,11 +895,6 @@ mod tests {
         // A generation that used nothing still closes its count.
         let idle = counted(generation(history(5, false), true, "stopped"), 0);
         assert_eq!(EgressHistory::fold(Some(&idle)), history(5, false));
-        // Refused connections were never spliced.
-        let mut refused = counted(generation(history(0, false), true, "stopped"), 40);
-        refused["modelEgress"]["refused"] = serde_json::json!(3);
-        refused["modelEgress"]["reason"] = serde_json::json!("runtime_budget_exhausted");
-        assert_eq!(EgressHistory::fold(Some(&refused)), history(40, false));
     }
 
     #[test]
@@ -804,6 +926,28 @@ mod tests {
         // launcher is released only after that write.
         let prepared = generation(history(5, false), true, "prepared");
         assert_eq!(EgressHistory::fold(Some(&prepared)), history(5, false));
+    }
+
+    /// A splice granted 0 refuses every connection. A generation that had
+    /// one and was killed before `stop` spliced nothing, so the total it
+    /// carried is still exact. This is the open that only cancels, pauses,
+    /// or asks Pi.
+    #[test]
+    fn history_keeps_the_count_when_a_killed_splice_was_granted_nothing() {
+        for phase in ["released", "opened", "stopped", "uncertain"] {
+            let killed = granted(history(5, false), Some(0), phase);
+            assert_eq!(
+                EgressHistory::fold(Some(&killed)),
+                history(5, false),
+                "{phase}"
+            );
+        }
+        // One connection of allowance is enough to owe a count.
+        let killed = granted(history(5, false), Some(1), "opened");
+        assert_eq!(EgressHistory::fold(Some(&killed)), history(5, true));
+        // An earlier unknown stays unknown.
+        let killed = granted(history(5, true), Some(0), "opened");
+        assert_eq!(EgressHistory::fold(Some(&killed)), history(5, true));
     }
 
     #[test]
@@ -839,22 +983,31 @@ mod tests {
             "phase": "stopped",
             "modelEgress": {"allowance": 40, "accepted": 2, "refused": 0, "scope": "generation"},
         });
-        assert!(EgressHistory::fold(Some(&interim)).unknown);
+        assert_eq!(EgressHistory::fold(Some(&interim)), history(0, true));
         for damaged in [
-            serde_json::json!({"accepted": "5", "unknown": false, "splice": true}),
-            serde_json::json!({"accepted": -1, "unknown": false, "splice": true}),
-            serde_json::json!({"accepted": 5, "unknown": "no", "splice": true}),
-            serde_json::json!({"accepted": 5, "unknown": false}),
-            serde_json::json!([5, false, true]),
+            serde_json::json!({"accepted": "5", "unknown": false, "refused": false, "splice": true, "allowance": 40}),
+            serde_json::json!({"accepted": -1, "unknown": false, "refused": false, "splice": true, "allowance": 40}),
+            serde_json::json!({"accepted": 5, "unknown": "no", "refused": false, "splice": true, "allowance": 40}),
+            serde_json::json!({"accepted": 5, "unknown": false, "refused": false, "allowance": 40}),
+            serde_json::json!({"accepted": 5, "unknown": false, "splice": true, "allowance": 40}),
+            serde_json::json!({"accepted": 5, "unknown": false, "refused": 0, "splice": true, "allowance": 40}),
+            serde_json::json!([5, false, false, true, 40]),
             Value::Null,
         ] {
-            let record = serde_json::json!({"phase": "stopped", "modelEgressHistory": damaged});
+            let mut record = generation(history(5, false), true, "stopped");
+            record["modelEgressHistory"] = damaged;
             assert!(EgressHistory::fold(Some(&record)).unknown, "{record}");
         }
         for count in [
             serde_json::json!({"allowance": 40, "refused": 0}),
-            serde_json::json!({"accepted": "7"}),
-            serde_json::json!({"accepted": -7}),
+            serde_json::json!({"allowance": 40, "accepted": "7", "refused": 0}),
+            serde_json::json!({"allowance": 40, "accepted": -7, "refused": 0}),
+            serde_json::json!({"allowance": 40, "accepted": 7}),
+            serde_json::json!({"accepted": 7, "refused": 0}),
+            // More spliced than the splice allowed.
+            serde_json::json!({"allowance": 40, "accepted": 41, "refused": 0}),
+            // Not the allowance this generation was granted.
+            serde_json::json!({"allowance": 80, "accepted": 7, "refused": 0}),
             Value::Null,
         ] {
             let mut record = generation(history(5, false), true, "stopped");
@@ -866,19 +1019,167 @@ mod tests {
         assert!(EgressHistory::fold(Some(&overflow)).unknown);
     }
 
+    /// The record names its splice in the history, in the endpoint
+    /// configuration, and in the proxy directory. A record where those
+    /// disagree is not evidence that nothing was spliced. The first case is
+    /// the one that used to read as a clean zero: an opened generation with
+    /// an endpoint and a proxy directory whose history says "no splice".
+    #[test]
+    fn history_is_unknown_when_the_record_contradicts_itself_about_the_splice() {
+        let mut says_no_splice = generation(history(0, false), true, "opened");
+        says_no_splice["modelEgressHistory"] = history(0, false).record(None);
+        let folded = EgressHistory::fold(Some(&says_no_splice));
+        assert_eq!(folded, history(0, true), "{says_no_splice}");
+        assert_eq!(model_connection_allowance(Some(40), folded, false), 0);
+
+        let mut no_directory = generation(history(5, false), true, "stopped");
+        no_directory
+            .as_object_mut()
+            .unwrap()
+            .remove("proxyDirectory");
+        let mut no_endpoint = generation(history(5, false), true, "stopped");
+        no_endpoint["configuration"]["egress"] = serde_json::json!({"mode": "denied"});
+        let mut no_configuration = generation(history(5, false), true, "stopped");
+        no_configuration
+            .as_object_mut()
+            .unwrap()
+            .remove("configuration");
+        let mut stray_directory = generation(history(5, false), false, "stopped");
+        stray_directory["proxyDirectory"] = serde_json::json!("/tmp/sy-x");
+        let mut stray_endpoint = generation(history(5, false), false, "stopped");
+        stray_endpoint["configuration"]["egress"]["mode"] = serde_json::json!("model-endpoint");
+        let stray_count = counted(generation(history(5, false), false, "stopped"), 0);
+        let mut no_allowance = generation(history(5, false), true, "stopped");
+        no_allowance["modelEgressHistory"]["allowance"] = Value::Null;
+        let mut stray_allowance = generation(history(5, false), false, "stopped");
+        stray_allowance["modelEgressHistory"]["allowance"] = serde_json::json!(0);
+        for (name, record) in [
+            ("no proxy directory", no_directory),
+            ("no endpoint", no_endpoint),
+            ("no configuration", no_configuration),
+            ("proxy directory without a splice", stray_directory),
+            ("endpoint without a splice", stray_endpoint),
+            ("count without a splice", stray_count),
+            ("splice without an allowance", no_allowance),
+            ("allowance without a splice", stray_allowance),
+        ] {
+            // With and without a count: the count does not repair the record.
+            assert!(
+                EgressHistory::fold(Some(&record)).unknown,
+                "{name}: {record}"
+            );
+            let with_count = counted(record, 1);
+            assert!(
+                EgressHistory::fold(Some(&with_count)).unknown,
+                "{name}: {with_count}"
+            );
+        }
+        // Even `"prepared"` does not excuse a contradiction.
+        let mut prepared = generation(history(5, false), true, "prepared");
+        prepared["modelEgressHistory"] = history(5, false).record(None);
+        assert!(EgressHistory::fold(Some(&prepared)).unknown);
+    }
+
+    /// A refused connection is evidence the next generation must still see.
+    /// The record it was written to is replaced at the next open.
+    #[test]
+    fn history_keeps_a_refusal_in_every_later_generation() {
+        let mut exhausted = counted(generation(history(0, false), true, "stopped"), 40);
+        exhausted["modelEgress"]["refused"] = serde_json::json!(3);
+        exhausted["modelEgress"]["reason"] = serde_json::json!("runtime_budget_exhausted");
+        // Refused connections were never spliced, so the total is 40.
+        let second_open = EgressHistory::fold(Some(&exhausted));
+        assert_eq!(second_open, refused(40, false));
+        // The second generation refuses nothing itself. The flag stays.
+        let mut second = granted(second_open, Some(0), "stopped");
+        second["modelEgress"] = serde_json::json!({
+            "allowance": 0, "accepted": 0, "refused": 0, "scope": "mission",
+        });
+        assert!(
+            !second["modelEgress"]
+                .as_object()
+                .unwrap()
+                .contains_key("reason")
+        );
+        let third_open = EgressHistory::fold(Some(&second));
+        assert_eq!(third_open, refused(40, false));
+        // Through a generation with no splice, one that was killed, and one
+        // that never ran.
+        for record in [
+            generation(third_open, false, "stopped"),
+            generation(third_open, true, "opened"),
+            generation(third_open, true, "prepared"),
+        ] {
+            assert!(EgressHistory::fold(Some(&record)).refused, "{record}");
+        }
+        // Either mark alone is enough.
+        let mut count_only = counted(generation(history(0, false), true, "stopped"), 40);
+        count_only["modelEgress"]["refused"] = serde_json::json!(1);
+        assert!(EgressHistory::fold(Some(&count_only)).refused);
+        let mut reason_only = counted(generation(history(0, false), true, "stopped"), 40);
+        reason_only["modelEgress"]["reason"] = serde_json::json!("runtime_budget_exhausted");
+        assert!(EgressHistory::fold(Some(&reason_only)).refused);
+        // A count whose `refused` cannot be read is not "none refused".
+        let mut unreadable = counted(generation(history(0, false), true, "stopped"), 40);
+        unreadable["modelEgress"]["refused"] = serde_json::json!("0");
+        assert_eq!(EgressHistory::fold(Some(&unreadable)), refused(0, true));
+        // A history that cannot be read still passes a refusal on.
+        let mut damaged = exhausted.clone();
+        damaged["modelEgressHistory"] = serde_json::json!({"accepted": "x"});
+        assert_eq!(EgressHistory::fold(Some(&damaged)), refused(0, true));
+        let mut flag_only = generation(history(0, false), true, "stopped");
+        flag_only["modelEgressHistory"] = serde_json::json!({"refused": true});
+        assert_eq!(EgressHistory::fold(Some(&flag_only)), refused(0, true));
+    }
+
+    #[test]
+    fn allowance_after_a_refusal_is_zero() {
+        // A refusal on a splice that was granted 0 leaves the total below
+        // the cap. The attempt is exhausted all the same.
+        assert_eq!(
+            model_connection_allowance(Some(40), refused(3, false), false),
+            0
+        );
+        assert_eq!(
+            model_connection_allowance(Some(40), refused(40, false), false),
+            0
+        );
+        assert_eq!(
+            model_connection_allowance(Some(40), history(3, false), false),
+            37
+        );
+    }
+
     #[test]
     fn exhaustion_is_read_from_the_recorded_reason() {
         let open = counted(generation(history(0, false), true, "stopped"), 40);
         assert!(!model_egress_exhausted(&open));
-        let mut refused = open.clone();
-        refused["modelEgress"]["refused"] = serde_json::json!(1);
-        refused["modelEgress"]["reason"] = serde_json::json!("runtime_budget_exhausted");
-        assert!(model_egress_exhausted(&refused));
+        let mut exhausted = open.clone();
+        exhausted["modelEgress"]["refused"] = serde_json::json!(1);
+        exhausted["modelEgress"]["reason"] = serde_json::json!("runtime_budget_exhausted");
+        assert!(model_egress_exhausted(&exhausted));
         assert!(!model_egress_exhausted(&Value::Null));
         assert!(!model_egress_exhausted(&generation(
             history(0, false),
             false,
             "stopped"
         )));
+    }
+
+    /// The generation after a refusal has no refusal of its own. Its record
+    /// reads as exhausted from the first write, before any bridge call.
+    #[test]
+    fn exhaustion_is_read_from_an_earlier_generations_refusal() {
+        for phase in ["prepared", "released", "opened", "stopped"] {
+            let later = granted(refused(40, false), Some(0), phase);
+            assert!(model_egress_exhausted(&later), "{phase}");
+        }
+        let mut counted_later = granted(refused(40, false), Some(0), "stopped");
+        counted_later["modelEgress"] = serde_json::json!({
+            "allowance": 0, "accepted": 0, "refused": 0, "scope": "mission",
+        });
+        assert!(model_egress_exhausted(&counted_later));
+        let no_splice = generation(refused(40, false), false, "opened");
+        assert!(model_egress_exhausted(&no_splice));
     }
 }

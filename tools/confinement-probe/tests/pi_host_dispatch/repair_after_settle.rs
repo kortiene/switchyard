@@ -49,24 +49,31 @@ fn proven_bridge_with_pending_repair() -> (World, Host) {
     (world, host)
 }
 
+/// The next owner generation is not the settled bridge. It sends the repair,
+/// Pi accepts it, and the row holds Pi's receipt.
 #[test]
-fn repair_after_proven_stop_stays_pending_and_reopen_can_deliver_it() {
+fn repair_after_proven_stop_stays_pending_and_the_next_generation_delivers_it() {
     let (world, host) = proven_bridge_with_pending_repair();
     drop(host);
     let mut host = world.reopen();
-    match host.dispatch_pending(&world.mission) {
-        Ok(_) => {}
-        Err(error) => assert_ne!(
-            error.category(),
-            "repair_after_settle",
-            "a new generation is not the settled bridge: {error}"
-        ),
-    }
-    let state = command_state(&host, &world.mission, "request_changes");
-    assert!(
-        state == "pending" || state == "acknowledged" || state == "reconciled",
-        "repair must stay deliverable, got {state}"
+    let delivered = host
+        .dispatch_pending(&world.mission)
+        .expect("a new generation delivers the repair");
+    assert!(delivered >= 1, "nothing was dispatched");
+    assert_eq!(
+        command_state(&host, &world.mission, "request_changes"),
+        "acknowledged"
     );
+    let receipt: String = rusqlite::Connection::open(world.db())
+        .unwrap()
+        .query_row(
+            "SELECT runtime_receipt_json FROM commands WHERE kind='request_changes'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let receipt: serde_json::Value = serde_json::from_str(&receipt).unwrap();
+    assert_eq!(receipt["adapter"], "pi-confined-v1", "{receipt}");
 }
 
 /// A stopped bridge cannot be asked. Cancel there supersedes only work a
