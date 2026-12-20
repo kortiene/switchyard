@@ -378,7 +378,7 @@ impl PiBridge {
         let mut effects = 0;
         loop {
             if crate::operator_stop_requested() {
-                return Err(Error::guard("operator stop"));
+                return Err(Error::guard(crate::error::OPERATOR_STOP_CALL));
             }
             let remaining = limit.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {

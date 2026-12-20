@@ -207,9 +207,7 @@ impl Host {
         // is launched once. Nothing is launched and nothing is recorded. The
         // stop path clears the flag before it opens a bridge to stop.
         if crate::operator_stop_requested() {
-            return Err(Error::guard(
-                "operator stop was requested; the confined bridge was not opened",
-            ));
+            return Err(Error::guard(crate::error::OPERATOR_STOP_NO_OPEN));
         }
         #[cfg(feature = "test-fixtures")]
         if self.confined_mut()?.take_interrupt_next_open() {
@@ -355,8 +353,10 @@ impl Host {
             // Ctrl-C made the inspect return at once. The bridge was not
             // asked, so nothing is known about the turn and nothing is
             // recorded about it. The stop path that follows settles the
-            // mission on this bridge.
-            Err(error) if crate::operator_stop_requested() => return Err(error),
+            // mission on this bridge. The error is what says so. An inspect
+            // that failed for another reason while the stop was pending is
+            // unreadable like any other.
+            Err(error) if error.is_operator_stop() => return Err(error),
             Err(_) => {
                 self.admit_unsettled_turn(mission_id, "unreadable")?;
                 return Ok(());
@@ -702,15 +702,24 @@ impl Host {
 
     fn confined_history(&mut self, mission: &MissionRecord) -> Result<()> {
         let result = self.check_confined_history(mission);
+        #[cfg(feature = "test-fixtures")]
+        if self
+            .confined_mut()?
+            .take_interrupt_at(crate::CtrlCPoint::AfterHistoryCheck)
+        {
+            crate::request_operator_stop();
+        }
         // Ctrl-C makes the outstanding inspect return at once. That is not
         // a disagreement between the host and Pi, and the bridge did
         // nothing wrong, so no uncertainty is recorded for it. The error is
         // still returned, and the stop path that follows settles the
-        // mission.
+        // mission. The error is what says so, not the flag: a disagreement
+        // found while the stop is pending is recorded like any other,
+        // because the stop path does not run this check again.
         if let Err(error) = &result
             && !error.is_transient()
             && !mission.phase.is_terminal()
-            && !crate::operator_stop_requested()
+            && !error.is_operator_stop()
         {
             self.uncertainty(mission, AttentionReason::ExecutionUncertain)?;
         }
@@ -1634,7 +1643,7 @@ impl Host {
     }
 
     /// Ctrl-C arrives at `point` inside this host, once. The confinement
-    /// probe cannot time a signal into either point.
+    /// probe cannot time a signal into any of these points.
     #[cfg(feature = "test-fixtures")]
     pub fn press_ctrl_c_at_for_test(&mut self, point: crate::CtrlCPoint) -> Result<()> {
         self.confined_mut()?.interrupt_at(point);

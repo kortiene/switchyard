@@ -893,6 +893,102 @@ fn ctrl_c_during_the_inspect_after_an_open_records_no_unsettled_turn() {
     );
 }
 
+/// A real disagreement and Ctrl-C together. The receipt the host stored for
+/// an acknowledged command no longer matches Pi's, and Ctrl-C arrives after
+/// the history check found that and before its result is classified. The
+/// stop path that follows does not run the check again, so the record made
+/// here is the only one there will be. The guard used to read the stop flag
+/// and not the error, and the disagreement was recorded nowhere.
+#[test]
+fn a_history_disagreement_found_while_ctrl_c_is_pending_is_recorded() {
+    let (world, mut host) = World::new("answer");
+    idle_bridge(&mut host, &world.mission);
+    let (state, _, receipt) = stored_command(&world.db(), "approve_plan");
+    assert_eq!(state, "acknowledged");
+    let mut receipt: Value = serde_json::from_str(&receipt.unwrap()).unwrap();
+    receipt["tampered"] = Value::Bool(true);
+    let changed = rusqlite::Connection::open(world.db())
+        .unwrap()
+        .execute(
+            "UPDATE commands SET runtime_receipt_json=?1 WHERE kind='approve_plan'",
+            [receipt.to_string()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    host.press_ctrl_c_at_for_test(switchyard_core::CtrlCPoint::AfterHistoryCheck)
+        .unwrap();
+    let ctrl_c = CtrlC;
+    let error = host.dispatch_pending(&world.mission).unwrap_err();
+    let pressed = switchyard_core::operator_stop_requested();
+    drop(ctrl_c);
+    assert!(pressed, "Ctrl-C did not arrive after the history check");
+    assert!(
+        error.to_string().contains("receipt disagreement"),
+        "{error}"
+    );
+    let after = host.snapshot(&world.mission).unwrap();
+    assert_eq!(after.phase, Phase::NeedsAttention, "{}", after.to_json());
+    assert_eq!(
+        after.to_json()["attentionReason"],
+        "execution_uncertain",
+        "{}",
+        after.to_json()
+    );
+    assert_eq!(
+        commands_of_kind(&host, &world.mission, "detect_uncertainty"),
+        1
+    );
+}
+
+/// The inspect after an open fails for a reason of its own while Ctrl-C is
+/// pending: one request id it has to name is longer than a host frame, so
+/// the bridge could not be asked about the previous generation's turn. That
+/// is `unsettled_turn` with `unreadable`, as it is without the stop. The
+/// guard used to read the stop flag and not the error, and recorded nothing.
+#[test]
+fn an_inspect_after_an_open_that_fails_while_ctrl_c_is_pending_is_unreadable() {
+    let (world, mut host) = World::new("answer");
+    idle_bridge(&mut host, &world.mission);
+    drop(host);
+    let changed = rusqlite::Connection::open(world.db())
+        .unwrap()
+        .execute(
+            "UPDATE commands SET request_id=?1 WHERE kind='start_planning'",
+            ["r".repeat(70_000)],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let mut host = world.reopen();
+    host.press_ctrl_c_at_for_test(switchyard_core::CtrlCPoint::AfterOpen)
+        .unwrap();
+    let ctrl_c = CtrlC;
+    // Poll is the open. What the poll returns after it is not the subject.
+    let polled = host
+        .poll_runtime(&world.mission)
+        .map(|_| ())
+        .map_err(|error| error.to_string());
+    let pressed = switchyard_core::operator_stop_requested();
+    drop(ctrl_c);
+    assert!(pressed, "Ctrl-C did not arrive after the open: {polled:?}");
+    let after = host.snapshot(&world.mission).unwrap();
+    // The snapshot carries the long request id, so only parts are printed.
+    let lifecycle = after.to_json()["piHost"]["lifecycle"].clone();
+    assert_eq!(
+        lifecycle["recovered"]["proven"], true,
+        "the open did not prove the previous generation dead ({polled:?}): {lifecycle}"
+    );
+    assert_eq!(
+        after.phase,
+        Phase::NeedsAttention,
+        "the poll returned {polled:?}: {lifecycle}"
+    );
+    assert_eq!(after.to_json()["attentionReason"], "unsettled_turn");
+    assert_eq!(
+        commands_of_kind(&host, &world.mission, "detect_uncertainty"),
+        1
+    );
+}
+
 /// The cgroup proof of a cancel is the receipt of `confirm_cancelled`, and
 /// the two are one write. The receipt used to be stored by a second
 /// transaction, so a failure between them left the mission `cancelled` with

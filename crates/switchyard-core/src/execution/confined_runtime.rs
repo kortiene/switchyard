@@ -65,6 +65,9 @@ pub enum CtrlCPoint {
     /// The settle has stopped and proved the bridge and made its last
     /// check. The verification fact has not reached its admission boundary.
     BeforeSettleFact,
+    /// The history check of a dispatch has returned. Its result has not
+    /// been classified.
+    AfterHistoryCheck,
 }
 
 impl ConfinedRuntime {
