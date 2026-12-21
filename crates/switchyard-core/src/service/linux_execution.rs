@@ -202,6 +202,7 @@ mod os {
     use std::fs;
     use std::io::{BufRead, BufReader, Write};
     use std::os::fd::OwnedFd;
+    use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, ChildStdin, Command, Stdio};
     use std::sync::mpsc::{self, Receiver};
@@ -2989,6 +2990,141 @@ mod os {
         );
     }
 
+    /// A Ctrl-C at a terminal is sent to its whole foreground group. The
+    /// writer's supervisor has to outlive it, so that the stop path closes
+    /// its stdin and the result it then writes becomes the receipt. It used
+    /// to be in the host's group and died of the signal with no result.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_terminal_interrupt_leaves_the_supervisor_to_write_its_result() {
+        use crate::execution::confined_pi::foreground_group::{self, Group};
+        let Some(dir) = foreground_group::host_directory() else {
+            let dir = tempfile::tempdir().unwrap();
+            let mut group = Group::start(
+                concat!(
+                    module_path!(),
+                    "::pi_linux_terminal_interrupt_leaves_the_supervisor_to_write_its_result"
+                ),
+                dir.path(),
+            );
+            assert_eq!(group.heard(), "HELD");
+            group.interrupt();
+            group.assert_host_passed();
+            return;
+        };
+        let (mut host, mission, start_id, leaf) = host_with_started_writer(&dir, "terminal");
+        let writer = supervised_stand_in(&host, &start_id, &leaf, &dir);
+        foreground_group::assert_interruptible(writer.child.id());
+        let session = host.linux.as_mut().unwrap();
+        session.active.insert(start_id.clone(), writer);
+        foreground_group::say("HELD");
+        foreground_group::await_interrupt();
+
+        host.stop_confined_linux_writers(&mission).unwrap();
+
+        let effect = host.store.linux_effect(&start_id).unwrap().unwrap();
+        assert_eq!(effect.state, "completed");
+        let receipt: Value = serde_json::from_str(effect.receipt_json.as_deref().unwrap()).unwrap();
+        assert_eq!(receipt["disposition"], "cancelled", "{receipt}");
+        assert_eq!(
+            receipt["result"]["stdout"], "written by the supervisor",
+            "the receipt is not the supervisor's: {receipt}"
+        );
+    }
+
+    /// A supervisor outside the host's group still ends with its host: the
+    /// kill closes its stdin, and it stops as it does for a cancel.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_host_sigkill_ends_a_supervisor_the_terminal_does_not_reach() {
+        use crate::execution::confined_pi::foreground_group::{self, Group, Process};
+        let Some(dir) = foreground_group::host_directory() else {
+            let dir = tempfile::tempdir().unwrap();
+            let mut group = Group::start(
+                concat!(
+                    module_path!(),
+                    "::pi_linux_host_sigkill_ends_a_supervisor_the_terminal_does_not_reach"
+                ),
+                dir.path(),
+            );
+            let supervisor = Process::running(group.heard().parse().unwrap());
+            group.kill_host();
+            supervisor.assert_ends();
+            assert!(dir.path().join("scratch/result.json").is_file());
+            return;
+        };
+        let (host, _, start_id, leaf) = host_with_started_writer(&dir, "killed");
+        let writer = supervised_stand_in(&host, &start_id, &leaf, &dir);
+        let pid = Pid::from_child(&writer.child);
+        assert_eq!(
+            rustix::process::getpgid(Some(pid)).unwrap(),
+            pid,
+            "the supervisor does not lead a process group of its own"
+        );
+        foreground_group::say(&writer.child.id().to_string());
+        foreground_group::await_kill();
+    }
+
+    /// What `spawn_supervisor` starts, up to its STARTED, with a script in
+    /// place of the helper. The script keeps to the helper's side of the
+    /// protocol: when its stdin closes it writes a `cancelled` result.
+    #[cfg(all(test, feature = "pi-contract"))]
+    fn supervised_stand_in(
+        host: &Host,
+        start_id: &str,
+        leaf: &CgroupIdentity,
+        dir: &Path,
+    ) -> ActiveExec {
+        use crate::execution::confined_pi::foreground_group::DEFAULT_SIGINT;
+        use std::os::unix::fs::PermissionsExt;
+        let helper = dir.join("helper");
+        fs::write(
+            &helper,
+            format!(
+                r#"#!/usr/bin/python3 -I
+{DEFAULT_SIGINT}
+result = sys.argv[sys.argv.index("--result") + 1]
+print("READY", flush=True)
+assert sys.stdin.readline() == "GO\n"
+print("ENTERED\nSTARTED", flush=True)
+sys.stdin.read()
+with open(result, "w") as file:
+    file.write('{{"disposition":"cancelled","stdout":"written by the supervisor"}}')
+"#
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let scratch = dir.join("scratch");
+        fs::create_dir(&scratch).unwrap();
+        let mut config = host.linux.as_ref().unwrap().config.clone();
+        config.helper = helper;
+        let effect = host.store.linux_effect(start_id).unwrap().unwrap();
+        let operation = LinuxOperation::ExecStart {
+            argv: vec!["/bin/true".into()],
+        };
+        let request = LinuxExecutionRequest {
+            binding: RuntimeBinding {
+                mission_id: effect.mission_id,
+                attempt_id: effect.attempt_id,
+                session_id: effect.session_id,
+                generation: effect.started_generation,
+            },
+            tool_task_id: "start".into(),
+            effect_key: "stand-in".into(),
+            capability_scope: operation.scope().into(),
+            deadline_ms: crate::domain::now_ms() + 30_000,
+            operation,
+        };
+        let mut writer = spawn_supervisor(&config, leaf, dir, &scratch, &request).unwrap();
+        let line = |writer: &ActiveExec| wait_line(&writer.lines, Duration::from_secs(10));
+        assert_eq!(line(&writer).unwrap(), "READY");
+        writeln!(writer.stdin.as_mut().unwrap(), "GO").unwrap();
+        assert_eq!(line(&writer).unwrap(), "ENTERED");
+        assert_eq!(line(&writer).unwrap(), "STARTED");
+        writer
+    }
+
     /// A started writer row with a recorded leaf, and the session that
     /// supervises it. The leaf is a directory whose `cgroup.events` the test
     /// writes, so proving it needs no cgroup delegation.
@@ -3359,10 +3495,16 @@ mod os {
             command.arg("--");
             command.args(argv);
         }
+        // A process group of its own, set before the exec. A Ctrl-C at a
+        // terminal goes to the whole foreground group, and it is for the
+        // host alone: the stop path closes this stdin, and the supervisor
+        // then writes the writer's result. The launcher it starts inherits
+        // the group. The host's death still ends it, by closing its stdin.
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .process_group(0)
             .spawn()
             .map_err(|error| Error::guard(format!("cannot spawn linux supervisor: {error}")))?;
         let pid = Pid::from_raw(

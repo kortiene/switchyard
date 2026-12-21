@@ -6,6 +6,8 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1245,6 +1247,11 @@ struct HeldWait {
 }
 
 fn held_foreground_wait() -> HeldWait {
+    held_foreground_wait_with(|_| {})
+}
+
+/// As [`held_foreground_wait`], with the last word on the command that waits.
+fn held_foreground_wait_with(prepare: impl FnOnce(&mut Command)) -> HeldWait {
     for key in CONFINED_ENV {
         require_env(key);
     }
@@ -1329,7 +1336,8 @@ fn held_foreground_wait() -> HeldWait {
         .unwrap()
         .to_string();
     let payload = json!({"planDigest": digest}).to_string();
-    let mut child = Command::new(bin())
+    let mut command = Command::new(bin());
+    command
         .args([
             "mission",
             "command",
@@ -1349,9 +1357,9 @@ fn held_foreground_wait() -> HeldWait {
         .env("SWITCHYARD_CONFINED_FIXTURE", "process-hold")
         .env_remove("SWITCHYARD_MODEL_ENDPOINT")
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    prepare(&mut command);
+    let mut child = command.spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         let phase: String = rusqlite::Connection::open(&db)
@@ -1423,17 +1431,22 @@ fn catches_sigint(pid: u32) -> Option<bool> {
 /// after the stop. The record is replaced by rename, so a read sees a whole
 /// one. These tests give a ledger one mission, so there is one record.
 fn bridge_control(db: &Path) -> Option<(u64, String)> {
+    let record = bridge_record(db)?;
+    Some((
+        record["generation"].as_u64()?,
+        record["phase"].as_str()?.to_owned(),
+    ))
+}
+
+/// The whole bridge control record of this ledger.
+fn bridge_record(db: &Path) -> Option<Value> {
     let db = std::fs::canonicalize(db).ok()?;
     let root = db
         .parent()?
         .join(format!("{}.pi-bridge", db.file_name()?.to_str()?));
     std::fs::read_dir(root).ok()?.flatten().find_map(|session| {
         let record = std::fs::read_to_string(session.path().join("current.json")).ok()?;
-        let record: Value = serde_json::from_str(&record).ok()?;
-        Some((
-            record["generation"].as_u64()?,
-            record["phase"].as_str()?.to_owned(),
-        ))
+        serde_json::from_str(&record).ok()
     })
 }
 
@@ -2108,4 +2121,391 @@ fn cli_sigkill_mid_turn_reopens_uncertain_and_cancel_needs_proof() {
         .expect("confirm_cancelled")["receipt"]
         .clone();
     assert_eq!(receipt["proven"], true, "{receipt}");
+}
+
+/// A terminal of the test's own. The command attached to it leads a session
+/// with this as its controlling terminal, so its process group is the
+/// foreground group, and a Ctrl-C typed here goes to that group. The other
+/// SIGINT tests signal one pid, which is not what a terminal does.
+struct Terminal(OwnedFd);
+
+impl Terminal {
+    fn attach(command: &mut Command) -> Self {
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: the descriptors are checked before they are owned. The
+        // closure only makes the two system calls between fork and exec, and
+        // stdin is the terminal by then.
+        unsafe {
+            let opened = libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
+            let (master, slave) = (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave));
+            for fd in [&master, &slave] {
+                let set = libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+                assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+            }
+            command.stdin(slave).pre_exec(|| {
+                if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+            Self(master)
+        }
+    }
+
+    /// Type Ctrl-C. The foreground group has to be the one `host` leads,
+    /// with nothing in it but `host` and what it started.
+    fn ctrl_c(&self, host: u32) {
+        // SAFETY: reads the foreground group of an open terminal.
+        let foreground = unsafe { libc::tcgetpgrp(self.0.as_raw_fd()) };
+        assert_eq!(u32::try_from(foreground).unwrap(), host);
+        let all = processes();
+        let ours = below(&all, host);
+        for process in &all {
+            assert!(
+                process.group != host || ours.contains(process),
+                "{process:?} is not of this test"
+            );
+        }
+        let typed = std::fs::File::from(self.0.try_clone().unwrap()).write(b"\x03");
+        assert_eq!(typed.unwrap(), 1);
+    }
+}
+
+/// A process that has not ended. A zombie has.
+#[derive(Clone, Debug, PartialEq)]
+struct Process {
+    pid: u32,
+    /// With the pid, this names one process also after the pid is reused.
+    start: String,
+    parent: u32,
+    group: u32,
+}
+
+fn process(pid: u32) -> Option<Process> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let fields: Vec<_> = stat.rsplit_once(") ")?.1.split_whitespace().collect();
+    if matches!(fields[0], "Z" | "X") {
+        return None;
+    }
+    Some(Process {
+        pid,
+        start: fields[19].to_owned(),
+        parent: fields[1].parse().ok()?,
+        group: fields[2].parse().ok()?,
+    })
+}
+
+fn processes() -> Vec<Process> {
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| process(entry.file_name().to_str()?.parse().ok()?))
+        .collect()
+}
+
+/// `root` and everything below it.
+fn descendants(root: u32) -> Vec<Process> {
+    below(&processes(), root)
+}
+
+fn below(all: &[Process], root: u32) -> Vec<Process> {
+    let mut found: Vec<Process> = all.iter().filter(|p| p.pid == root).cloned().collect();
+    let mut next = 0;
+    while next < found.len() {
+        let parent = found[next].pid;
+        found.extend(all.iter().filter(|p| p.parent == parent).cloned());
+        next += 1;
+    }
+    found
+}
+
+/// None of `started` is left, and every leaf reads empty or was removed,
+/// which the kernel allows only for an empty one.
+fn assert_no_survivors(started: &[Process], leaves: &[&Path]) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let left: Vec<_> = started
+            .iter()
+            .filter(|was| process(was.pid).is_some_and(|now| now.start == was.start))
+            .collect();
+        let populated: Vec<_> = leaves
+            .iter()
+            .filter(|leaf| {
+                std::fs::read_to_string(leaf.join("cgroup.events"))
+                    .is_ok_and(|events| !events.lines().any(|line| line == "populated 0"))
+            })
+            .collect();
+        if left.is_empty() && populated.is_empty() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "survivors {left:?}, populated leaves {populated:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The one process start of a held wait, once its writer is running.
+struct HeldWriter {
+    supervisor: u32,
+    leaf: std::path::PathBuf,
+}
+
+fn held_writer(db: &Path, child: &mut Reaped) -> HeldWriter {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let running = rusqlite::Connection::open(db).unwrap().query_row(
+            "SELECT launcher_pid, cgroup_path FROM linux_execution_effects WHERE state='running'",
+            [],
+            |row| Ok((row.get(0)?, row.get::<_, String>(1)?)),
+        );
+        if let Ok((supervisor, leaf)) = running {
+            return HeldWriter {
+                supervisor,
+                leaf: leaf.into(),
+            };
+        }
+        child.running("its writer ran");
+        assert!(Instant::now() < deadline, "no writer is running");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// State and receipt of the one writer row.
+fn writer_outcome(db: &Path) -> (String, Option<Value>) {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .query_row(
+            "SELECT state, receipt_json FROM linux_execution_effects",
+            [],
+            |row| Ok((row.get(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .map(|(state, receipt)| (state, receipt.map(|r| serde_json::from_str(&r).unwrap())))
+        .unwrap()
+}
+
+/// The outer process and the leaf of the bridge that is up.
+fn bridge_process(db: &Path) -> (Process, std::path::PathBuf) {
+    let record = bridge_record(db).expect("a bridge record");
+    let pid = record["supervisor"]["pid"].as_u64().expect("bridge pid");
+    let process = process(u32::try_from(pid).unwrap()).expect("the bridge is running");
+    assert_eq!(record["supervisor"]["start"], process.start, "{record}");
+    let leaf = record["cgroup"]["path"].as_str().expect("bridge leaf");
+    (process, leaf.into())
+}
+
+/// The command reported a confirmed cancel, and the ledger holds the proof.
+fn assert_cancelled_with_proof(output: &std::process::Output, db: &Path, mission: &str) {
+    let stdout = serde_json::from_slice::<Value>(&output.stdout).unwrap_or(Value::Null);
+    assert!(
+        output.status.success(),
+        "stderr {} stdout {stdout}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout["composedScenario"], "cancelled", "{stdout}");
+    assert_eq!(stdout["mission"]["phase"], "cancelled", "{stdout}");
+    let export = switchyard_core::Host::export_document(db, mission, "s2-2").unwrap();
+    let commands = export["commands"].as_array().unwrap();
+    let receipt = &commands
+        .iter()
+        .find(|command| command["kind"] == "confirm_cancelled")
+        .expect("confirm_cancelled")["receipt"];
+    assert_eq!(receipt["proven"], true, "{receipt}");
+    assert!(receipt["cgroup"].is_object(), "{receipt}");
+    // The host ended the bridge and proved it, in its own record as well.
+    let record = bridge_record(db).unwrap();
+    assert_eq!(record["phase"], "stopped", "{record}");
+    assert_eq!(record["termination"]["proven"], true, "{record}");
+}
+
+/// Ctrl-C typed at the terminal while a writer is held (#249). Only the host
+/// gets it. The stop path then closes the supervisor's stdin, and what the
+/// supervisor writes about the writer it ended is the receipt. The
+/// supervisor used to die of the same Ctrl-C, and the row ended `uncertain`
+/// with no receipt.
+#[test]
+fn cli_terminal_ctrl_c_with_a_writer_held_keeps_the_supervisors_receipt() {
+    let mut terminal = None;
+    let HeldWait {
+        _tmp,
+        db,
+        mission,
+        child,
+    } = held_foreground_wait_with(|command| terminal = Some(Terminal::attach(command)));
+    let terminal = terminal.unwrap();
+    let mut child = Reaped(Some(child));
+    let writer = held_writer(&db, &mut child);
+    let (bridge, bridge_leaf) = bridge_process(&db);
+    let host = child.running("Ctrl-C");
+    let started = descendants(host);
+    for pid in [writer.supervisor, bridge.pid] {
+        assert!(started.iter().any(|p| p.pid == pid), "{pid}: {started:?}");
+    }
+
+    terminal.ctrl_c(host);
+
+    let output = child.finish();
+    assert_cancelled_with_proof(&output, &db, &mission);
+    let (state, receipt) = writer_outcome(&db);
+    assert_eq!(state, "completed", "{receipt:?}");
+    let receipt = receipt.expect("the writer's receipt");
+    assert_eq!(receipt["disposition"], "cancelled", "{receipt}");
+    // Only the supervisor's own result says these. The receipt the host
+    // writes when there is no result has the disposition alone.
+    assert_eq!(receipt["result"]["disposition"], "cancelled", "{receipt}");
+    assert_eq!(receipt["result"]["workloadEntered"], true, "{receipt}");
+    assert_eq!(receipt["result"]["quiescenceProven"], true, "{receipt}");
+    assert_eq!(
+        receipt["cgroup"]["path"].as_str().map(Path::new),
+        Some(writer.leaf.as_path()),
+        "{receipt}"
+    );
+    assert_no_survivors(&started, &[&writer.leaf, &bridge_leaf]);
+}
+
+/// The same Ctrl-C while the model holds the turn and no writer is in
+/// flight. The bridge must not get it: the stop path ends the bridge.
+///
+/// This test holds the write lock of the ledger from before the key until it
+/// has looked. The host cannot admit the cancel in between, so it has
+/// stopped nothing yet, and a bridge that is gone was ended by the signal.
+#[test]
+fn cli_terminal_ctrl_c_with_no_writer_leaves_the_bridge_to_the_stop_path() {
+    for key in CONFINED_ENV {
+        require_env(key);
+    }
+    let stub = ModelStub::start(BriefReply::Hold);
+    let product = product_mission(&stub);
+    let db_arg = product.db.to_str().unwrap();
+    let (code, status, error) = run(&[
+        "mission",
+        "status",
+        "--db",
+        db_arg,
+        "--mission",
+        &product.mission,
+    ]);
+    assert_eq!(code, 0, "{error}");
+    let revision = status["missions"][0]["revision"].as_u64().unwrap();
+    let mut command = Command::new(bin());
+    command
+        .args(["mission", "command", "--runtime", "confined-pi"])
+        .args(["--model-endpoint", stub.endpoint.as_str(), "--db", db_arg])
+        .args(["--mission", &product.mission, "--kind", "approve_plan"])
+        .args(["--expected-revision", &revision.to_string()])
+        .args([
+            "--payload",
+            &json!({"planDigest": product.digest}).to_string(),
+        ])
+        .env_remove("SWITCHYARD_MODEL_ENDPOINT")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let terminal = Terminal::attach(&mut command);
+    let mut child = Reaped(Some(command.spawn().unwrap()));
+    // The turn is open: the model has the brief and does not answer, and Pi
+    // has acknowledged the work.
+    stub.brief_request();
+    assert!(stub.holding());
+    let count = |conn: &rusqlite::Connection, sql: &str| -> i64 {
+        conn.query_row(sql, [], |row| row.get(0)).unwrap()
+    };
+    let ledger = rusqlite::Connection::open(&product.db).unwrap();
+    ledger.busy_timeout(Duration::from_secs(10)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while count(
+        &ledger,
+        "SELECT COUNT(*) FROM commands WHERE kind='approve_plan' AND state='acknowledged'",
+    ) == 0
+    {
+        child.running("Pi acknowledged the plan");
+        assert!(Instant::now() < deadline, "the plan was not acknowledged");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let host = child.running("Ctrl-C");
+    let (bridge, bridge_leaf) = bridge_process(&product.db);
+    let started = descendants(host);
+    assert!(started.contains(&bridge), "{started:?}");
+
+    ledger.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let locked = Instant::now();
+    assert_eq!(
+        count(&ledger, "SELECT COUNT(*) FROM linux_execution_effects"),
+        0
+    );
+    assert_eq!(catches_sigint(host), Some(true));
+    terminal.ctrl_c(host);
+    // The handler restores the default disposition once it has set the stop.
+    // The command's writes wait for this lock for 5 seconds at most.
+    let deadline = locked + Duration::from_secs(4);
+    while catches_sigint(host) != Some(false) {
+        child.running("its handler ran");
+        assert!(Instant::now() < deadline, "the handler did not run");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // The signal went to the group `host` leads. The bridge is not in it.
+    assert_ne!(bridge.group, host, "the bridge is in the foreground group");
+    assert_eq!(
+        process(bridge.pid),
+        Some(bridge),
+        "the bridge ended before the host could stop it"
+    );
+    assert_eq!(bridge_record(&product.db).unwrap()["phase"], "opened");
+    ledger.execute_batch("ROLLBACK").unwrap();
+    drop(ledger);
+
+    let output = child.finish();
+    assert_cancelled_with_proof(&output, &product.db, &product.mission);
+    assert_no_survivors(&started, &[&bridge_leaf]);
+    stub.finish();
+}
+
+/// Neither the supervisor nor the bridge is in the host's process group, and
+/// both still end with a host that is killed. There is no terminal here that
+/// could end them with a hangup. Nobody captured the writer's outcome, so
+/// recovery keeps it unknown.
+#[test]
+fn cli_host_sigkill_with_a_writer_held_leaves_no_survivor() {
+    let HeldWait {
+        _tmp,
+        db,
+        mission,
+        child,
+    } = held_foreground_wait();
+    let mut child = Reaped(Some(child));
+    let writer = held_writer(&db, &mut child);
+    let (bridge, bridge_leaf) = bridge_process(&db);
+    let host = child.running("SIGKILL");
+    let started = descendants(host);
+    for pid in [writer.supervisor, bridge.pid] {
+        let member = started.iter().find(|p| p.pid == pid).expect("started");
+        assert_eq!(member.group, pid, "it leads no group of its own");
+    }
+
+    // SIGKILL to the pid of the host alone.
+    drop(child);
+
+    assert_no_survivors(&started, &[&writer.leaf, &bridge_leaf]);
+    assert_eq!(writer_outcome(&db), ("running".into(), None));
+    run_fixture(
+        &[
+            "mission",
+            "recover",
+            "--runtime",
+            "confined-pi",
+            "--db",
+            db.to_str().unwrap(),
+            "--mission",
+            &mission,
+        ],
+        Some("process-hold"),
+    );
+    assert_eq!(writer_outcome(&db), ("uncertain".into(), None));
 }
