@@ -21,8 +21,8 @@ credentials, live models, TLS, and production budgets stay out of scope.
 full M1.
 
 `mission command --kind approve_plan` is the command that runs the composed
-scenario. It waits until the runtime is idle and reports `composedScenario`
-as `complete` or `pending`. That field is not an error: the approval is
+scenario. It waits until the runtime is idle and reports `composedScenario`,
+for example `complete`, `pending`, `needs_attention` or `cancelled`. That field is not an error: the approval is
 already committed. Other commands do not wait for the fixture's effects.
 
 With the default plan source, the CLI cannot itself move a confined attempt to

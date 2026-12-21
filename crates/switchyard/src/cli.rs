@@ -329,7 +329,8 @@ pub(crate) enum MissionCommand {
         #[arg(long, value_parser = ["runtime", "operator"])]
         plan_source: Option<String>,
     },
-    /// Run the frozen changed-path gate, then the frozen verifier when it executes one.
+    /// Run the frozen changed-path gate and, when it is clean, the frozen verifier.
+    /// Needs `switchyard.verifier.rust-verify.v1`.
     Verify {
         #[arg(long)]
         db: PathBuf,

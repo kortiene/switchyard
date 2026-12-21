@@ -86,5 +86,5 @@ same gate as the composed `cli_confined` scenario, and they run in the
 `execution-confinement` job. `ModelEndpoint::parse` loopback coverage,
 including the `/v1` path form, remains in the S3-B6 suite. These checks are
 not live provider calls. A green `execution-confinement` job is evidence
-for that revision's parse, pin, and record behavior, not for model egress,
-and not for #102.
+for that revision's parse, pin, and record behavior, and for egress to a local
+stub. It is not evidence for a live provider, and not for #102.
