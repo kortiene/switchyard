@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -190,6 +190,86 @@ fn reap_launcher(child: &mut std::process::Child) -> Result<std::process::ExitSt
     child.wait().map_err(|error| error.to_string())
 }
 
+/// What one turn of `supervise` looks at.
+struct Watch<'a> {
+    cgroup: &'a Path,
+    stdout_truncated: &'a AtomicBool,
+    stderr_truncated: &'a AtomicBool,
+    parent_dead: &'a AtomicBool,
+    deadline: Instant,
+}
+
+impl Watch<'_> {
+    /// One turn: `None` while the launcher runs and nothing stops it, and
+    /// otherwise its reaped status with the disposition of that end.
+    ///
+    /// The launcher is looked at before the stop. A workload that has already
+    /// ended keeps its own result whatever arrived since the last turn.
+    fn poll(
+        &self,
+        child: &mut Child,
+    ) -> Result<Option<(std::process::ExitStatus, &'static str)>, String> {
+        if let Some(kind) = self.exceeded() {
+            return Ok(Some((reap_launcher(child)?, kind)));
+        }
+        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+            return Ok(Some((status, self.ended(status, self.stop()))));
+        }
+        match self.stop() {
+            Some(stop) => self.stop_launcher(child, stop).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Stop a launcher that was running when it was last looked at. It can
+    /// still exit by itself before the kill lands, so the reaped status and
+    /// not the intent decides the disposition.
+    fn stop_launcher(
+        &self,
+        child: &mut Child,
+        stop: &'static str,
+    ) -> Result<(std::process::ExitStatus, &'static str), String> {
+        // Reap before cgroup.kill so a launcher that has not joined yet
+        // cannot enter after the empty proof.
+        let status = reap_launcher(child)?;
+        Ok((status, self.ended(status, Some(stop))))
+    }
+
+    /// Name the end of a launcher that is reaped.
+    ///
+    /// Bubblewrap reports its workload's end as an exit code, 128+N for a
+    /// workload killed by signal N. So a code means the workload ended by
+    /// itself. A signalled launcher reported nothing, and a pending stop owns
+    /// that end. The limit is read again because an OOM kill or a refused
+    /// fork can fall between this turn's check and the exit; the kernel counts
+    /// both before the workload can end from them.
+    fn ended(&self, status: std::process::ExitStatus, stop: Option<&'static str>) -> &'static str {
+        self.exceeded()
+            .or(stop.filter(|_| status.code().is_none()))
+            .unwrap_or("exited")
+    }
+
+    fn exceeded(&self) -> Option<&'static str> {
+        if self.stdout_truncated.load(Ordering::Relaxed)
+            || self.stderr_truncated.load(Ordering::Relaxed)
+        {
+            Some("truncated")
+        } else {
+            limit_reason(self.cgroup).map(|_| "limit")
+        }
+    }
+
+    fn stop(&self) -> Option<&'static str> {
+        if self.parent_dead.load(Ordering::Relaxed) {
+            Some("cancelled")
+        } else if Instant::now() >= self.deadline {
+            Some("deadline")
+        } else {
+            None
+        }
+    }
+}
+
 struct SuperviseOpts {
     cgroup: PathBuf,
     bwrap: PathBuf,
@@ -299,71 +379,42 @@ fn supervise() -> Result<(), String> {
             }
         }
     });
-    let mut disposition = "exited".to_string();
-    let deadline = deadline_instant(opts.deadline_ms)?;
+    let watch = Watch {
+        cgroup: &opts.cgroup,
+        stdout_truncated: &stdout_truncated,
+        stderr_truncated: &stderr_truncated,
+        parent_dead: &parent_dead,
+        deadline: deadline_instant(opts.deadline_ms)?,
+    };
     let mut announced_entry = false;
-    let mut reaped = None;
-    loop {
+    let ended = loop {
         if !announced_entry && child_pid_present(&opts.status) {
             println!("ENTERED");
             let _ = std::io::stdout().flush();
             announced_entry = true;
         }
-        if stdout_truncated.load(Ordering::Relaxed) || stderr_truncated.load(Ordering::Relaxed) {
-            disposition = "truncated".into();
-        } else if limit_reason(&opts.cgroup).is_some() {
-            disposition = "limit".into();
-        } else if parent_dead.load(Ordering::Relaxed) {
-            disposition = "cancelled".into();
-        } else if Instant::now() >= deadline {
-            disposition = "deadline".into();
-        }
-        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
-            reaped = Some(status);
-            break;
-        }
-        if stopping(&disposition) {
-            // Reap before cgroup.kill so a launcher that has not joined yet
-            // cannot enter after the empty proof.
-            reaped = Some(reap_launcher(&mut child)?);
-            break;
+        if let Some(ended) = watch.poll(&mut child)? {
+            break Some(ended);
         }
         // STARTED means Bubblewrap has forked the sandbox (child-pid), not
         // merely that the launcher pid sits in the leaf.
         if opts.mode == "exec" && announced_entry {
             println!("STARTED");
             let _ = std::io::stdout().flush();
-            break;
+            break None;
         }
         thread::sleep(Duration::from_millis(10));
-    }
-    if opts.mode == "exec" && disposition == "exited" && reaped.is_none() {
-        while reaped.is_none() {
-            if stdout_truncated.load(Ordering::Relaxed) || stderr_truncated.load(Ordering::Relaxed)
-            {
-                disposition = "truncated".into();
-            } else if limit_reason(&opts.cgroup).is_some() {
-                disposition = "limit".into();
-            } else if parent_dead.load(Ordering::Relaxed) {
-                disposition = "cancelled".into();
-            } else if Instant::now() >= deadline {
-                disposition = "deadline".into();
-            }
-            if stopping(&disposition) {
-                reaped = Some(reap_launcher(&mut child)?);
-                break;
-            }
-            if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
-                reaped = Some(status);
-                break;
+    };
+    let (status, ended) = match ended {
+        Some(ended) => ended,
+        None => loop {
+            if let Some(ended) = watch.poll(&mut child)? {
+                break ended;
             }
             thread::sleep(Duration::from_millis(10));
-        }
-    }
-    let status = match reaped {
-        Some(status) => status,
-        None => reap_launcher(&mut child)?,
+        },
     };
+    let mut disposition = ended.to_string();
     stdout_thread.join().map_err(|_| "stdout reader failed")?;
     stderr_thread.join().map_err(|_| "stderr reader failed")?;
     let quiescence = cgroup::kill_and_prove(&identity, Duration::from_secs(5))
@@ -482,13 +533,6 @@ fn supervise() -> Result<(), String> {
     println!("DONE");
     let _ = std::io::stdout().flush();
     Ok(())
-}
-
-fn stopping(disposition: &str) -> bool {
-    matches!(
-        disposition,
-        "truncated" | "cancelled" | "deadline" | "limit"
-    )
 }
 
 fn child_pid_present(path: &Path) -> bool {
@@ -1642,6 +1686,91 @@ fn cancelled_result(reason: &str, events: &str) -> Value {
         "helper": Value::Null,
         "quiescenceReason": events,
     })
+}
+
+/// The window no outside observer can hold open: the launcher exits by itself
+/// after a turn saw it running and before that turn's kill. The processes are
+/// real; the leaf is an empty directory, which reads as no limit hit. The rest
+/// is in `tests/supervisor_exit_ordering.rs`. `scripts/bridge-confinement-verify.sh`
+/// selects the `pi_linux_` prefix.
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+
+    fn shell(script: &str) -> Child {
+        Command::new("/bin/sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Returns once `child` has exited, without reaping it.
+    fn wait_unreaped(child: &Child) {
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+        waitid(
+            WaitId::Pid(Pid::from_child(child)),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        )
+        .unwrap();
+    }
+
+    fn stopped(child: &mut Child, stop: &'static str, leaf: &Path) -> (Option<i32>, &'static str) {
+        let clear = AtomicBool::new(false);
+        let watch = Watch {
+            cgroup: leaf,
+            stdout_truncated: &clear,
+            stderr_truncated: &clear,
+            parent_dead: &clear,
+            deadline: Instant::now(),
+        };
+        let (status, ended) = watch.stop_launcher(child, stop).unwrap();
+        (status.code(), ended)
+    }
+
+    #[test]
+    fn pi_linux_supervisor_exit_between_the_check_and_the_kill_keeps_its_code() {
+        let leaf = tempfile::tempdir().unwrap();
+        for stop in ["cancelled", "deadline"] {
+            for code in [0, 7] {
+                let mut child = shell(&format!("exit {code}"));
+                wait_unreaped(&child);
+                assert_eq!(
+                    stopped(&mut child, stop, leaf.path()),
+                    (Some(code), "exited")
+                );
+                // The same, with the kill sent to the zombie first.
+                let mut child = shell(&format!("exit {code}"));
+                wait_unreaped(&child);
+                child.kill().unwrap();
+                assert_eq!(
+                    stopped(&mut child, stop, leaf.path()),
+                    (Some(code), "exited")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pi_linux_supervisor_kill_that_lands_keeps_the_stop() {
+        let leaf = tempfile::tempdir().unwrap();
+        for stop in ["cancelled", "deadline"] {
+            // Blocks on its stdin, which stays open until the kill.
+            let mut child = shell("read _");
+            assert_eq!(stopped(&mut child, stop, leaf.path()), (None, stop));
+        }
+    }
+
+    #[test]
+    fn pi_linux_supervisor_limit_hit_during_the_kill_is_limit() {
+        let leaf = tempfile::tempdir().unwrap();
+        fs::write(leaf.path().join("memory.events"), "oom 1\noom_kill 1\n").unwrap();
+        for script in ["exit 0", "kill -KILL $$"] {
+            let mut child = shell(script);
+            wait_unreaped(&child);
+            assert_eq!(stopped(&mut child, "cancelled", leaf.path()).1, "limit");
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
