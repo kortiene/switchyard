@@ -985,6 +985,11 @@ fn an_inspect_after_an_open_that_fails_while_ctrl_c_is_pending_is_unreadable() {
         commands_of_kind(&host, &world.mission, "detect_uncertainty"),
         1
     );
+    // The fact says the bridge could not be asked. It names no turn.
+    assert_eq!(
+        stored_receipt(&world.db(), "detect_uncertainty").1,
+        serde_json::json!({"unsettledTurn": "unreadable"})
+    );
 }
 
 /// The cgroup proof of a cancel is the receipt of `confirm_cancelled`, and
