@@ -238,9 +238,9 @@ impl Watch<'_> {
     /// Name the end of a launcher that is reaped.
     ///
     /// Bubblewrap reports its workload's end as an exit code, 128+N for a
-    /// workload killed by signal N. So a code means the workload ended by
-    /// itself. A signalled launcher reported nothing, and a pending stop owns
-    /// that end. The limit is read again because an OOM kill or a refused
+    /// workload killed by signal N, whoever sent it. So a code means that the
+    /// end was reported before a stop reached the launcher. A signalled
+    /// launcher reported nothing, and a pending stop owns that end. The limit is read again because an OOM kill or a refused
     /// fork can fall between this turn's check and the exit; the kernel counts
     /// both before the workload can end from them.
     fn ended(&self, status: std::process::ExitStatus, stop: Option<&'static str>) -> &'static str {

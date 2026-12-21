@@ -443,6 +443,22 @@ fn pi_linux_supervisor_failed_exit_before_the_deadline_is_seen_keeps_its_code() 
     failed_exit_is_runtime_failure(Stop::Deadline);
 }
 
+/// The launcher is already dead of a signal when the turn that sees the stop
+/// looks at it, as after a `cgroup.kill` from outside. It reported no exit
+/// code, so the end is the stop's and not a `runtime_failure`. The verifier is
+/// not a case: its relay outlives the script and reports the signal itself.
+#[test]
+fn pi_linux_supervisor_launcher_killed_before_a_stop_is_seen_is_the_stops() {
+    let cases = [At::ExecBeforeStarted, At::File, At::ExecAfterStarted];
+    for (stop, disposition) in [(Stop::Cancel, "cancelled"), (Stop::Deadline, "deadline")] {
+        each(&cases, |at| {
+            let result = exit_then_stop(at, stop, "read _ < go; kill -KILL $$");
+            assert_eq!(result["disposition"], disposition, "{at:?}: {result}");
+            assert_eq!(result["exitCode"], Value::Null, "{at:?}: {result}");
+        });
+    }
+}
+
 #[test]
 fn pi_linux_supervisor_running_workload_is_cancelled_without_a_code() {
     running_workload_is_stopped(Stop::Cancel, "cancelled");
