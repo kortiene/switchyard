@@ -329,7 +329,7 @@ pub(crate) enum MissionCommand {
         #[arg(long, value_parser = ["runtime", "operator"])]
         plan_source: Option<String>,
     },
-    /// Run the frozen changed-path gate. Does not execute the verifier.
+    /// Run the frozen changed-path gate, then the frozen verifier when it executes one.
     Verify {
         #[arg(long)]
         db: PathBuf,

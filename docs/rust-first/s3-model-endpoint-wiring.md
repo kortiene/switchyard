@@ -40,20 +40,17 @@ optional global flag, `--model-endpoint <URL>`:
 
 ## What a CLI run with the flag does not prove
 
-The confined CLI still runs the `s3-acceptance` fixture. That fixture is the
-faux provider in `runtime/pi-source/test/bridge-child.ts` (the
-`s3-acceptance` responses). Nothing on that path sends a request through
-`/model-proxy/endpoint.sock`. Setting `--model-endpoint` covers parse, pin,
-and the recorded config only. It is not model-egress evidence and must not
-be cited in #102. Real model egress through the CLI needs the S2-1
-`product` mode.
+With the flag the confined CLI runs the `product` fixture, which sends its
+model requests through `/model-proxy/endpoint.sock`. Without the flag it runs
+`s3-acceptance`, the faux provider in `runtime/pi-source/test/bridge-child.ts`,
+and nothing uses that socket. A run against a stub or a keyless loopback server
+is not live-provider evidence and must not be cited as such in #102.
 
 ## Operator loopback and the signed design
 
 An operator may point the flag at a keyless server on a loopback literal,
 for example `http://127.0.0.1:8000/v1`. That route needs no TLS client and
-no provider credential. It does not, by itself, exercise bridge egress. See
-the fixture limit above.
+no provider credential.
 
 Design D1–D9 is signed.
 

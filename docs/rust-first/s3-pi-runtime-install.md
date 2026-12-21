@@ -9,8 +9,8 @@ FakeRuntime remains the product and CLI default. `Host::open` is unchanged,
 and there is no new Cargo feature. Pi is never selected implicitly. The CLI
 flag `--runtime confined-pi` is the explicit opt-in: it calls
 `Host::open_confined_pi` with the credential-free `s3-acceptance` fixture (the
-composed scenario). A model endpoint is set only by `--model-endpoint` on that
-same command; omitting the flag keeps egress denied
+composed scenario), or with the `product` fixture when `--model-endpoint` is
+given. A model endpoint is set only by that flag; omitting it keeps egress denied
 ([s3-model-endpoint-wiring.md](s3-model-endpoint-wiring.md)). Linux confinement
 prerequisites (`SWITCHYARD_PI_RUNTIME`, `SWITCHYARD_BWRAP`,
 `SWITCHYARD_CGROUP_ROOT`, `SWITCHYARD_PI_NODE`, `SWITCHYARD_BRIDGE_LAUNCHER`,
@@ -25,7 +25,9 @@ scenario. It waits until the runtime is idle and reports `composedScenario`
 as `complete` or `pending`. That field is not an error: the approval is
 already committed. Other commands do not wait for the fixture's effects.
 
-The CLI cannot itself move a confined attempt to `awaiting_plan_approval`.
+With the default plan source, the CLI cannot itself move a confined attempt to
+`awaiting_plan_approval`. A mission created with `--plan-source operator` gets
+there with `mission plan --file`; the rest of this section is about the default.
 `plan_completed` is a runtime observation, and `admit` rejects it from an
 operator. A confined host also refuses fake notifications as mission facts.
 The `s3-acceptance` fixture does not plan; it is the implementation script
