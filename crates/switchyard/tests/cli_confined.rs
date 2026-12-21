@@ -2509,3 +2509,97 @@ fn cli_host_sigkill_with_a_writer_held_leaves_no_survivor() {
     );
     assert_eq!(writer_outcome(&db), ("uncertain".into(), None));
 }
+
+/// The writer ends by itself, and the operator types Ctrl-C before anybody
+/// has looked (#249, #250). The cancel completes, and the writer keeps the
+/// end it had.
+///
+/// The supervisor is stopped with SIGSTOP while the writer ends and the host
+/// closes its stdin, and is let go within the two seconds the host waits for
+/// it. So it finds the exit and the stop together. The held writer has no
+/// quick end of its own, so its last command is killed from outside:
+/// Bubblewrap reports that as exit code 137, which no stop produces.
+#[test]
+fn cli_terminal_ctrl_c_after_the_writer_ended_keeps_its_own_result() {
+    let mut terminal = None;
+    let HeldWait {
+        _tmp,
+        db,
+        mission,
+        child,
+    } = held_foreground_wait_with(|command| terminal = Some(Terminal::attach(command)));
+    let terminal = terminal.unwrap();
+    let mut child = Reaped(Some(child));
+    let writer = held_writer(&db, &mut child);
+    let (_, bridge_leaf) = bridge_process(&db);
+    let host = child.running("the writer ended");
+    let named = |pid: u32, name: &str| {
+        std::fs::read_to_string(format!("/proc/{pid}/cmdline"))
+            .is_ok_and(|line| line.split('\0').eq(name.split(' ').chain([""])))
+    };
+    // The writer's shell reaches its last command a moment after `running`.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let last = loop {
+        let below = descendants(writer.supervisor);
+        if let Some(last) = below.iter().find(|p| named(p.pid, "sleep 30")) {
+            break last.pid;
+        }
+        assert!(Instant::now() < deadline, "no last command: {below:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let started = descendants(host);
+    let launcher = started
+        .iter()
+        .find(|p| p.parent == writer.supervisor)
+        .expect("the writer's launcher")
+        .pid;
+    let supervisor = i32::try_from(writer.supervisor).unwrap();
+    let stdin = std::fs::read_link(format!("/proc/{supervisor}/fd/0")).unwrap();
+    let signal = |pid: i32, signal| {
+        // SAFETY: both processes were just seen below this test's host.
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+    };
+    signal(supervisor, libc::SIGSTOP);
+    signal(i32::try_from(last).unwrap(), libc::SIGKILL);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while process(launcher).is_some() {
+        assert!(Instant::now() < deadline, "the writer did not end");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    terminal.ctrl_c(host);
+
+    let holds_stdin = || {
+        std::fs::read_dir(format!("/proc/{host}/fd")).is_ok_and(|fds| {
+            fds.flatten()
+                .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|open| open == stdin))
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while holds_stdin() {
+        assert!(
+            Instant::now() < deadline,
+            "the host did not stop the writer"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    signal(supervisor, libc::SIGCONT);
+
+    let output = child.finish();
+    assert_cancelled_with_proof(&output, &db, &mission);
+    let (state, receipt) = writer_outcome(&db);
+    assert_eq!(state, "completed", "{receipt:?}");
+    let receipt = receipt.expect("the writer's receipt");
+    let result = &receipt["result"];
+    assert_eq!(result["disposition"], "runtime_failure", "{receipt}");
+    assert_eq!(result["exitCode"], 137, "{receipt}");
+    assert_ne!(receipt["disposition"], "cancelled", "{receipt}");
+    let rows: i64 = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM linux_execution_effects", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 1, "the writer was started again");
+    assert_no_survivors(&started, &[&writer.leaf, &bridge_leaf]);
+}

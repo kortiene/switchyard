@@ -654,11 +654,10 @@ mod os {
         ///   supervisor killed there before it finished writing leaves no
         ///   readable result, and the writer is recorded as `cancelled`
         ///   whatever its workload had done.
-        /// - The supervisor decides `cancelled` itself when it sees its stdin
-        ///   closed before it sees the workload's exit, and it looks every
-        ///   10 ms. A workload that exits on its own just before the stop
-        ///   reaches it can be reported as `cancelled`. Its exit code is in
-        ///   the receipt then.
+        /// - A stop can kill the launcher after its workload ended and before
+        ///   Bubblewrap reported that end. The supervisor then writes
+        ///   `cancelled` with no exit code. An end that Bubblewrap did report
+        ///   keeps its own result, however late the supervisor looks.
         #[cfg(feature = "pi-contract")]
         pub(in crate::service) fn stop_confined_linux_writers(
             &mut self,
@@ -3030,6 +3029,199 @@ mod os {
             receipt["result"]["stdout"], "written by the supervisor",
             "the receipt is not the supervisor's: {receipt}"
         );
+    }
+
+    /// The writer ends by itself, and then the operator types Ctrl-C, before
+    /// the supervisor has looked at either. The receipt has to be the
+    /// writer's own result. This needs a supervisor that outlives the signal
+    /// (#249), that names the end from the exit and not from the stop (#250),
+    /// and a stop that reads what the supervisor wrote (#244).
+    ///
+    /// The supervisor is the real helper, which has to be built first.
+    /// Bubblewrap and the leaf are SIMULATED: a script without isolation, and
+    /// a directory of files. A fifo in place of `pids.events` holds the
+    /// supervisor inside one turn until both events are there.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_terminal_interrupt_after_the_writer_ended_keeps_its_own_result() {
+        use crate::execution::confined_pi::foreground_group::{self, Group, Process};
+        use rustix::fs::{CWD, Mode, OFlags};
+        use std::os::unix::fs::PermissionsExt;
+        let Some(dir) = foreground_group::host_directory() else {
+            for code in [0, 7] {
+                let dir = tempfile::tempdir().unwrap();
+                fs::write(dir.path().join("code"), code.to_string()).unwrap();
+                let mut group = Group::start(
+                    concat!(
+                        module_path!(),
+                        "::pi_linux_terminal_interrupt_after_the_writer_ended_keeps_its_own_result"
+                    ),
+                    dir.path(),
+                );
+                assert_eq!(group.heard(), "ENDED");
+                group.interrupt();
+                group.assert_host_passed();
+            }
+            return;
+        };
+        fn until(what: &str, mut ready: impl FnMut() -> bool) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while !ready() {
+                assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let code: i64 = fs::read_to_string(dir.join("code"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let built = std::env::var_os("SWITCHYARD_EXECUTION_HELPER").map_or_else(
+            || {
+                let deps = std::env::current_exe().unwrap();
+                deps.ancestors()
+                    .nth(2)
+                    .unwrap()
+                    .join("switchyard-execution-helper")
+            },
+            PathBuf::from,
+        );
+        assert!(built.is_file(), "build {} first", built.display());
+        let (mut host, mission, start_id, leaf) = host_with_started_writer(&dir, "ended");
+        for (name, text) in [
+            ("cgroup.procs", ""),
+            ("pids.events", "max 0\n"),
+            ("memory.events", "oom 0\noom_kill 0\n"),
+        ] {
+            fs::write(leaf.path.join(name), text).unwrap();
+        }
+        let script = |name: &str, text: String| {
+            let path = dir.join(name);
+            fs::write(&path, text).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        };
+        let config = &mut host.linux.as_mut().unwrap().config;
+        config.helper = script(
+            "helper",
+            format!(
+                "#!/usr/bin/python3 -I\n{}os.execv({built:?}, sys.argv)\n",
+                foreground_group::DEFAULT_SIGINT
+            ),
+        );
+        config.bubblewrap = script(
+            "bwrap",
+            r#"#!/bin/sh
+if [ "$1" = --version ]; then echo 'bubblewrap 0.9.0'; exit 0; fi
+while [ "$1" != -- ]; do shift; done
+shift
+printf '{ "child-pid": %s }\n' "$$" >&3
+exec 3>&-
+exec "$@"
+"#
+            .into(),
+        );
+        let config = config.clone();
+        let scratch = dir.join("scratch");
+        fs::create_dir(&scratch).unwrap();
+        for fifo in ["go", "held"] {
+            rustix::fs::mkfifoat(CWD, dir.join(fifo), Mode::RUSR | Mode::WUSR).unwrap();
+        }
+        let effect = host.store.linux_effect(&start_id).unwrap().unwrap();
+        let operation = LinuxOperation::ExecStart {
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!(
+                    "cd '{}' && echo run >> runs && read _ < go; echo done by itself; exit {code}",
+                    dir.display()
+                ),
+            ],
+        };
+        let request = LinuxExecutionRequest {
+            binding: RuntimeBinding {
+                mission_id: effect.mission_id,
+                attempt_id: effect.attempt_id,
+                session_id: effect.session_id,
+                generation: effect.started_generation,
+            },
+            tool_task_id: "start".into(),
+            effect_key: "ended".into(),
+            capability_scope: operation.scope().into(),
+            deadline_ms: crate::domain::now_ms() + 120_000,
+            operation,
+        };
+        let mut writer = spawn_supervisor(&config, &leaf, &dir, &scratch, &request).unwrap();
+        let supervisor = writer.child.id();
+        for (say, expected) in [("", "READY"), ("GO\n", "ENTERED"), ("", "STARTED")] {
+            let _ = writer
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write(say.as_bytes())
+                .unwrap();
+            let line = wait_line(&writer.lines, Duration::from_secs(20)).unwrap();
+            assert_eq!(line, expected);
+        }
+        foreground_group::assert_interruptible(supervisor);
+
+        // Hold the supervisor inside a turn, then let the workload end. The
+        // file that replaces the fifo serves every later read.
+        let pids_events = leaf.path.join("pids.events");
+        let mut gate = None;
+        fs::rename(dir.join("held"), &pids_events).unwrap();
+        until("the supervisor to be held", || {
+            let flags = OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            gate = rustix::fs::open(&pids_events, flags, Mode::empty()).ok();
+            gate.is_some()
+        });
+        fs::write(dir.join("clean"), "max 0\n").unwrap();
+        fs::rename(dir.join("clean"), &pids_events).unwrap();
+        let launcher = fs::read_to_string(leaf.path.join("cgroup.procs")).unwrap();
+        fs::write(dir.join("go"), "\n").unwrap();
+        let launcher_state = || {
+            let stat = fs::read_to_string(format!("/proc/{}/stat", launcher.trim())).ok()?;
+            stat.rsplit_once(") ")?.1.chars().next()
+        };
+        until("the workload to end", || launcher_state() == Some('Z'));
+        let ends = Process::running(i32::try_from(supervisor).unwrap());
+        host.linux
+            .as_mut()
+            .unwrap()
+            .active
+            .insert(start_id.clone(), writer);
+        foreground_group::say("ENDED");
+        foreground_group::await_interrupt();
+        // The signal has been sent. The supervisor is held, so a signal that
+        // reached it would have ended it by now or ends it here.
+        let release = std::thread::spawn(move || {
+            // Its stdin thread ends once it has seen the stop. The output
+            // threads ended with the workload, so the held one is left.
+            let tasks = format!("/proc/{supervisor}/task");
+            until("the supervisor to see the stop", || {
+                fs::read_dir(&tasks).map_or(true, |tasks| tasks.count() <= 1)
+            });
+            drop(gate);
+        });
+
+        host.stop_confined_linux_writers(&mission).unwrap();
+        release.join().unwrap();
+
+        let effect = host.store.linux_effect(&start_id).unwrap().unwrap();
+        assert_eq!(effect.state, "completed");
+        let receipt: Value = serde_json::from_str(effect.receipt_json.as_deref().unwrap()).unwrap();
+        let result = &receipt["result"];
+        let disposition = if code == 0 {
+            "exited"
+        } else {
+            "runtime_failure"
+        };
+        assert_eq!(result["disposition"], disposition, "{receipt}");
+        assert_eq!(result["exitCode"], code, "{receipt}");
+        assert_eq!(result["stdout"], "done by itself\n", "{receipt}");
+        assert_ne!(receipt["disposition"], "cancelled", "{receipt}");
+        assert_eq!(fs::read_to_string(dir.join("runs")).unwrap(), "run\n");
+        ends.assert_ends();
+        assert_eq!(launcher_state(), None, "the launcher was not reaped");
     }
 
     /// A supervisor outside the host's group still ends with its host: the
