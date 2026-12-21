@@ -374,27 +374,34 @@ impl Host {
             return Ok(());
         };
         // `pi.live.run` survives SIGKILL because endRun never ran. Flag here,
-        // before replay. The way out is cancel, then `confirm_cancelled`.
+        // before the reconcile and before replay, so the turn is recorded
+        // ahead of any `execution_uncertain` for the same crash. The way out
+        // is cancel, then `confirm_cancelled`.
         // Open already compared `network` via `runtime_config_mismatch`.
-        // A stuck tool is unsettled on every mission, including one whose
-        // other tool already kept a receipt. An endpoint mission otherwise
-        // skips this only when the dead generation itself kept a receipt.
-        // A receipt from an older generation does not hide a mid-stream death.
-        let views = self.store.linux_views(mission_id)?;
-        let stuck_tool = views.iter().any(|view| {
-            !view.superseded
-                && !view.receipt_retained
-                && matches!(view.state.as_str(), "entered" | "running" | "uncertain")
-        });
         let has_endpoint = self.confined_mut()?.config.model_endpoint.is_some();
-        let dead_generation_receipt = views.iter().any(|view| {
-            !view.superseded && view.receipt_retained && view.started_generation == dead_generation
-        });
-        if !stuck_tool && (!has_endpoint || dead_generation_receipt) {
-            return Ok(());
+        self.record_dead_generation_turn(mission_id, turn, has_endpoint, dead_generation)?;
+        Ok(())
+    }
+
+    /// Decide from the Linux ledger whether the turn a proven-dead
+    /// generation left open is `unsettled_turn`, and record it if so.
+    ///
+    /// `turn` is what the bridge reported for `pi.live.run`. The decision is
+    /// [`dead_generation_turn_unsettled`], which reads only stored rows.
+    /// Returns whether the turn is unsettled.
+    fn record_dead_generation_turn(
+        &mut self,
+        mission_id: &str,
+        turn: &str,
+        has_endpoint: bool,
+        dead_generation: u64,
+    ) -> Result<bool> {
+        let views = self.store.linux_views(mission_id)?;
+        if !dead_generation_turn_unsettled(&views, has_endpoint, dead_generation) {
+            return Ok(false);
         }
         self.admit_unsettled_turn(mission_id, turn)?;
-        Ok(())
+        Ok(true)
     }
 
     /// The open proved a previous generation's cgroup empty. That generation
@@ -1773,6 +1780,70 @@ impl Host {
     }
 }
 
+/// Whether the turn a proven-dead generation left open is `unsettled_turn`.
+///
+/// `views` are the stored Linux rows of the mission and `dead_generation`
+/// is the generation the open just proved dead. Nothing else is read, so
+/// the same ledger gives the same answer however the crash was timed.
+///
+/// # Which reason a crash records
+///
+/// A crash can leave two things behind at once: `pi.live.run` still set,
+/// and a Linux effect that was released with no receipt. The open turn is
+/// recorded first, as `unsettled_turn`, with the turn in the supervisor
+/// receipt. The reconcile that follows still quarantines the effect to
+/// `uncertain`, and it stays blocking until an operator settles it under
+/// proof. That reconcile records `execution_uncertain` only when no turn
+/// was recorded here, and a recorded reason is never replaced.
+///
+/// A tool is stuck from its GO marker on. `mark_linux_released` commits
+/// the marker before GO is written, and a row keeps `state = 'prepared'`
+/// until the entry is reported, so the entry report cannot be the test:
+/// the host can die between the two, and the workload may have run either
+/// way. This is the same condition the reconcile quarantines on, released
+/// or entered with no receipt. When the two disagreed, a crash between the
+/// GO marker and the entry report recorded `execution_uncertain` and the
+/// same crash a moment later recorded `unsettled_turn`.
+///
+/// Not stuck, so the turn can be replayed to the stored outcome:
+///
+/// - an intent with no GO marker. The reconcile proves its leaf empty and
+///   settles it `not_applied`. If it cannot, it records
+///   `execution_uncertain` for that row.
+/// - a row with a kept receipt, completed or not.
+/// - `not_applied` and `completed` rows.
+/// - a superseded row. Its outcome stays unknown under its own audit.
+///
+/// The turn evidence is why the turn goes first. Both reasons block
+/// recovery over the unresolved effect and both name the prior phase as
+/// the recovery target, so neither is the laxer one. `execution_uncertain`
+/// carries no receipt, and since the first reason stands, recording it
+/// would drop the only durable note that Pi still holds an open run.
+///
+/// An endpoint mission is stricter. With no stuck tool it still skips this
+/// only when the dead generation itself kept a receipt. A receipt from an
+/// older generation does not hide a mid-stream death.
+fn dead_generation_turn_unsettled(
+    views: &[crate::linux_execution::LinuxExecutionView],
+    has_endpoint: bool,
+    dead_generation: u64,
+) -> bool {
+    let stuck_tool = views.iter().any(|view| {
+        !view.superseded
+            && !view.receipt_retained
+            && match view.state.as_str() {
+                "entered" | "running" | "uncertain" => true,
+                // GO was committed and the entry was never reported.
+                "prepared" => view.released == Some(true),
+                _ => false,
+            }
+    });
+    let dead_generation_receipt = views.iter().any(|view| {
+        !view.superseded && view.receipt_retained && view.started_generation == dead_generation
+    });
+    stuck_tool || (has_endpoint && !dead_generation_receipt)
+}
+
 /// What the Ctrl-C stop path does with one pending work command.
 #[derive(Debug, PartialEq)]
 enum InterruptedWork<T> {
@@ -1933,6 +2004,9 @@ fn confined_effect_route(method: Option<&str>) -> ConfinedEffectRoute {
         _ => ConfinedEffectRoute::Rejected,
     }
 }
+
+#[cfg(test)]
+mod dead_turn_tests;
 
 #[cfg(test)]
 mod tests {

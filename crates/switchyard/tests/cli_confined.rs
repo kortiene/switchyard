@@ -1753,9 +1753,17 @@ fn cli_sigint_during_a_persist_only_request_verification_cancels_with_cgroup_pro
     stub.finish();
 }
 
-/// SIGKILL while a turn is still open. The next open must record
-/// `unsettled_turn` instead of failing the following submit with
-/// `bridge: busy`. Cancel then uses the same cgroup proof.
+/// SIGKILL while a turn is still open and its tool is held: released,
+/// entered, running, no receipt. The next open must record `unsettled_turn`
+/// instead of failing the following submit with `bridge: busy`. Cancel then
+/// uses the same cgroup proof.
+///
+/// The kill is taken only once the ledger shows that row, and the row is
+/// asserted again after the kill. The product binary has no crash barrier,
+/// so the two sides of the release are pinned by barrier in
+/// `pi_host_dispatch::sigkill_windows` instead: before the release nothing
+/// is recorded and the turn is replayed, after it the reason is the one
+/// asserted here.
 #[test]
 fn cli_sigkill_mid_turn_reopens_uncertain_and_cancel_needs_proof() {
     for key in [
@@ -1873,6 +1881,43 @@ fn cli_sigkill_mid_turn_reopens_uncertain_and_cancel_needs_proof() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    // Every Linux effect row: method, state, released, entered, receipt kept.
+    let effect_rows = |db: &Path| -> Vec<(String, String, bool, bool, bool)> {
+        let Ok(conn) = rusqlite::Connection::open(db) else {
+            return Vec::new();
+        };
+        let Ok(mut statement) = conn.prepare(
+            "SELECT json_extract(request_json, '$.operation.method'), state,
+                    released_at IS NOT NULL, entered_at IS NOT NULL, receipt_json IS NOT NULL
+             FROM linux_execution_effects ORDER BY created_at, operation_id",
+        ) else {
+            return Vec::new();
+        };
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .map(|rows| rows.filter_map(|row| row.ok()).collect())
+            .unwrap_or_default()
+    };
+    // The held tool: one process start, released and entered, running, with
+    // no receipt. Under `process-hold` this is where the row rests for as
+    // long as the process is held. A row count would also be true while the
+    // start is only prepared or only released, which are other windows with
+    // other outcomes.
+    let held = vec![(
+        "exec_start".to_string(),
+        "running".to_string(),
+        true,
+        true,
+        false,
+    )];
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         let phase: String = rusqlite::Connection::open(&db)
@@ -1881,13 +1926,7 @@ fn cli_sigkill_mid_turn_reopens_uncertain_and_cancel_needs_proof() {
                 row.get(0)
             })
             .unwrap_or_default();
-        let effects: i64 = rusqlite::Connection::open(&db)
-            .unwrap()
-            .query_row("SELECT COUNT(*) FROM linux_execution_effects", [], |row| {
-                row.get(0)
-            })
-            .unwrap_or(0);
-        if phase == "implementing" && effects > 0 {
+        if phase == "implementing" && effect_rows(&db) == held {
             break;
         }
         match child.try_wait().unwrap() {
@@ -1909,6 +1948,12 @@ fn cli_sigkill_mid_turn_reopens_uncertain_and_cancel_needs_proof() {
     assert!(status.success());
     let killed = child.wait_with_output().unwrap();
     assert!(!killed.status.success());
+    // The host is dead, so the row can no longer move. It is the held tool.
+    assert_eq!(
+        effect_rows(&db),
+        held,
+        "the kill did not land while the tool was held"
+    );
     // What a later review or publication is bound to. Recovery reports the
     // turn the dead generation left open and must not put it here.
     let content_digest = |db: &Path| -> String {
@@ -1992,6 +2037,43 @@ fn cli_sigkill_mid_turn_reopens_uncertain_and_cancel_needs_proof() {
             .as_str()
             .is_some_and(|turn| !turn.is_empty()),
         "{turn}"
+    );
+    // One fact. The reconcile that followed the open found the same row and
+    // added none of its own.
+    let facts: i64 = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM commands WHERE kind='detect_uncertainty'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(facts, 1, "{status}");
+    // The effect is quarantined and keeps blocking. It is not settled.
+    assert_eq!(
+        effect_rows(&db),
+        vec![(
+            "exec_start".to_string(),
+            "uncertain".to_string(),
+            true,
+            true,
+            false,
+        )],
+        "{status}"
+    );
+    assert_eq!(status["missions"][0]["executionBlocked"], true, "{status}");
+    assert_eq!(
+        status["missions"][0]["permittedRecoveryTarget"], "implementing",
+        "{status}"
+    );
+    // Recovery sent no work. Pi holds the one submission the dead process
+    // made, and its schedule was never resumed, which any submit would do.
+    let observation = &status["missions"][0]["piHost"]["observation"];
+    assert_eq!(observation["unsettledSubmissionCount"], 1, "{status}");
+    assert_eq!(observation["scheduling"], "paused", "{status}");
+    assert_eq!(
+        observation["liveRun"], turn["unsettledTurn"],
+        "the recorded turn is not the one Pi holds open: {status}"
     );
     let revision = status["missions"][0]["revision"]
         .as_u64()
