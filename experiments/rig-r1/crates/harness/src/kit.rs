@@ -20,6 +20,8 @@ pub struct Bins {
     pub verify: PathBuf,
     pub fault_host: PathBuf,
     pub fault_driver: PathBuf,
+    /// The offline wire probe of experiment x42. Not part of the driver.
+    pub wire_probe: PathBuf,
 }
 
 /// Which set of binaries a run uses.
@@ -117,6 +119,7 @@ pub fn bins() -> Result<Bins, String> {
                 verify: dir.join("fixture-verify"),
                 fault_host: fault_dir.join("rig-host"),
                 fault_driver: fault_dir.join("rig-driver"),
+                wire_probe: dir.join("rig-wire-probe"),
             };
             for path in [
                 &bins.host,
@@ -124,6 +127,7 @@ pub fn bins() -> Result<Bins, String> {
                 &bins.verify,
                 &bins.fault_host,
                 &bins.fault_driver,
+                &bins.wire_probe,
             ] {
                 if !path.is_file() {
                     return Err(format!("{} is not built", path.display()));

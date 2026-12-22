@@ -7,6 +7,7 @@ mod crash;
 mod extra;
 mod revision;
 mod round3;
+mod wire;
 
 use std::path::Path;
 use std::time::Instant;
@@ -315,6 +316,13 @@ pub fn all() -> Vec<Experiment> {
             method: "Run the default build, the fault build with nothing armed, both in turn over one attempt, and a default Host with the fault-build driver. Read the driver's diagnostics and the Host's ledger.",
             mandatory: false,
             run: round3::r41,
+        },
+        Experiment {
+            id: "x42",
+            title: "Exploratory, SIMULATED and offline: the order in which Rig yields tool calls assembled from hand-written OpenAI replies (N-10)",
+            method: "Run `rig-wire-probe`: nine hand-written replies in the OpenAI chat-completions and Responses formats, whole and streamed, some with their tool calls out of index order and some with two identical calls, through `rig_core::wire::decode_reply` and then `AgentRun`. Compare the order Rig yields with the two orders a Host could read off the raw frames. No Host, no driver, no provider, no socket.",
+            mandatory: false,
+            run: wire::x42,
         },
     ]
 }

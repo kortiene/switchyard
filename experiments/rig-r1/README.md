@@ -11,6 +11,8 @@ experiments against two real processes (the fifteen the issue asks for,
 three extras, twelve added by revision 2 and eleven added by revision 3) and
 reports what was observed, including where the answer is "no" or "unknown".
 One of the forty-one, k35, records a known limit and not a guarantee.
+A forty-second, x42, is exploratory: it starts neither process and feeds
+hand-written replies through Rig's own decoders, offline.
 
 Revision 2 followed an independent review of the first version. It changed
 the protocol where the review showed a write could be repeated or a mission
@@ -127,7 +129,7 @@ A check that fails makes its experiment `FAIL` and the run exit 1. A
 scenario that panics or cannot be set up is a `FAIL` with a report too, and
 the remaining experiments still run; `results.json` is written either way.
 Nothing is retried. The experiment tests need no network and no privileges.
-The forty-one experiments take about a hundred seconds together. Most take
+The forty-two experiments take about a hundred seconds together. Most take
 under four seconds; the longest are r22 (about ten seconds: ten crash
 windows), e10 (about seven: one of its cases waits longer than the Host
 waits for a driver to close), r27 and e11.
@@ -167,6 +169,7 @@ Five crates:
 | `rig-r1-fixture` | the fixture append, the independent counter (`fixture-verify`), the provider stub | no |
 | `rig-r1-host` (`rig-host`) | ledger, generations, admission, authorization, effect identities and receipts, model gateway, cancellation | no |
 | `rig-r1-driver` (`rig-driver`) | steps `AgentRun`, owns the checkpoint, forwards every model and tool call to the Host | yes |
+| `rig-r1-driver` (`rig-wire-probe`) | a second, separate binary for x42 only: hand-written OpenAI replies through `rig_core::wire::decode_reply` and `AgentRun`. `rig-driver` refers to none of it | yes |
 | `rig-r1-harness` (`rig-experiments`) | the experiments | no |
 
 ### Rules the prototype holds itself to
@@ -373,6 +376,7 @@ in `crates/harness/src/scenarios/`. Each starts from a fresh state directory.
 | r39 | A failed model attempt is counted | A turn that fails at the provider uses one attempt of the budget; a forced resume returns the recorded failure without another request. |
 | r40 | No effect while blocked | After a refused checkpoint record, a new effect request and a request for an effect already mapped are both refused; nothing is written. |
 | r41 | Which build served each generation | The Host's record names its own build and what the driver said of its build, per generation, for both builds in turn and for a fault-build driver under a default Host. |
+| x42 | Exploratory, SIMULATED and offline: the order in which Rig yields tool calls | Nine hand-written replies in the OpenAI chat-completions and Responses formats, whole and streamed, some with the calls out of index order and some with two identical calls, through Rig's own decoders and `AgentRun`. The order Rig yields is compared with the two orders a Host could read off the raw frames. No Host, no driver, no provider, no socket. Not real-wire evidence. |
 
 ### Fault points
 
@@ -467,8 +471,11 @@ killed by a signal as minus the signal number.
   binary.
 * Identity by position (turn, slot) is shown on Rig's scripted wire, where
   the calls arrive in response order. On a real provider wire Rig assembles
-  the response itself and can reorder its parts; whether a Host numbering
-  the raw response would agree with Rig there is not tested.
+  the response itself. x42 probes that offline with hand-written replies
+  (SIMULATED): for OpenAI chat completions Rig keeps the order in which the
+  calls arrive, for the OpenAI Responses format the order of the provider's
+  index. A Host that numbers the raw reply would need the same rule per
+  wire. No real provider wire was tested, and no such Host is built here.
 * The Host does not enforce the mission's turn limit; Rig does. The Host's
   model budget bounds the requests.
 * Nested tool tasks are not built. Two calls of one turn with the same tool

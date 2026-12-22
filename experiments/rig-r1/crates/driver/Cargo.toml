@@ -28,3 +28,9 @@ serde_json.workspace = true
 [[bin]]
 name = "rig-driver"
 path = "src/main.rs"
+
+# Exploratory and offline (experiment x42): hand-written replies through
+# Rig's own decoders. A separate binary; `rig-driver` refers to none of it.
+[[bin]]
+name = "rig-wire-probe"
+path = "src/bin/rig-wire-probe.rs"

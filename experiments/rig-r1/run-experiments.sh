@@ -55,7 +55,7 @@ echo "target directory: $target" >>"$out/environment.txt"
         --features rig-r1-host/fault-injection,rig-r1-driver/fault-injection \
         --target-dir "$target/faults"
 } 2>&1 | tee "$out/build.log"
-for binary in debug/rig-host debug/rig-driver faults/debug/rig-host faults/debug/rig-driver; do
+for binary in debug/rig-host debug/rig-driver debug/rig-wire-probe faults/debug/rig-host faults/debug/rig-driver; do
     echo "sha256 $binary: $(sha256sum "$target/$binary" | cut -d' ' -f1)" >>"$out/environment.txt"
 done
 RIG_R1_SKIP_BUILD=1 "$target/debug/rig-experiments" --out "$out" "$@" | tee "$out/summary.txt"

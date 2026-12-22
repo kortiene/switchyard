@@ -231,6 +231,12 @@ fn r41_the_build_of_each_generation_is_on_record() {
     run("r41");
 }
 
+/// Exploratory, SIMULATED and offline: hand-written replies, not a real wire.
+#[test]
+fn x42_simulated_the_order_rig_yields_calls_from_hand_written_replies() {
+    run("x42");
+}
+
 // ----- the harness itself --------------------------------------------------
 
 fn passes(report: &mut Report, _: &Bins) -> Result<(), String> {
