@@ -6,17 +6,35 @@ Switchyard workspace depends on it.
 
 The question it answers: can Rig 0.47.2's host-driven loop (`AgentRun`) be
 run as a driver process under a Host that owns every effect, and recover
-after a crash without losing or repeating a write? It runs thirty
+after a crash without losing or repeating a write? It runs forty-one
 experiments against two real processes (the fifteen the issue asks for,
-three extras, and twelve added by revision 2) and reports what was observed,
-including where the answer is "no" or "unknown".
+three extras, twelve added by revision 2 and eleven added by revision 3) and
+reports what was observed, including where the answer is "no" or "unknown".
+One of the forty-one, k35, records a known limit and not a guarantee.
 
 Revision 2 followed an independent review of the first version. It changed
 the protocol where the review showed a write could be repeated or a mission
 falsely completed (tool-task identity, checkpoint custody, completion, the
 end of the ledger, the driver's environment) and added twelve experiments,
-r19 to r30, each of which is shown to fail when the rule it tests is taken
-out. Nothing here claims exactly-once execution: the claims are the ones the
+r19 to r30.
+
+Revision 3 followed a second independent review, and is the last. It fixed
+a cancellation that never settled when an effect was mapped and not started,
+made `rig-host cancel` refuse what no run would record, holds a model turn
+back until the effects of the turn before it have receipts, keeps a driver's
+completion report from releasing a blocked mission, records which build
+served each generation, and turns a head record that cannot be read into a
+recorded block instead of a Host failure. It added eleven experiments, r31
+to r41. k35 among them asserts what was measured as a limit: a ledger that
+loses its last record together with its head record, or is restored from an
+earlier copy, is read as clean and the write is repeated.
+
+Rules were tested by planting faults: take one rule out, run the suite, see
+whether an experiment fails. The evidence lists every planted fault with its
+result, including the ones that still pass. Not every rule has a fault
+planted for it, and a rule with no fault planted is not shown to be tested.
+
+Nothing here claims exactly-once execution: the claims are the ones the
 experiments state, on a stand-in Host.
 
 Everything a model or provider does here is SIMULATED: a deterministic
@@ -109,11 +127,10 @@ A check that fails makes its experiment `FAIL` and the run exit 1. A
 scenario that panics or cannot be set up is a `FAIL` with a report too, and
 the remaining experiments still run; `results.json` is written either way.
 Nothing is retried. The experiment tests need no network and no privileges.
-The thirty experiments take about seventy-five seconds together. Most take
+The forty-one experiments take about a hundred seconds together. Most take
 under four seconds; the longest are r22 (about ten seconds: ten crash
-windows),
-e10 (about seven: one of its cases waits longer than the Host waits for a
-driver to close), r27 and e11.
+windows), e10 (about seven: one of its cases waits longer than the Host
+waits for a driver to close), r27 and e11.
 
 By hand, without the harness (the fault build, because a fault is armed):
 
@@ -183,16 +200,34 @@ Five crates:
   reads no non-public field. That Rig yields in response order, also after a
   restart with some calls answered, is shown by r19 and is not a documented
   guarantee of Rig.
-* **A completion is corroborated.** `run.completed` is accepted only when
-  the Host's own record holds an acknowledged submit, the model turns of the
-  submitted request answered in order, a last turn with no tool call, an
-  effect on record for every recorded call of a catalog tool, and no effect
-  that is not completed. Otherwise the mission is blocked as
-  `completion_not_corroborated`.
+* **A completion is checked against five things, and no more.**
+  `run.completed` is accepted only when the Host's own record holds an
+  acknowledged submit, the model turns of the submitted request answered in
+  order, a last turn with no tool call, an effect on record for every
+  recorded call of a catalog tool, and no effect that is not completed.
+  Otherwise the mission is blocked as `completion_not_corroborated`. A
+  mission that is already blocked is not released by the report: it is
+  recorded as `completion_refused` and the phase stays (r34). The Host does
+  not compare a receipt with what the driver handed the model, and it does
+  not read the tool results inside a later model request; it hashes the
+  request.
+* **A turn waits for the effects of the turn before it.** The model request
+  of turn N+1 is answered only when every tool call the Host recorded for
+  turn N has a completed effect. Otherwise it is refused as
+  `effects_unsettled` and the mission is blocked (r33, r37). Inside one turn
+  the Host does not order effects: a driver can ask for slot 1 before slot 0
+  and both are applied in the order asked (measured in r33).
+* **A cancel is recorded or refused.** `rig-host cancel` leaves a request
+  that a Host serving the mission records. For a mission that is blocked,
+  completed or cancelled, or whose ledger tail is lost, it writes nothing
+  and exits 14. A request left while the mission ran, and found by a start
+  that blocks, is recorded as `cancel_refused`. A blocked mission cannot be
+  cancelled; the stand-in has no operator command for that state.
 * **Effect states.** `mapped` (identity and payload durable, provably not
   started) → `applying` → `completed` with a receipt, `not_applied`, or
   `uncertain`. On restart `applying` becomes `uncertain` and is never applied
-  again; `mapped` is dispatched under its original identity.
+  again; `mapped` is dispatched under its original identity, or withdrawn as
+  `not_applied` once a stop is recorded (r31).
 * **Every frame is fenced.** A request, event or result that does not carry
   the current generation's exact binding is refused before anything about it
   is read: `stale_generation` first, then `binding_mismatch`.
@@ -273,12 +308,22 @@ the last record. On open: a log one valid record past its head is an append
 whose head update did not happen and is kept; bytes after the last newline
 with the head in agreement are a torn append, dropped and recorded as
 `ledger_torn_tail`; a log that ends before its head, a last record that does
-not verify, or a missing head is a lost tail, recorded as
+not verify, a missing head, a head that cannot be read, or a head that names
+a record the log does not hold in that place is a lost tail, recorded as
 `ledger_tail_lost` with the damaged bytes set aside in a quarantine file.
 After a lost tail every open effect is `uncertain` and the mission is
 blocked; nothing is applied again. A record of an unknown type is an error,
 not something to skip. This is detection only. The head record is not
 authenticated, and there is no repair.
+
+It detects a loss only while the head record survives. The head is written
+right after the record it names. Storage that loses both, or a state
+directory restored from an earlier copy, leaves a log and a head that agree
+with each other, and the Host reads that as a clean ledger. If the record
+lost was `effect_applying`, what remains says the effect is `mapped`, and it
+is applied a second time under the same operation id (measured, k35). The
+durability of the last record is a requirement on Switchyard's real ledger.
+It was not tested here.
 
 ## The experiments
 
@@ -298,7 +343,7 @@ in `crates/harness/src/scenarios/`. Each starts from a fresh state directory.
 | e09 | Unknown outcome, no blind retry | SIGKILL the Host before and after the write. Both become `uncertain`; a forced resume is answered `execution_uncertain`. |
 | e10 | Cancellation during a tool operation | Cancel with the effect held before and after its write; a driver that keeps asking; a driver that ignores the stop; a driver that reports the stop settled while the effect is still open. |
 | e11 | Interrupted model request, uncertain usage | Kill the driver or the Host at five points around one model request; one variant with Rig's transport reaching the provider itself. |
-| e12 | Incompatible checkpoint | Thirteen altered copies of a real mid-run checkpoint, and another runtime build: fourteen cases. Each refused with a reason; file unchanged. |
+| e12 | Incompatible checkpoint | Thirteen altered copies of a real mid-run checkpoint, and another runtime build: fourteen cases. Each refused with a reason; file unchanged. With the right file back the default build stays blocked; the mission completes only under the fault build's test-only forced resume. |
 | e13 | Unauthorized tool or endpoint | Forged effect requests, an unadvertised tool called by the model, an extra advertised tool, another model route. |
 | e14 | Request accounting | Provider log, ledger and Rig compared in a normal run, across a restart, at the budget, for a retryable failure; the one over-count shown. |
 | e15 | Checkpoint size and sensitive data | Bytes at every save of a six-turn mission; a byte bound; canary strings looked for in every store; a redacted export scanned. |
@@ -313,10 +358,21 @@ in `crates/harness/src/scenarios/`. Each starts from a fresh state directory.
 | r24 | Forged requests for a catalog tool | Eight effect requests the model did not ask for, each refused as `unauthorized_effect` for its own reason. |
 | r25 | Wrong payload hash, conflicting model request | `payload_hash_mismatch` and `model_request_conflict`. |
 | r26 | An uncertain attempt counts against the budget | The provider receives exactly as many requests as the frozen limit allows when one attempt is uncertain and re-sent. |
-| r27 | A lost, altered or removed ledger tail | The last record altered, removed, cut short; the head record removed; a torn append; a kill between a record and its head; a record of an unknown type. |
+| r27 | A lost, altered or removed ledger tail, while the head record survives | The last record altered, removed, cut short, or rewritten with a digest that verifies but does not chain; the head record removed, cut short, or two records behind; a torn append; a kill between a record and its head; a record of an unknown type. |
 | r28 | A write racing the stop | An effect past its last cancel check when the stop arrives writes once; the Host records its receipt before it records quiescence. |
 | r29 | The default build cannot be armed by environment | The default binaries with the fault variables set; the environment block of the process the Host starts; the variable names looked for in the binaries; the libc functions the driver binary imports (no socket, no process start). |
 | r30 | Two effect slots in one tool task | Contract row D2: one call, two effects, one tool-task id, two operation ids; a driver kill between the slots and a Host kill inside the second. |
+| r31 | A cancel settles with a mapped effect | The Host is killed between `effect_mapped` and `effect_applying`, then a cancel: one start of the default build ends `cancelled` with no write. Also a Host killed between recording the stop and withdrawing the effect. |
+| r32 | `rig-host cancel` refuses what no run would record | Exit 14 and nothing written for a blocked, completed or cancelled mission and for a lost tail; a request that waited while the mission blocked is recorded as refused, once; unknown arguments are exit 2. |
+| r33 | A turn waits for the receipts of the turn before | A driver that invents a tool result instead of asking: the next turn is refused as `effects_unsettled`, the provider never sees it, nothing is written. Limit measured: two effects of one turn asked in reverse order are applied in that order. |
+| r34 | A driver report does not release a blocked mission | `run.completed` after a refused checkpoint record, and before the submit is acknowledged; `run.blocked` after a completion. |
+| k35 | KNOWN LIMIT, not a guarantee: a rolled-back ledger repeats the write | The last record and the head record set back together, and a state directory restored from an earlier copy: read as clean, the mission completes, the fixture holds two lines under one operation id. The experiment asserts that this happens. |
+| r36 | A request or session not on the recorded checkpoint | Effect and model requests with no checkpoint reference, another digest, an older and a newer sequence; a session opened without recording what it loaded; a record that skips a sequence number. |
+| r37 | A turn asked out of order | A turn ahead of the next one, on a fresh mission and mid-mission; the next turn before the effect of the current one. |
+| r38 | Two identical calls in one turn | Same tool, same arguments: two effects, two identities, two writes, also across a crash between them. SIMULATED: Rig's yield order reversed for different calls (the driver blocks) and for identical calls (the mission completes). |
+| r39 | A failed model attempt is counted | A turn that fails at the provider uses one attempt of the budget; a forced resume returns the recorded failure without another request. |
+| r40 | No effect while blocked | After a refused checkpoint record, a new effect request and a request for an effect already mapped are both refused; nothing is written. |
+| r41 | Which build served each generation | The Host's record names its own build and what the driver said of its build, per generation, for both builds in turn and for a fault-build driver under a default Host. |
 
 ### Fault points
 
@@ -347,6 +403,13 @@ Driver (`RIG_R1_DRIVER_FAULT`): `driver.submit.before_admit`,
 `driver.ignore_abort`, `driver.claim_settled_early`,
 `driver.fingerprint=<build>`,
 `driver.local_model=<state directory>`, `driver.local_model.after_send`.
+Added by revision 3: `driver.invent_tool_result`, `driver.dispatch_reversed`,
+`driver.yield_reversed`, `driver.ask_turn=<N>`,
+`driver.forge_checkpoint_reference.effect`,
+`driver.forge_checkpoint_reference.model`, `driver.open_without_record`,
+`driver.checkpoint_skips_ahead`, `driver.refused_checkpoint.before_effect`,
+`driver.refused_checkpoint.before_completion`,
+`driver.false_completion.before_submit`, `driver.blocked_after_completion`.
 
 A point given the value `kill` (or `kill@N` for the Nth time it is reached)
 kills its own process there. The `*.kill_driver` points make the Host kill
@@ -360,7 +423,8 @@ off, so that r20 can measure the identity layer alone.
 
 Host exit codes: 0 completed, 10 needs attention, 11 cancelled, 12 driver
 lost (run again to recover in a new generation), 13 session could not be
-opened compatibly, 3 host failure, 2 usage. A harness reports a process
+opened compatibly, 14 cancel refused (`rig-host cancel` only), 3 host
+failure, 2 usage (an unknown argument included). A harness reports a process
 killed by a signal as minus the signal number.
 
 ## What this prototype does not show
@@ -382,11 +446,34 @@ killed by a signal as minus the signal number.
   The rules catch loss, staleness, a copy from elsewhere and a single-file
   edit. Someone who can rewrite the ledger and its head together is not
   caught.
-* A mission blocked for a stale, foreign or mismatching checkpoint, for a
-  lost ledger tail or for an uncorroborated completion stays blocked. The
-  stand-in has no operator command that settles it.
+* A ledger that loses its last record and its head record together, or is
+  restored from an earlier copy, is not detected, and a write whose start
+  was in the lost record is repeated (k35). That is not only a matter of
+  someone rewriting files: storage that loses the last acknowledged writes,
+  a snapshot or a restore does it.
+* Every refusal is a block for good. A mission blocked for an uncertain
+  effect or model request, a stale, foreign, mismatching or damaged
+  checkpoint, a lost ledger tail, an uncorroborated completion, unsettled
+  effects or an exhausted budget stays blocked and cannot be cancelled. The
+  stand-in has no operator command that settles it. Three causes come from
+  the model and not from damage: a tool call with an empty argument, a call
+  to a tool that was not advertised, and a tool argument that is a number
+  with a fraction (the canonical form used for hashing refuses it).
+* The Host orders effects between turns, not inside one, and it does not
+  compare the tool results a driver hands the model with its own receipts.
+* The two builds share one runtime fingerprint. The Host records which build
+  it is and what the driver says it is; the driver's part is a claim. A
+  refused "other build" in e12 is another declared value, not another
+  binary.
+* Identity by position (turn, slot) is shown on Rig's scripted wire, where
+  the calls arrive in response order. On a real provider wire Rig assembles
+  the response itself and can reorder its parts; whether a Host numbering
+  the raw response would agree with Rig there is not tested.
+* The Host does not enforce the mission's turn limit; Rig does. The Host's
+  model budget bounds the requests.
 * Nested tool tasks are not built. Two calls of one turn with the same tool
-  and the same arguments are told apart by order alone and are not run.
+  and the same arguments are told apart by order alone (r38 runs them on the
+  scripted wire).
 * The ledger is not Switchyard's SQLite ledger; durability was tested against
   `SIGKILL` of a process, not against power loss.
 * The effect is an append made by the Host stand-in, not a command run by a
