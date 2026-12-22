@@ -779,8 +779,8 @@ mod os {
                 //
                 // Only an entered `exec_start` is completed here. A
                 // quarantined row of any writer method is only proved, for a
-                // cancellation, whether or not it reached its sandbox: the
-                // helper joins its leaf before it is released.
+                // cancellation, whether or not it reached its sandbox
+                // (`rekill_writer_leaf`).
                 let mut quarantined = view.state == "uncertain";
                 let entered_start = view.method == "exec_start" && view.entered;
                 if view.receipt_retained
@@ -1515,6 +1515,14 @@ mod os {
         /// the mission bridge uses. A missing or mismatched leaf is unproven;
         /// the bridge stop is not evidence that this cgroup is empty.
         ///
+        /// The leaf of a writer that never reported entry can be empty because
+        /// nothing is in it yet: its supervisor starts the launcher only after
+        /// it reads GO. So that supervisor has to be gone first. The launcher
+        /// is then in the leaf or it never runs, since it dies with its
+        /// supervisor and does not enter the leaf by itself (`helper::join`).
+        /// The supervisor ends when its host does, so this waits for it and
+        /// signals nothing. One that is still there leaves the row unproven.
+        ///
         /// Only the confined stop path calls this, and that path is
         /// `pi-contract`.
         #[cfg(feature = "pi-contract")]
@@ -1560,6 +1568,14 @@ mod os {
                 ino,
                 boot_id: boot.to_string(),
             };
+            if effect.released_at.is_some() && effect.entered_at.is_none() {
+                let (Some(pid), Some(start)) = (effect.launcher_pid, &effect.launcher_start) else {
+                    return unproven("supervisor_unknown");
+                };
+                if !supervisor_gone(pid, start, Duration::from_secs(5)) {
+                    return unproven("supervisor_alive");
+                }
+            }
             let proved = cgroup::rekill_and_prove(&identity, Duration::from_secs(5))?;
             Ok(quiescence_value(&proved, &identity))
         }
@@ -3112,6 +3128,73 @@ mod os {
         assert!(!host.cancel_quiescent.contains(&id));
     }
 
+    /// The leaf of a writer that never reported entry is empty also while its
+    /// supervisor has still to read GO and start it. The cancel does not
+    /// confirm over that leaf until the supervisor is gone.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_cancel_waits_for_the_supervisor_of_a_writer_that_never_entered() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, mission, id, _) = reopened_over_a_writer(dir.path(), "released start");
+        // Stands in for a supervisor that has not come to its GO.
+        let mut supervisor = Command::new("sleep").arg("60").spawn().unwrap();
+        let start = start_time(supervisor.id()).unwrap();
+        rusqlite::Connection::open(dir.path().join("mission.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE linux_execution_effects SET launcher_pid=?1, launcher_start=?2",
+                rusqlite::params![supervisor.id(), start],
+            )
+            .unwrap();
+        admit_as_operator(&mut host, &mission, crate::CommandBody::Cancel);
+
+        host.stop_confined_linux_writers(&mission).unwrap();
+        host.reconcile_execution(&mission).unwrap();
+        assert!(host.cancel_blocked(&mission).unwrap());
+        assert_eq!(
+            host.store.load_mission(&mission).unwrap().phase,
+            Phase::Cancelling
+        );
+
+        // It ends while the next cancel waits for it, and that one settles.
+        let end = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            supervisor.kill().unwrap();
+            supervisor.wait().unwrap();
+        });
+        host.stop_confined_linux_writers(&mission).unwrap();
+        host.reconcile_execution(&mission).unwrap();
+        end.join().unwrap();
+        assert!(!host.cancel_blocked(&mission).unwrap());
+        let effect = host.store.linux_effect(&id).unwrap().unwrap();
+        assert_eq!(effect.state, "uncertain");
+        assert!(effect.receipt_json.is_none());
+    }
+
+    /// A verifier row is not a writer. The first cancel leaves it to the
+    /// reconcile and is blocked by it.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_first_cancel_does_not_excuse_a_verifier_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, mission, id, _) = reopened_over_a_writer(dir.path(), "entered start");
+        rusqlite::Connection::open(dir.path().join("mission.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE linux_execution_effects
+                 SET request_json=json_set(request_json, '$.kind', 'verifier')",
+                [],
+            )
+            .unwrap();
+        admit_as_operator(&mut host, &mission, crate::CommandBody::Cancel);
+        host.stop_confined_linux_writers(&mission).unwrap();
+        let effect = host.store.linux_effect(&id).unwrap().unwrap();
+        assert_eq!(effect.state, "entered");
+        assert!(!host.cancel_quiescent.contains(&id));
+        host.reconcile_execution(&mission).unwrap();
+        assert!(host.cancel_blocked(&mission).unwrap());
+    }
+
     /// A process an agent cancels keeps its own end when it had one (#246).
     /// `finished` had exited and nothing had polled it. `unannounced` had
     /// written its result and not said so. `ended late` writes its result
@@ -3335,11 +3418,13 @@ mod os {
             boot_id: leaf.boot_id.clone(),
         };
         host.store.prepare_linux(&request, Some(&stored)).unwrap();
+        // Its supervisor is gone: no process has this start time.
+        let start = "no such start";
         if reached != "prepared" {
-            host.store.mark_linux_released(&request, 1, "1").unwrap();
+            host.store.mark_linux_released(&request, 1, start).unwrap();
         }
         if reached == "entered" {
-            host.store.mark_linux_entered(&request, 1, "1").unwrap();
+            host.store.mark_linux_entered(&request, 1, start).unwrap();
         }
         drop(host);
         let mut host = Host::open(&database).unwrap();
@@ -4136,6 +4221,38 @@ with open(result, "w") as file:
             .get(19)
             .map(|value| (*value).to_string())
             .ok_or_else(|| Error::guard("supervisor start time is missing"))
+    }
+
+    /// Wait until the process `pid` that started at `start` has ended. A zombie
+    /// has. A process that cannot be read is not known to have ended.
+    #[cfg(feature = "pi-contract")]
+    fn supervisor_gone(pid: u32, start: &str, wait: Duration) -> bool {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(raw) => {
+                    if let Some((_, rest)) = raw.rsplit_once(") ") {
+                        let fields: Vec<_> = rest.split_whitespace().collect();
+                        let ended = matches!(fields.first(), Some(&("Z" | "X")));
+                        if ended || fields.get(19).is_some_and(|value| *value != start) {
+                            return true;
+                        }
+                    }
+                }
+                // A process that ends while it is read gives ESRCH.
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        || error.raw_os_error() == Some(libc::ESRCH) =>
+                {
+                    return true;
+                }
+                Err(_) => {}
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn require_bwrap(path: &Path) -> Result<()> {

@@ -24,6 +24,12 @@ pub(crate) struct LinuxEffectRecord {
     pub entered_at: Option<i64>,
     pub receipt_json: Option<String>,
     pub quiescence_json: Option<String>,
+    /// The supervisor, once the row is released. The start time tells it from
+    /// a later process with the same pid.
+    #[cfg_attr(not(feature = "pi-contract"), allow(dead_code))]
+    pub launcher_pid: Option<u32>,
+    #[cfg_attr(not(feature = "pi-contract"), allow(dead_code))]
+    pub launcher_start: Option<String>,
 }
 
 pub(crate) struct LinuxEffectIdentity<'a> {
@@ -196,7 +202,8 @@ impl Store {
         self.conn
             .query_row(
                 "SELECT mission_id, attempt_id, session_id, payload_hash, state, started_generation,
-                        cgroup_path, cgroup_dev, cgroup_ino, boot_id, entered_at, receipt_json, quiescence_json, released_at, request_json
+                        cgroup_path, cgroup_dev, cgroup_ino, boot_id, entered_at, receipt_json, quiescence_json, released_at, request_json,
+                        launcher_pid, launcher_start
                  FROM linux_execution_effects WHERE operation_id=?1",
                 [id],
                 |row| {
@@ -216,6 +223,8 @@ impl Store {
                         receipt_json: row.get(11)?,
                         quiescence_json: row.get(12)?,
                         released_at: row.get(13)?,
+                        launcher_pid: row.get(15)?,
+                        launcher_start: row.get(16)?,
                     })
                 },
             )
@@ -240,7 +249,8 @@ impl Store {
             .prepare(&format!(
                 "SELECT operation_id, mission_id, attempt_id, session_id, payload_hash, state,
                         started_generation, cgroup_path, cgroup_dev, cgroup_ino, boot_id,
-                        entered_at, receipt_json, quiescence_json, {released}, request_json
+                        entered_at, receipt_json, quiescence_json, {released}, request_json,
+                        launcher_pid, launcher_start
                  FROM linux_execution_effects WHERE mission_id=?1
                  ORDER BY created_at, operation_id"
             ))
@@ -265,6 +275,8 @@ impl Store {
                         receipt_json: row.get(12)?,
                         quiescence_json: row.get(13)?,
                         released_at: row.get(14)?,
+                        launcher_pid: row.get(16)?,
+                        launcher_start: row.get(17)?,
                     },
                 ))
             })

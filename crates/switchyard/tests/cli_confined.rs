@@ -2885,6 +2885,14 @@ fn cli_confined_mission_settles_and_passes_the_real_verifier() {
     );
     let evidence: Value = serde_json::from_str(&evidence).unwrap();
     assert_eq!(evidence["outcome"], "pass", "{evidence}");
+    // The verifier ran the test this turn wrote, and not only the ones that
+    // were there.
+    assert!(
+        evidence["stdoutTail"]
+            .as_str()
+            .is_some_and(|tail| tail.contains("test added_by_the_turn ... ok")),
+        "{evidence}"
+    );
     let provenance: Value = serde_json::from_str(&provenance).unwrap();
     assert_eq!(
         provenance["collector"], "switchyard-host-verifier",
