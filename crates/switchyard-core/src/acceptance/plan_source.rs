@@ -590,10 +590,18 @@ fn confined_runtime_or_unset_plan_file_is_refused_and_state_is_unchanged() {
 
 /// #258. The plan wait reads the mission's latest `approve_plan` and takes
 /// it for the approval it follows (`latest_approval_state` in the CLI). On
-/// a confined ledger, where that wait runs, a mission has one: the approval
-/// is admitted from `awaiting_plan_approval` alone, a second one is refused
-/// and leaves no command, the same one sent again is the same command, and
-/// the adapter refuses the recovery that could lead back to a plan.
+/// a confined ledger, where that wait runs, a mission has one admitted
+/// approval: it is admitted from `awaiting_plan_approval` alone, a second
+/// one is refused and leaves no command, the same one sent again is the
+/// same command, and the adapter refuses the recovery that could lead back
+/// to a plan.
+///
+/// "One admitted approval" is not "one `approve_plan` command". An approval
+/// sent while the attempt has no frozen inputs is recorded as a refused
+/// `approve_plan` row (`frozen_inputs_missing`), and that row can precede
+/// the admitted one. This test does not make one. Nor does it send again an
+/// approval that Pi refused. And it is a test of the core: nothing here
+/// runs the CLI's wait.
 #[cfg(all(
     feature = "pi-contract",
     feature = "linux-execution",
