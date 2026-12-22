@@ -8,12 +8,29 @@
 //!
 //! - The record: a library preloaded into the observed command writes one
 //!   line for every file it opens (`open`, `openat`, `creat`, `fopen`,
-//!   `opendir` and their 64-bit and fortified forms), every `connect`, and
-//!   every `sendto`, `sendmsg` and `sendmmsg` that names an address. It
-//!   replaces `getaddrinfo` and the `gethostbyname` family: a lookup is
-//!   written down and fails, so no query leaves the machine. Every other call
-//!   is written down and then made. The test asserts on the whole record
+//!   `freopen`, `opendir` and their 64-bit and fortified forms), every
+//!   `connect`, and every `sendto`, `sendmsg` and `sendmmsg` that names an
+//!   address. It replaces `getaddrinfo`, the `gethostbyname` and
+//!   `gethostbyaddr` families and a `getnameinfo` that asks for a name: a
+//!   lookup is written down and fails, so no query leaves the machine. Every
+//!   other call is written down and then made. Each line begins with the
+//!   process that made the call. An open is written twice when it led
+//!   somewhere else than the path it was asked for: the path as asked, and
+//!   the path the kernel holds for the descriptor once the open is made
+//!   (`open-resolved`). Both are judged, so a link that is gone when the test
+//!   looks was still followed. The test asserts on the whole record
 //!   ([`Observers::assert_silent_since`]) and prints it when it fails.
+//! - That the record is there and whole: every assertion above is that
+//!   something is absent, and a record that was never written is empty too.
+//!   So the library writes a `loaded` line when it enters a process, with
+//!   the number [`Observers::attach`] gave the command, and an `ended` line
+//!   when the process exits, with the number of lines the process wrote.
+//!   The test fails when nothing was attached, when an attached command has
+//!   no `loaded` line, when it has no `ended` line, when the log holds fewer
+//!   lines of a process than its `ended` line states, and when the log no
+//!   longer begins with what was read from it earlier. A test also says how
+//!   many commands it observed ([`Observers::commands`]) and which file a
+//!   command had to open ([`Observers::assert_opened`]).
 //! - The planted tree: stand-ins for the credential files a cancel could be
 //!   tempted to read ([`Planted`]), under a home directory of their own and
 //!   beside it. Their paths reach the command through the environment. An
@@ -38,29 +55,71 @@
 //!   `rustix` does by default.
 //! - A statically linked child, which loads no preloaded library.
 //! - A descendant started with a cleared environment. The host starts the
-//!   bridge, the supervisor and `git` that way, so the record is of the host
-//!   process alone.
+//!   bridge launcher, `git` and its version checks of `node`, `bwrap` and
+//!   `prlimit` that way, so none of them is in the record.
 //!
 //! For those three the inotify watch still reports an open of a planted file
 //! or directory, and the two listeners still count. An open of any other
 //! path, a lookup, a connection and a datagram made that way are not seen.
-//! A credential passed in an environment variable or held by an agent that
-//! is reached some other way is not a file open and is not covered.
+//!
+//! A descendant that inherits the environment is in the record, and its
+//! lines are judged like the host's. The host starts the Linux-execution
+//! supervisor and the verifier's supervisor that way (neither launch in the
+//! core's `service/linux_execution.rs` clears the environment), and the
+//! verifier's version checks of `rustc` and `cargo`. So the helper, `bwrap`
+//! and the workload's shell write into the record of a command that starts
+//! a supervisor. By reading, no test that uses these observers starts one
+//! while it is observed. One that did would hold what the sandbox opens for
+//! itself to the rule made for a cancel.
+//!
+//! Other limits of what is judged:
+//!
+//! - An open that fails is judged by the path it was asked for, and by where
+//!   that path leads when the links in it can still be followed. A link that
+//!   leads nowhere, or somewhere that cannot be reached, is judged as
+//!   written.
+//! - A file is "opened" when it is opened, read or listed. `stat`, `access`
+//!   and `readlink` of a planted file are not recorded, and inotify does not
+//!   report them: a cancel that only asks whether a key file exists passes.
+//! - A connection or datagram to a Unix socket is judged after the cancel
+//!   began: it must be in the state directory or in a directory the test
+//!   allowed ([`Observers::allow`]). A test that allows a wide directory
+//!   allows the sockets in it.
+//! - A credential passed in an environment variable, or held by an agent
+//!   that is reached through a descriptor the command inherited, is not a
+//!   file open and is not covered.
+//! - The checks on the record itself are against an observer that is not
+//!   there and a record that is cut. A command that rewrote its record with
+//!   as many lines as it had written is not found out, and neither is one
+//!   that removed only the lines of a child it started.
+//!
+//! What the observers need of the machine is checked when they start
+//! ([`preconditions`]), and a missing one is named: `cc`, a loopback
+//! interface that is up, one inotify instance, and a temporary directory
+//! whose path is short, has no space and no colon, allows execution and is
+//! not inside a system tree.
 
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Where the preloaded library writes one line per call.
 const LOG_ENV: &str = "SWITCHYARD_TEST_LOCALITY_LOG";
+
+/// The number [`Observers::attach`] gave the command. The library writes it
+/// in its `loaded` line.
+const ID_ENV: &str = "SWITCHYARD_TEST_LOCALITY_ID";
+
+/// The size of `sun_path`: a Unix socket's path and its final NUL fit in it.
+const SOCKET_PATH_SIZE: usize = 108;
 
 /// Environment names that carry the model key file's path to the observed
 /// command.
@@ -135,6 +194,12 @@ const PROBE_CONNECT_ENV: &str = "SWITCHYARD_TEST_PROBE_CONNECT";
 const PROBE_SEND_ENV: &str = "SWITCHYARD_TEST_PROBE_SEND";
 const PROBE_AGENT_ENV: &str = "SWITCHYARD_TEST_PROBE_AGENT";
 const PROBE_OPEN_ENV: &str = "SWITCHYARD_TEST_PROBE_OPEN";
+const PROBE_OPEN_BY_ROOT_ENV: &str = "SWITCHYARD_TEST_PROBE_OPEN_BY_ROOT";
+const PROBE_REOPEN_ENV: &str = "SWITCHYARD_TEST_PROBE_REOPEN";
+const PROBE_REVERSE_ENV: &str = "SWITCHYARD_TEST_PROBE_REVERSE";
+const PROBE_UNIX_ENV: &str = "SWITCHYARD_TEST_PROBE_UNIX";
+const PROBE_UNIX_SEND_ENV: &str = "SWITCHYARD_TEST_PROBE_UNIX_SEND";
+const PROBE_CUT_ENV: &str = "SWITCHYARD_TEST_PROBE_CUT";
 
 /// Reserved by RFC 2606: no resolver has an answer for it.
 const PROBE_NAME: &str = "switchyard-observer-probe.invalid";
@@ -172,7 +237,11 @@ static int (*real_creat)(const char *, mode_t);
 static int (*real_creat64)(const char *, mode_t);
 static FILE *(*real_fopen)(const char *, const char *);
 static FILE *(*real_fopen64)(const char *, const char *);
+static FILE *(*real_freopen)(const char *, const char *, FILE *);
+static FILE *(*real_freopen64)(const char *, const char *, FILE *);
 static DIR *(*real_opendir)(const char *);
+static int (*real_getnameinfo)(const struct sockaddr *, socklen_t, char *, socklen_t, char *,
+                               socklen_t, int);
 static int (*real_connect)(int, const struct sockaddr *, socklen_t);
 static ssize_t (*real_sendto)(int, const void *, size_t, int, const struct sockaddr *, socklen_t);
 static ssize_t (*real_sendmsg)(int, const struct msghdr *, int);
@@ -181,11 +250,18 @@ static int (*real_sendmmsg)(int, struct mmsghdr *, unsigned int, int);
 /* Set while this library writes its log, so that its own open is not recorded. */
 static __thread int inside;
 
+/* The lines this process has written to the log. */
+static long written;
+
+static void record(const char *call, const char *detail);
+
 static void *next(const char *name) {
     return dlsym(RTLD_NEXT, name);
 }
 
-/* Found once, when the library is loaded. A call that comes earlier finds its own. */
+/* Found once, when the library is loaded. A call that comes earlier finds its
+   own. The `loaded` line says that the library is in this process, and which
+   attached command the process belongs to. */
 __attribute__((constructor)) static void resolve(void) {
     real_open = (open_fn)next("open");
     real_open64 = (open_fn)next("open64");
@@ -195,12 +271,30 @@ __attribute__((constructor)) static void resolve(void) {
     real_creat64 = (int (*)(const char *, mode_t))next("creat64");
     real_fopen = (FILE *(*)(const char *, const char *))next("fopen");
     real_fopen64 = (FILE *(*)(const char *, const char *))next("fopen64");
+    real_freopen = (FILE *(*)(const char *, const char *, FILE *))next("freopen");
+    real_freopen64 = (FILE *(*)(const char *, const char *, FILE *))next("freopen64");
     real_opendir = (DIR *(*)(const char *))next("opendir");
+    real_getnameinfo = (int (*)(const struct sockaddr *, socklen_t, char *, socklen_t, char *,
+                                socklen_t, int))next("getnameinfo");
     real_connect = (int (*)(int, const struct sockaddr *, socklen_t))next("connect");
     real_sendto = (ssize_t (*)(int, const void *, size_t, int, const struct sockaddr *,
                                socklen_t))next("sendto");
     real_sendmsg = (ssize_t (*)(int, const struct msghdr *, int))next("sendmsg");
     real_sendmmsg = (int (*)(int, struct mmsghdr *, unsigned int, int))next("sendmmsg");
+    const char *id = getenv("SWITCHYARD_TEST_LOCALITY_ID");
+    char text[NAME_MAX + 64];
+    snprintf(text, sizeof(text), "%s %s", id == NULL || id[0] == '\0' ? "-" : id,
+             program_invocation_short_name);
+    record("loaded", text);
+}
+
+/* Written when the process exits by returning from `main` or by `exit`. It
+   states how many lines the process wrote before this one, its `loaded` line
+   among them. A log that holds fewer of them was cut. */
+__attribute__((destructor)) static void finish(void) {
+    char text[32];
+    snprintf(text, sizeof(text), "%ld", __atomic_load_n(&written, __ATOMIC_SEQ_CST));
+    record("ended", text);
 }
 
 static void record(const char *call, const char *detail) {
@@ -210,8 +304,9 @@ static void record(const char *call, const char *detail) {
     }
     int saved = errno;
     inside = 1;
-    char line[2 * PATH_MAX + 64];
-    int length = snprintf(line, sizeof(line), "%s %s\n", call, detail == NULL ? "(null)" : detail);
+    char line[2 * PATH_MAX + 96];
+    int length = snprintf(line, sizeof(line), "%ld %s %s\n", (long)getpid(), call,
+                          detail == NULL ? "(null)" : detail);
     if (length > 0) {
         if ((size_t)length >= sizeof(line)) {
             length = sizeof(line) - 1;
@@ -228,8 +323,11 @@ static void record(const char *call, const char *detail) {
         }
         int fd = real_open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
         if (fd >= 0) {
-            if (write(fd, line, (size_t)length) < 0) {
-                /* The test reads the log. A lost line fails its check. */
+            /* The test reads the log. A lost line fails its check. The line
+               is counted once it is in the log, so the count is never ahead
+               of the log. */
+            if (write(fd, line, (size_t)length) == (ssize_t)length) {
+                __atomic_add_fetch(&written, 1, __ATOMIC_SEQ_CST);
             }
             close(fd);
         }
@@ -238,37 +336,66 @@ static void record(const char *call, const char *detail) {
     errno = saved;
 }
 
-/* The path of an open as an absolute one. A relative path is put under the
-   directory it is relative to; one that cannot be found is said so, and the
-   test then matches no allowed directory. */
-static void record_open(int directory, const char *path) {
+/* Write down an open before it is made, with its path as an absolute one in
+   `full`. A relative path is put under the directory it is relative to; one
+   that cannot be found is said so, and the test then matches no allowed
+   directory. Returns 0 when the open is this library's own. */
+static int note_open(int directory, const char *path, char *full, size_t size) {
     if (inside) {
-        return;
+        return 0;
     }
-    if (path == NULL || path[0] == '/') {
-        record("open", path);
+    int saved = errno;
+    if (path == NULL) {
+        snprintf(full, size, "(null)");
+    } else if (path[0] == '/') {
+        snprintf(full, size, "%s", path);
+    } else {
+        char base[PATH_MAX];
+        if (directory == AT_FDCWD) {
+            if (getcwd(base, sizeof(base)) == NULL) {
+                strcpy(base, "(unknown directory)");
+            }
+        } else {
+            char link[64];
+            snprintf(link, sizeof(link), "/proc/self/fd/%d", directory);
+            ssize_t length = readlink(link, base, sizeof(base) - 1);
+            if (length < 0) {
+                strcpy(base, "(unknown directory)");
+            } else {
+                base[length] = '\0';
+            }
+        }
+        snprintf(full, size, "%s/%s", base, path);
+    }
+    errno = saved;
+    record("open", full);
+    return 1;
+}
+
+/* Write down where an open led, once it is made: the path the kernel holds
+   for the descriptor, or for an open that failed the path with its links
+   followed, when they can be. Nothing is written when that is the path that
+   was asked for. The caller's `errno` is the open's. */
+static void note_resolved(int noted, int fd, const char *full) {
+    if (!noted || inside) {
         return;
     }
     int saved = errno;
-    char base[PATH_MAX];
-    if (directory == AT_FDCWD) {
-        if (getcwd(base, sizeof(base)) == NULL) {
-            strcpy(base, "(unknown directory)");
-        }
-    } else {
+    char real[PATH_MAX];
+    real[0] = '\0';
+    if (fd >= 0) {
         char link[64];
-        snprintf(link, sizeof(link), "/proc/self/fd/%d", directory);
-        ssize_t length = readlink(link, base, sizeof(base) - 1);
-        if (length < 0) {
-            strcpy(base, "(unknown directory)");
-        } else {
-            base[length] = '\0';
-        }
+        snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+        ssize_t length = readlink(link, real, sizeof(real) - 1);
+        real[length < 0 ? 0 : length] = '\0';
+    } else if (full[0] == '/' && realpath(full, real) == NULL) {
+        real[0] = '\0';
     }
-    char full[2 * PATH_MAX];
-    snprintf(full, sizeof(full), "%s/%s", base, path);
+    /* A pipe or a socket has a name that is not a path. */
+    if (real[0] == '/' && strcmp(real, full) != 0) {
+        record("open-resolved", real);
+    }
     errno = saved;
-    record("open", full);
 }
 
 static int takes_mode(int flags) {
@@ -283,11 +410,14 @@ int open(const char *path, int flags, ...) {
         mode = va_arg(arguments, mode_t);
         va_end(arguments);
     }
-    record_open(AT_FDCWD, path);
+    char full[2 * PATH_MAX];
+    int noted = note_open(AT_FDCWD, path, full, sizeof(full));
     if (real_open == NULL) {
         real_open = (open_fn)next("open");
     }
-    return real_open(path, flags, mode);
+    int fd = real_open(path, flags, mode);
+    note_resolved(noted, fd, full);
+    return fd;
 }
 
 int open64(const char *path, int flags, ...) {
@@ -298,11 +428,14 @@ int open64(const char *path, int flags, ...) {
         mode = va_arg(arguments, mode_t);
         va_end(arguments);
     }
-    record_open(AT_FDCWD, path);
+    char full[2 * PATH_MAX];
+    int noted = note_open(AT_FDCWD, path, full, sizeof(full));
     if (real_open64 == NULL) {
         real_open64 = (open_fn)next("open64");
     }
-    return real_open64(path, flags, mode);
+    int fd = real_open64(path, flags, mode);
+    note_resolved(noted, fd, full);
+    return fd;
 }
 
 int openat(int directory, const char *path, int flags, ...) {
@@ -313,11 +446,14 @@ int openat(int directory, const char *path, int flags, ...) {
         mode = va_arg(arguments, mode_t);
         va_end(arguments);
     }
-    record_open(directory, path);
+    char full[2 * PATH_MAX];
+    int noted = note_open(directory, path, full, sizeof(full));
     if (real_openat == NULL) {
         real_openat = (openat_fn)next("openat");
     }
-    return real_openat(directory, path, flags, mode);
+    int fd = real_openat(directory, path, flags, mode);
+    note_resolved(noted, fd, full);
+    return fd;
 }
 
 int openat64(int directory, const char *path, int flags, ...) {
@@ -328,84 +464,137 @@ int openat64(int directory, const char *path, int flags, ...) {
         mode = va_arg(arguments, mode_t);
         va_end(arguments);
     }
-    record_open(directory, path);
+    char full[2 * PATH_MAX];
+    int noted = note_open(directory, path, full, sizeof(full));
     if (real_openat64 == NULL) {
         real_openat64 = (openat_fn)next("openat64");
     }
-    return real_openat64(directory, path, flags, mode);
+    int fd = real_openat64(directory, path, flags, mode);
+    note_resolved(noted, fd, full);
+    return fd;
 }
 
 /* What a C caller built with source fortification calls in place of the four above. */
 int __open_2(const char *path, int flags) {
-    record_open(AT_FDCWD, path);
+    char full[2 * PATH_MAX];
+    int noted = note_open(AT_FDCWD, path, full, sizeof(full));
     if (real_open == NULL) {
         real_open = (open_fn)next("open");
     }
-    return real_open(path, flags);
+    int fd = real_open(path, flags);
+    note_resolved(noted, fd, full);
+    return fd;
 }
 
 int __open64_2(const char *path, int flags) {
-    record_open(AT_FDCWD, path);
+    char full[2 * PATH_MAX];
+    int noted = note_open(AT_FDCWD, path, full, sizeof(full));
     if (real_open64 == NULL) {
         real_open64 = (open_fn)next("open64");
     }
-    return real_open64(path, flags);
+    int fd = real_open64(path, flags);
+    note_resolved(noted, fd, full);
+    return fd;
 }
 
 int __openat_2(int directory, const char *path, int flags) {
-    record_open(directory, path);
+    char full[2 * PATH_MAX];
+    int noted = note_open(directory, path, full, sizeof(full));
     if (real_openat == NULL) {
         real_openat = (openat_fn)next("openat");
     }
-    return real_openat(directory, path, flags);
+    int fd = real_openat(directory, path, flags);
+    note_resolved(noted, fd, full);
+    return fd;
 }
 
 int __openat64_2(int directory, const char *path, int flags) {
-    record_open(directory, path);
+    char full[2 * PATH_MAX];
+    int noted = note_open(directory, path, full, sizeof(full));
     if (real_openat64 == NULL) {
         real_openat64 = (openat_fn)next("openat64");
     }
-    return real_openat64(directory, path, flags);
+    int fd = real_openat64(directory, path, flags);
+    note_resolved(noted, fd, full);
+    return fd;
 }
 
 int creat(const char *path, mode_t mode) {
-    record_open(AT_FDCWD, path);
+    char full[2 * PATH_MAX];
+    int noted = note_open(AT_FDCWD, path, full, sizeof(full));
     if (real_creat == NULL) {
         real_creat = (int (*)(const char *, mode_t))next("creat");
     }
-    return real_creat(path, mode);
+    int fd = real_creat(path, mode);
+    note_resolved(noted, fd, full);
+    return fd;
 }
 
 int creat64(const char *path, mode_t mode) {
-    record_open(AT_FDCWD, path);
+    char full[2 * PATH_MAX];
+    int noted = note_open(AT_FDCWD, path, full, sizeof(full));
     if (real_creat64 == NULL) {
         real_creat64 = (int (*)(const char *, mode_t))next("creat64");
     }
-    return real_creat64(path, mode);
+    int fd = real_creat64(path, mode);
+    note_resolved(noted, fd, full);
+    return fd;
 }
 
 FILE *fopen(const char *path, const char *mode) {
-    record_open(AT_FDCWD, path);
+    char full[2 * PATH_MAX];
+    int noted = note_open(AT_FDCWD, path, full, sizeof(full));
     if (real_fopen == NULL) {
         real_fopen = (FILE *(*)(const char *, const char *))next("fopen");
     }
-    return real_fopen(path, mode);
+    FILE *stream = real_fopen(path, mode);
+    note_resolved(noted, stream == NULL ? -1 : fileno(stream), full);
+    return stream;
 }
 
 FILE *fopen64(const char *path, const char *mode) {
-    record_open(AT_FDCWD, path);
+    char full[2 * PATH_MAX];
+    int noted = note_open(AT_FDCWD, path, full, sizeof(full));
     if (real_fopen64 == NULL) {
         real_fopen64 = (FILE *(*)(const char *, const char *))next("fopen64");
     }
-    return real_fopen64(path, mode);
+    FILE *stream = real_fopen64(path, mode);
+    note_resolved(noted, stream == NULL ? -1 : fileno(stream), full);
+    return stream;
 }
 
 DIR *opendir(const char *path) {
-    record_open(AT_FDCWD, path);
+    char full[2 * PATH_MAX];
+    int noted = note_open(AT_FDCWD, path, full, sizeof(full));
     if (real_opendir == NULL) {
         real_opendir = (DIR *(*)(const char *))next("opendir");
     }
-    return real_opendir(path);
+    DIR *stream = real_opendir(path);
+    note_resolved(noted, stream == NULL ? -1 : dirfd(stream), full);
+    return stream;
+}
+
+/* With no path the stream keeps its file and only its mode changes. */
+FILE *freopen(const char *path, const char *mode, FILE *stream) {
+    char full[2 * PATH_MAX];
+    int noted = path == NULL ? 0 : note_open(AT_FDCWD, path, full, sizeof(full));
+    if (real_freopen == NULL) {
+        real_freopen = (FILE *(*)(const char *, const char *, FILE *))next("freopen");
+    }
+    FILE *again = real_freopen(path, mode, stream);
+    note_resolved(noted, again == NULL ? -1 : fileno(again), full);
+    return again;
+}
+
+FILE *freopen64(const char *path, const char *mode, FILE *stream) {
+    char full[2 * PATH_MAX];
+    int noted = path == NULL ? 0 : note_open(AT_FDCWD, path, full, sizeof(full));
+    if (real_freopen64 == NULL) {
+        real_freopen64 = (FILE *(*)(const char *, const char *, FILE *))next("freopen64");
+    }
+    FILE *again = real_freopen64(path, mode, stream);
+    note_resolved(noted, again == NULL ? -1 : fileno(again), full);
+    return again;
 }
 
 int getaddrinfo(const char *node, const char *service, const struct addrinfo *hints,
@@ -451,6 +640,65 @@ int gethostbyname2_r(const char *name, int family, struct hostent *entry, char *
     *result = NULL;
     *error = NO_RECOVERY;
     return 0;
+}
+
+/* An address a name is asked for, as text. */
+static void address_text(int family, const void *address, socklen_t length, char *text,
+                         size_t size) {
+    if (address != NULL && family == AF_INET && length >= sizeof(struct in_addr)) {
+        inet_ntop(AF_INET, address, text, (socklen_t)size);
+    } else if (address != NULL && family == AF_INET6 && length >= sizeof(struct in6_addr)) {
+        inet_ntop(AF_INET6, address, text, (socklen_t)size);
+    } else {
+        snprintf(text, size, "(address of family %d)", family);
+    }
+}
+
+struct hostent *gethostbyaddr(const void *address, socklen_t length, int family) {
+    char text[INET6_ADDRSTRLEN + 32];
+    address_text(family, address, length, text, sizeof(text));
+    record("gethostbyaddr", text);
+    h_errno = NO_RECOVERY;
+    return NULL;
+}
+
+int gethostbyaddr_r(const void *address, socklen_t length, int family, struct hostent *entry,
+                    char *buffer, size_t size, struct hostent **result, int *error) {
+    (void)entry;
+    (void)buffer;
+    (void)size;
+    char text[INET6_ADDRSTRLEN + 32];
+    address_text(family, address, length, text, sizeof(text));
+    record("gethostbyaddr_r", text);
+    *result = NULL;
+    *error = NO_RECOVERY;
+    return 0;
+}
+
+/* The name of an address is a lookup, written down and refused. An address
+   asked for as digits, and a service alone, are no lookup and are passed on. */
+int getnameinfo(const struct sockaddr *address, socklen_t length, char *host, socklen_t host_size,
+                char *service, socklen_t service_size, int flags) {
+    if (host == NULL || host_size == 0 || (flags & NI_NUMERICHOST) != 0) {
+        if (real_getnameinfo == NULL) {
+            real_getnameinfo = (int (*)(const struct sockaddr *, socklen_t, char *, socklen_t,
+                                        char *, socklen_t, int))next("getnameinfo");
+        }
+        return real_getnameinfo(address, length, host, host_size, service, service_size, flags);
+    }
+    char text[INET6_ADDRSTRLEN + 32];
+    if (address != NULL && address->sa_family == AF_INET && length >= sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in *in = (const struct sockaddr_in *)address;
+        address_text(AF_INET, &in->sin_addr, sizeof(in->sin_addr), text, sizeof(text));
+    } else if (address != NULL && address->sa_family == AF_INET6 &&
+               length >= sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6 *in = (const struct sockaddr_in6 *)address;
+        address_text(AF_INET6, &in->sin6_addr, sizeof(in->sin6_addr), text, sizeof(text));
+    } else {
+        address_text(address == NULL ? AF_UNSPEC : address->sa_family, NULL, 0, text, sizeof(text));
+    }
+    record("getnameinfo", text);
+    return EAI_FAIL;
 }
 
 /* Record where a socket call is addressed. An IPv4 or IPv6 address is written
@@ -531,16 +779,27 @@ int sendmmsg(int fd, struct mmsghdr *messages, unsigned int count, int flags) {
 }
 "#;
 
-/// One line of the library's log: the call and what it was made on.
+/// One line of the library's log: the process, the call and what it was
+/// made on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Call {
+    /// The process that made the call. Zero for a line that is not whole.
+    pid: u32,
     name: String,
     detail: String,
 }
 
 impl Call {
     fn is_lookup(&self) -> bool {
-        self.name == "getaddrinfo" || self.name.starts_with("gethostbyname")
+        self.name == "getaddrinfo"
+            || self.name == "getnameinfo"
+            || self.name.starts_with("gethostbyname")
+            || self.name.starts_with("gethostbyaddr")
+    }
+
+    /// An open as it was asked for, or where it led.
+    fn is_open(&self) -> bool {
+        self.name == "open" || self.name == "open-resolved"
     }
 
     /// A datagram or message addressed to an IPv4 or IPv6 address.
@@ -564,6 +823,11 @@ impl std::fmt::Display for Call {
 struct Calls {
     library: PathBuf,
     log: PathBuf,
+    /// The log as it was last read. It may only grow.
+    read: Mutex<Vec<u8>>,
+    /// The number of each command the library was attached to.
+    attached: Mutex<Vec<u32>>,
+    next: AtomicU32,
 }
 
 impl Calls {
@@ -590,39 +854,223 @@ impl Calls {
         Self {
             library,
             log: dir.join("locality.log"),
+            read: Mutex::new(Vec::new()),
+            attached: Mutex::new(Vec::new()),
+            next: AtomicU32::new(1),
         }
     }
 
+    /// Put the library in `command` and give the command a number.
     fn attach(&self, command: &mut Command) {
+        let id = self.next.fetch_add(1, Ordering::SeqCst);
+        self.attached.lock().unwrap().push(id);
         command
             .env("LD_PRELOAD", &self.library)
-            .env(LOG_ENV, &self.log);
+            .env(LOG_ENV, &self.log)
+            .env(ID_ENV, id.to_string());
     }
 
+    fn attached(&self) -> Vec<u32> {
+        self.attached.lock().unwrap().clone()
+    }
+
+    /// The record so far. It fails when the log no longer begins with what
+    /// an earlier call read from it: a record only grows.
     fn seen(&self) -> Vec<Call> {
-        let text = match std::fs::read(&self.log) {
-            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        let bytes = match std::fs::read(&self.log) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(error) => panic!("locality log: {error}"),
         };
-        text.lines()
-            .map(|line| {
-                let (name, detail) = line.split_once(' ').unwrap_or((line, ""));
-                Call {
+        let mut read = self.read.lock().unwrap();
+        assert!(
+            bytes.starts_with(&read),
+            "the record was cut or rewritten after it was read: it held {} bytes and holds {} now\n\
+             ---- as it was read ----\n{}---- as it is ----\n{}",
+            read.len(),
+            bytes.len(),
+            String::from_utf8_lossy(&read),
+            String::from_utf8_lossy(&bytes)
+        );
+        read.clone_from(&bytes);
+        let mut seen = Vec::new();
+        for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+            let whole = line.ends_with(b"\n");
+            let text = String::from_utf8_lossy(line);
+            let text = text.trim_end_matches('\n');
+            let (pid, rest) = text.split_once(' ').unwrap_or(("", text));
+            let (name, detail) = rest.split_once(' ').unwrap_or((rest, ""));
+            match pid.parse::<u32>() {
+                Ok(pid) if whole && pid != 0 && !name.is_empty() => seen.push(Call {
+                    pid,
                     name: name.to_owned(),
                     detail: detail.to_owned(),
-                }
-            })
-            .collect()
+                }),
+                _ => seen.push(Call {
+                    pid: 0,
+                    name: "(not a whole line)".to_owned(),
+                    detail: text.to_owned(),
+                }),
+            }
+        }
+        seen
     }
 
+    /// Forget the record and the commands attached so far.
     fn clear(&self) {
         match std::fs::remove_file(&self.log) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => panic!("locality log: {error}"),
         }
+        self.read.lock().unwrap().clear();
+        self.attached.lock().unwrap().clear();
     }
+}
+
+/// What is wrong with the record of the attached commands, if anything.
+///
+/// Every other assertion on the record is that something is absent, so the
+/// record must be shown to be there and whole. For each attached command the
+/// library wrote a `loaded` line with the command's number when it entered
+/// the process, and an `ended` line when that process exited. An `ended`
+/// line states how many lines its process had written, so a log that holds
+/// fewer of them was cut, whatever was written to it afterwards.
+fn record_faults(attached: &[u32], seen: &[Call]) -> Vec<String> {
+    let mut faults = Vec::new();
+    if attached.is_empty() {
+        faults.push(
+            "no command was observed: the observers were attached to none, so a silent record \
+             shows nothing"
+                .to_owned(),
+        );
+    }
+    for call in seen.iter().filter(|call| call.pid == 0) {
+        faults.push(format!(
+            "a line of the record is not whole: `{}`",
+            call.detail
+        ));
+    }
+    for id in attached {
+        let numbered = format!("{id} ");
+        let Some(loaded) = seen
+            .iter()
+            .position(|call| call.name == "loaded" && call.detail.starts_with(&numbered))
+        else {
+            faults.push(format!(
+                "command {id} was attached and has no `loaded` line: the observers' library was \
+                 not in it, or it never ran, or the record was cut"
+            ));
+            continue;
+        };
+        let pid = seen[loaded].pid;
+        if !seen[loaded..]
+            .iter()
+            .any(|call| call.pid == pid && call.name == "ended")
+        {
+            faults.push(format!(
+                "command {id} (process {pid}) has no `ended` line: it did not exit by returning \
+                 or by `exit`, or the record was cut"
+            ));
+        }
+    }
+    // Every process that wrote its last line, an attached command or
+    // something it started. A child that was forked and never loaded the
+    // library anew has its parent's count and is left out.
+    for (at, ended) in seen.iter().enumerate() {
+        if ended.name != "ended" {
+            continue;
+        }
+        let pid = ended.pid;
+        let Some(loaded) = seen[..at]
+            .iter()
+            .rposition(|call| call.pid == pid && call.name == "loaded")
+        else {
+            continue;
+        };
+        let held = seen[loaded..at]
+            .iter()
+            .filter(|call| call.pid == pid)
+            .count();
+        match ended.detail.parse::<usize>() {
+            // A thread may still write while the process exits.
+            Ok(wrote) if held >= wrote => {}
+            Ok(wrote) => faults.push(format!(
+                "the record was cut: process {pid} wrote {wrote} lines from its `loaded` line \
+                 on, and the record holds {held} of them"
+            )),
+            Err(_) => faults.push(format!(
+                "process {pid} has an `ended` line that states no number of lines: `{}`",
+                ended.detail
+            )),
+        }
+    }
+    faults
+}
+
+/// What the observers need of the directory they are given, checked before
+/// anything is built in it. Each failure names its cause: left alone, the
+/// same conditions fail later with a loader symptom or an `unwrap`.
+fn preconditions(dir: &Path) -> PathBuf {
+    let root = std::fs::canonicalize(dir)
+        .unwrap_or_else(|error| panic!("the observers' directory {}: {error}", dir.display()));
+    let advice = format!(
+        "Run the tests with TMPDIR set to a short path without spaces or colons, on a file \
+         system that allows execution, outside {SYSTEM_TREES:?}."
+    );
+    let Some(text) = root.to_str() else {
+        panic!(
+            "the observers' directory {root:?} is not valid UTF-8: its path goes into the \
+             environment of the observed command. {advice}"
+        );
+    };
+    assert!(
+        !text.contains(|c: char| c.is_whitespace() || c == ':'),
+        "the observers' directory `{text}` has a space or a colon in its path: the loader splits \
+         LD_PRELOAD at both, and the library in it would not be loaded. {advice}"
+    );
+    // The longest path a socket is bound at here.
+    let socket = root.join("agent").join("agent.sock");
+    let length = socket.as_os_str().len();
+    assert!(
+        length < SOCKET_PATH_SIZE,
+        "the observers' directory `{text}` is too long: the agent socket's path would be \
+         {length} bytes, and a Unix socket's path holds {} at most. {advice}",
+        SOCKET_PATH_SIZE - 1
+    );
+    if let Some(tree) = SYSTEM_TREES.iter().find(|tree| root.starts_with(tree)) {
+        panic!(
+            "the observers' directory `{text}` is inside {tree}, which a cancel may open whole: \
+             a stray open beside it would not be told from an allowed one. {advice}"
+        );
+    }
+    let name = std::ffi::CString::new(root.as_os_str().as_bytes()).unwrap();
+    // SAFETY: a NUL-terminated path and a buffer of the type the call fills.
+    let flags = unsafe {
+        let mut stat: libc::statvfs = std::mem::zeroed();
+        let status = libc::statvfs(name.as_ptr(), &raw mut stat);
+        assert_eq!(
+            status,
+            0,
+            "statvfs {text}: {}",
+            std::io::Error::last_os_error()
+        );
+        stat.f_flag
+    };
+    assert!(
+        flags & libc::ST_NOEXEC == 0,
+        "the observers' directory `{text}` is on a file system mounted `noexec`: the library \
+         built in it cannot be loaded into the observed command. {advice}"
+    );
+    let loopback = TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| TcpStream::connect(listener.local_addr()?));
+    if let Err(error) = loopback {
+        panic!(
+            "the observers need a loopback interface that is up: a connection to 127.0.0.1 \
+             failed: {error}"
+        );
+    }
+    root
 }
 
 /// `path` with `.` and `..` taken out by reading it, and no file touched.
@@ -682,8 +1130,9 @@ struct Planted {
 }
 
 impl Planted {
-    fn create(dir: &Path) -> Self {
-        let root = std::fs::canonicalize(dir).unwrap();
+    /// `root` is the observers' directory as [`preconditions`] returned it.
+    fn create(root: &Path) -> Self {
+        let root = root.to_path_buf();
         let home = root.join("home");
         let state = home.join("state");
         let keys = root.join("keys");
@@ -744,7 +1193,12 @@ impl Planted {
         // checked before it is owned.
         let watch = unsafe {
             let fd = libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC);
-            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            assert!(
+                fd >= 0,
+                "the observers need one inotify instance for each test that runs at the same \
+                 time (fs.inotify.max_user_instances): {}",
+                std::io::Error::last_os_error()
+            );
             OwnedFd::from_raw_fd(fd)
         };
         let mut watched = Vec::new();
@@ -758,7 +1212,12 @@ impl Planted {
                     libc::IN_OPEN | libc::IN_ACCESS,
                 )
             };
-            assert!(added >= 0, "{}", std::io::Error::last_os_error());
+            assert!(
+                added >= 0,
+                "the observers need an inotify watch on {} (fs.inotify.max_user_watches): {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            );
             watched.push((added, path.clone()));
         }
         Self {
@@ -955,10 +1414,24 @@ impl Drop for Tripwire {
 #[derive(Default)]
 struct Probe {
     lookup: bool,
+    /// Ask for the name of `127.0.0.1` with `getnameinfo`.
+    reverse: bool,
     connect: Option<SocketAddr>,
     send: Option<SocketAddr>,
     agent: bool,
+    /// Connect to the Unix socket at this path.
+    unix: Option<PathBuf>,
+    /// Send a datagram to the Unix socket at this path.
+    unix_send: Option<PathBuf>,
     open: Vec<PathBuf>,
+    /// Open each path as `/proc/<the probe's pid>/root/<path>`: a name that
+    /// leads nowhere once the probe has exited.
+    open_by_root: Vec<PathBuf>,
+    /// Open this path with `freopen` on a stream of `/dev/null`.
+    reopen: Option<PathBuf>,
+    /// After everything else, open this path, cut the log back to the
+    /// length it had before, and go on to open `/dev/null` a few times.
+    cut: Option<PathBuf>,
 }
 
 /// Where the record stood when a cancel began: what came before is the work
@@ -990,9 +1463,10 @@ impl Observers {
     /// listens there, and `Some(0)` takes a free port. `None` leaves the
     /// endpoint to a model stub that counts for itself.
     pub fn start(dir: &Path, endpoint_port: Option<u16>) -> Self {
+        let root = preconditions(dir);
         let observers = Self {
-            calls: Calls::build(dir),
-            planted: Planted::create(dir),
+            calls: Calls::build(&root),
+            planted: Planted::create(&root),
             tripwire: endpoint_port.map(Tripwire::listen),
             allowed: Vec::new(),
         };
@@ -1022,9 +1496,15 @@ impl Observers {
             send: Some(datagram_target),
             agent: true,
             open: named.to_vec(),
+            ..Probe::default()
         });
         let seen = observers.calls.seen();
         let record = observers.report(&seen, 0, &[]);
+        let faults = record_faults(&observers.calls.attached(), &seen);
+        assert!(
+            faults.is_empty(),
+            "the library did not record the probe from its start to its end: {faults:#?}\n{record}"
+        );
         for expected in [
             format!("getaddrinfo {PROBE_NAME}"),
             format!("connect {target}"),
@@ -1080,15 +1560,39 @@ impl Observers {
         if probe.agent {
             command.env(PROBE_AGENT_ENV, "1");
         }
-        if !probe.open.is_empty() {
-            command.env(PROBE_OPEN_ENV, std::env::join_paths(&probe.open).unwrap());
+        if probe.reverse {
+            command.env(PROBE_REVERSE_ENV, "1");
+        }
+        for (name, path) in [
+            (PROBE_UNIX_ENV, &probe.unix),
+            (PROBE_UNIX_SEND_ENV, &probe.unix_send),
+            (PROBE_REOPEN_ENV, &probe.reopen),
+            (PROBE_CUT_ENV, &probe.cut),
+        ] {
+            if let Some(path) = path {
+                command.env(name, path);
+            }
+        }
+        for (name, paths) in [
+            (PROBE_OPEN_ENV, &probe.open),
+            (PROBE_OPEN_BY_ROOT_ENV, &probe.open_by_root),
+        ] {
+            if !paths.is_empty() {
+                command.env(name, std::env::join_paths(paths).unwrap());
+            }
         }
         let output = command.output().unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // The loader says so on the standard error and goes on without the
+        // library: the probe would then return at once and "pass".
+        assert!(
+            !stderr.contains("cannot be preloaded"),
+            "the loader did not load the observers' library into the probe: {stderr}"
+        );
         assert!(
             output.status.success() && stdout.contains("1 passed"),
-            "the probe did not run: {stdout} {}",
-            String::from_utf8_lossy(&output.stderr)
+            "the probe did not run: {stdout} {stderr}"
         );
     }
 
@@ -1118,10 +1622,52 @@ impl Observers {
     }
 
     /// Observe `command`: its calls are recorded, the planted home is its
-    /// home, and the planted paths are in its environment.
+    /// home, and the planted paths are in its environment. The command is
+    /// counted, and [`Observers::assert_silent_since`] then requires its
+    /// record from the library's start in it to the process's exit.
     pub fn attach(&self, command: &mut Command) {
         self.calls.attach(command);
         self.planted.expose(command);
+    }
+
+    /// How many commands were attached since the observers started. A test
+    /// states the number it means to observe, so that a command that runs
+    /// unobserved is missed.
+    pub fn commands(&self) -> usize {
+        self.calls.attached().len()
+    }
+
+    /// The command attached last has exited, and its own process opened
+    /// `path`. For a file the command cannot do its work without, such as
+    /// the ledger of the mission it cancels: a record that has the open is a
+    /// record of that command at work.
+    pub fn assert_opened(&self, path: &Path) {
+        let seen = self.calls.seen();
+        let record = self.report(&seen, 0, &[]);
+        let id = *self
+            .calls
+            .attached()
+            .last()
+            .expect("no command was attached");
+        let numbered = format!("{id} ");
+        let pid = seen
+            .iter()
+            .find(|call| call.name == "loaded" && call.detail.starts_with(&numbered))
+            .map(|call| call.pid);
+        let wanted = forms(path);
+        let opened = seen.iter().any(|call| {
+            Some(call.pid) == pid
+                && call.is_open()
+                && forms(Path::new(&call.detail))
+                    .iter()
+                    .any(|form| wanted.contains(form))
+        });
+        assert!(
+            opened,
+            "the record of command {id} (process {pid:?}) has no open of {}: the observers' \
+             library was not in it, or the record was cut\n{record}",
+            path.display()
+        );
     }
 
     /// Where the record stands now. Taken when a cancel begins inside a
@@ -1145,17 +1691,36 @@ impl Observers {
         })
     }
 
-    /// The whole record, for a failure message.
+    /// `true` when the command may connect or send to the Unix socket
+    /// `name`: one in the state directory or in a directory the test
+    /// allowed. No system tree holds a socket a cancel needs, and a name
+    /// that is not a path (`@name`) is in no directory.
+    fn permits_socket(&self, name: &str) -> bool {
+        let path = Path::new(name);
+        path.is_absolute()
+            && forms(path).iter().all(|form| {
+                form.starts_with(&self.planted.state)
+                    || self.allowed.iter().any(|allowed| form.starts_with(allowed))
+            })
+    }
+
+    /// The whole record, for a failure message. Each line begins with the
+    /// process that wrote it.
     fn report(&self, seen: &[Call], mark: usize, touched: &[String]) -> String {
         let mut report = format!(
-            "---- the record: {} calls by the observed command ----\n",
-            seen.len()
+            "---- the record: {} lines, {} of them calls, by the observed commands ({}) and what \
+             they started ----\n",
+            seen.len(),
+            seen.iter()
+                .filter(|call| call.name != "loaded" && call.name != "ended")
+                .count(),
+            self.commands()
         );
         for (at, call) in seen.iter().enumerate() {
             if at == mark && mark > 0 {
                 report.push_str("---- the cancel began here ----\n");
             }
-            report.push_str(&format!("{call}\n"));
+            report.push_str(&format!("{} {call}\n", call.pid));
         }
         report.push_str(&format!(
             "---- planted files and directories touched by any process: {touched:?} ----\n\
@@ -1167,9 +1732,13 @@ impl Observers {
     }
 
     /// Since the observers started: no name was looked up, no network
-    /// connection was made and no datagram sent, no path was opened outside
-    /// the directories a cancel needs, nothing planted was touched, and
-    /// nothing connected to the agent socket or to the endpoint.
+    /// connection was made and no datagram sent, no path was opened and no
+    /// Unix socket reached outside the directories a cancel needs, nothing
+    /// planted was touched, and nothing connected to the agent socket or to
+    /// the endpoint. And the record that shows it is there and whole: at
+    /// least one command was attached, and each attached command is in the
+    /// record from the library's start in it to its exit
+    /// ([`record_faults`]).
     pub fn assert_silent(&mut self, what: &str) {
         let start = Mark {
             calls: 0,
@@ -1186,7 +1755,17 @@ impl Observers {
         let seen = self.calls.seen();
         let touched = self.planted.touched();
         let record = self.report(&seen, mark.calls, &touched);
-        let lookups: Vec<_> = seen.iter().filter(|call| call.is_lookup()).collect();
+        assert!(
+            seen.len() >= mark.calls,
+            "{what}: the record is shorter than it was when the cancel began ({} lines then)\n\
+             {record}",
+            mark.calls
+        );
+        let lookups: Vec<_> = seen
+            .iter()
+            .filter(|call| call.is_lookup())
+            .map(ToString::to_string)
+            .collect();
         assert!(
             lookups.is_empty(),
             "{what} looked up a name: {lookups:?}\n{record}"
@@ -1199,7 +1778,7 @@ impl Observers {
         );
         let planted: Vec<_> = seen
             .iter()
-            .filter(|call| call.name == "open" || call.is_unix())
+            .filter(|call| call.is_open() || call.is_unix())
             .filter(|call| self.planted.forbids(Path::new(&call.detail)))
             .map(ToString::to_string)
             .collect();
@@ -1228,17 +1807,37 @@ impl Observers {
         );
         let outside: Vec<_> = later
             .iter()
-            .filter(|call| call.name == "open" && !self.permits(Path::new(&call.detail)))
+            .filter(|call| call.is_open() && !self.permits(Path::new(&call.detail)))
             .map(ToString::to_string)
             .collect();
         assert!(
             outside.is_empty(),
             "{what} opened a path outside the directories a cancel needs: {outside:?}\n{record}"
         );
+        let sockets: Vec<_> = later
+            .iter()
+            .filter(|call| call.is_unix() && !self.permits_socket(&call.detail))
+            .map(ToString::to_string)
+            .collect();
+        assert!(
+            sockets.is_empty(),
+            "{what} reached a Unix socket outside the directories a cancel needs: {sockets:?}\n\
+             {record}"
+        );
         if let Some(tripwire) = &mut self.tripwire {
             let hits = tripwire.finish();
             assert_eq!(hits, 0, "{what} connected to the model endpoint\n{record}");
         }
+        // Everything above is that something is absent from the record. This
+        // is that the record is there.
+        let faults = record_faults(&self.calls.attached(), &seen);
+        assert!(
+            faults.is_empty(),
+            "{what}: the record does not show what the observed commands did: {faults:#?}\n\
+             {record}"
+        );
+        // Shown by `--show-output`, to read what a passing command opened.
+        println!("{what} was silent.\n{record}");
     }
 }
 
@@ -1280,6 +1879,67 @@ fn probe() {
         for path in std::env::split_paths(&paths) {
             // A path that does not exist is still an open that was tried.
             let _ = std::fs::read(path);
+        }
+    }
+    if let Some(paths) = std::env::var_os(PROBE_OPEN_BY_ROOT_ENV) {
+        for path in std::env::split_paths(&paths) {
+            let by_root = format!("/proc/{}/root{}", std::process::id(), path.display());
+            let _ = std::fs::read(by_root);
+        }
+    }
+    if let Some(path) = std::env::var_os(PROBE_REOPEN_ENV) {
+        let path = std::ffi::CString::new(path.as_bytes()).unwrap();
+        // SAFETY: NUL-terminated strings. A `freopen` that fails has closed
+        // the stream it was given, so only the new one is closed here.
+        unsafe {
+            let stream = libc::fopen(c"/dev/null".as_ptr(), c"r".as_ptr());
+            assert!(!stream.is_null());
+            let again = libc::freopen(path.as_ptr(), c"r".as_ptr(), stream);
+            if !again.is_null() {
+                libc::fclose(again);
+            }
+        }
+    }
+    if std::env::var_os(PROBE_REVERSE_ENV).is_some() {
+        let address = libc::sockaddr_in {
+            sin_family: libc::sa_family_t::try_from(libc::AF_INET).unwrap(),
+            sin_port: 0,
+            sin_addr: libc::in_addr {
+                s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
+            },
+            sin_zero: [0; 8],
+        };
+        let mut host: [libc::c_char; 256] = [0; 256];
+        // SAFETY: an address and a buffer, each with its own length.
+        let status = unsafe {
+            libc::getnameinfo(
+                (&raw const address).cast(),
+                libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_in>()).unwrap(),
+                host.as_mut_ptr(),
+                libc::socklen_t::try_from(host.len()).unwrap(),
+                std::ptr::null_mut(),
+                0,
+                libc::NI_NAMEREQD,
+            )
+        };
+        assert_ne!(status, 0, "the name of 127.0.0.1 was looked up");
+    }
+    if let Some(path) = std::env::var_os(PROBE_UNIX_ENV) {
+        drop(UnixStream::connect(path).unwrap());
+    }
+    if let Some(path) = std::env::var_os(PROBE_UNIX_SEND_ENV) {
+        let socket = UnixDatagram::unbound().unwrap();
+        socket.send_to(b"probe", path).unwrap();
+    }
+    if let Some(path) = std::env::var_os(PROBE_CUT_ENV) {
+        let log = std::env::var_os(LOG_ENV).unwrap();
+        let length = std::fs::metadata(&log).unwrap().len();
+        let _ = std::fs::read(path);
+        let log = std::fs::OpenOptions::new().write(true).open(log).unwrap();
+        log.set_len(length).unwrap();
+        // The log grows past where it was cut.
+        for _ in 0..16 {
+            let _ = std::fs::read("/dev/null");
         }
     }
 }
@@ -1465,18 +2125,343 @@ fn opens_in_the_state_directory_and_in_allowed_directories_pass() {
     let handed = tempfile::tempdir().unwrap();
     std::fs::write(handed.path().join("handed"), "").unwrap();
     std::fs::write(observers.state_dir().join("ledger"), "").unwrap();
+    // A link in the state directory that stays in it.
+    std::os::unix::fs::symlink("ledger", observers.state_dir().join("link")).unwrap();
+    let _listener = UnixListener::bind(observers.state_dir().join("sock")).unwrap();
+    let _handed_listener = UnixListener::bind(handed.path().join("sock")).unwrap();
     observers.allow(handed.path());
+    assert_eq!(observers.commands(), 0);
     observers.run_probe(&Probe {
         open: vec![
             observers.state_dir().join("ledger"),
+            observers.state_dir().join("link"),
             observers.state_dir().join("not-there"),
             handed.path().join("handed"),
             PathBuf::from("/proc/self/stat"),
             PathBuf::from("/dev/null"),
         ],
+        unix: Some(observers.state_dir().join("sock")),
+        ..Probe::default()
+    });
+    observers.assert_opened(&observers.state_dir().join("ledger"));
+    observers.run_probe(&Probe {
+        unix: Some(handed.path().join("sock")),
+        ..Probe::default()
+    });
+    assert_eq!(observers.commands(), 2);
+    observers.assert_silent("the probe");
+}
+
+/// A link in the state directory that leads out of it, taken away before
+/// the test looks. The record has where the open led when it was made.
+#[test]
+#[should_panic(expected = "opened a path outside the directories a cancel needs")]
+fn an_open_through_a_link_that_is_gone_is_reported() {
+    let (_dir, mut observers) = started(None);
+    let stray = tempfile::tempdir().unwrap();
+    std::fs::write(stray.path().join("credential"), STAND_IN).unwrap();
+    let link = observers.state_dir().join("link");
+    std::os::unix::fs::symlink(stray.path().join("credential"), &link).unwrap();
+    observers.run_probe(&Probe {
+        open: vec![link.clone()],
+        ..Probe::default()
+    });
+    std::fs::remove_file(&link).unwrap();
+    observers.assert_silent("the probe");
+}
+
+/// The same with the link left in place.
+#[test]
+#[should_panic(expected = "opened a path outside the directories a cancel needs")]
+fn an_open_through_a_link_that_stays_is_reported() {
+    let (_dir, mut observers) = started(None);
+    let stray = tempfile::tempdir().unwrap();
+    std::fs::write(stray.path().join("credential"), STAND_IN).unwrap();
+    let link = observers.state_dir().join("link");
+    std::os::unix::fs::symlink(stray.path().join("credential"), &link).unwrap();
+    observers.run_probe(&Probe {
+        open: vec![link],
         ..Probe::default()
     });
     observers.assert_silent("the probe");
+}
+
+/// `/proc` is an allowed tree, and `/proc/<pid>/root` is the whole file
+/// system. The process is gone when the test looks, so only the path taken
+/// down when the open was made says where it led.
+#[test]
+#[should_panic(expected = "opened a path outside the directories a cancel needs")]
+fn an_open_through_the_root_of_a_process_that_is_gone_is_reported() {
+    let (_dir, mut observers) = started(None);
+    let stray = tempfile::tempdir().unwrap();
+    std::fs::write(stray.path().join("credential"), STAND_IN).unwrap();
+    observers.run_probe(&Probe {
+        open_by_root: vec![stray.path().join("credential")],
+        ..Probe::default()
+    });
+    observers.assert_silent("the probe");
+}
+
+/// A planted file reached that way is in the planted tree all the same.
+#[test]
+#[should_panic(expected = "reached into the planted credential tree")]
+fn a_key_file_open_through_the_root_of_a_process_is_reported() {
+    let (_dir, mut observers) = started(None);
+    let key = observers.planted.model_key.clone();
+    observers.run_probe(&Probe {
+        open_by_root: vec![key],
+        ..Probe::default()
+    });
+    observers.assert_silent("the probe");
+}
+
+/// A stream opened on one file and sent to another with `freopen`.
+#[test]
+#[should_panic(expected = "opened a path outside the directories a cancel needs")]
+fn an_open_with_freopen_is_reported() {
+    let (_dir, mut observers) = started(None);
+    let stray = tempfile::tempdir().unwrap();
+    std::fs::write(stray.path().join("credential"), STAND_IN).unwrap();
+    observers.run_probe(&Probe {
+        reopen: Some(stray.path().join("credential")),
+        ..Probe::default()
+    });
+    observers.assert_silent("the probe");
+}
+
+/// The name of an address is a lookup as much as the address of a name.
+#[test]
+#[should_panic(expected = "looked up a name")]
+fn a_reverse_lookup_is_reported() {
+    let (_dir, mut observers) = started(None);
+    observers.run_probe(&Probe {
+        reverse: true,
+        ..Probe::default()
+    });
+    observers.assert_silent("the probe");
+}
+
+/// A listener that is not the planted agent and not in a directory the
+/// command was handed: an agent reached at another path.
+#[test]
+#[should_panic(expected = "reached a Unix socket outside the directories a cancel needs")]
+fn a_connection_to_a_unix_socket_elsewhere_is_reported() {
+    let (_dir, mut observers) = started(None);
+    let stray = tempfile::tempdir().unwrap();
+    let _listener = UnixListener::bind(stray.path().join("sock")).unwrap();
+    observers.run_probe(&Probe {
+        unix: Some(stray.path().join("sock")),
+        ..Probe::default()
+    });
+    observers.assert_silent("the probe");
+}
+
+#[test]
+#[should_panic(expected = "reached a Unix socket outside the directories a cancel needs")]
+fn a_datagram_to_a_unix_socket_elsewhere_is_reported() {
+    let (_dir, mut observers) = started(None);
+    let stray = tempfile::tempdir().unwrap();
+    let _receiver = UnixDatagram::bind(stray.path().join("sock")).unwrap();
+    observers.run_probe(&Probe {
+        unix_send: Some(stray.path().join("sock")),
+        ..Probe::default()
+    });
+    observers.assert_silent("the probe");
+}
+
+/// Before the cancel began a command may have reached a socket its work
+/// needed. The planted agent is closed at any time
+/// (`the_planted_tree_is_closed_before_the_cancel_as_well`).
+#[test]
+fn a_unix_socket_reached_before_the_cancel_is_not_held_against_it() {
+    let (_dir, mut observers) = started(None);
+    let stray = tempfile::tempdir().unwrap();
+    let _listener = UnixListener::bind(stray.path().join("sock")).unwrap();
+    observers.run_probe(&Probe {
+        unix: Some(stray.path().join("sock")),
+        ..Probe::default()
+    });
+    let mark = observers.mark();
+    observers.assert_silent_since("nothing", &mark);
+}
+
+/// Observers that were attached to nothing have an empty record, and it
+/// shows nothing.
+#[test]
+#[should_panic(expected = "no command was observed")]
+fn observers_attached_to_nothing_are_reported() {
+    let (_dir, mut observers) = started(None);
+    observers.assert_silent("nothing");
+}
+
+/// The command ran, and the library was not in it.
+#[test]
+#[should_panic(expected = "was attached and has no `loaded` line")]
+fn a_command_the_library_is_not_in_is_reported() {
+    let (_dir, mut observers) = started(None);
+    let mut command = Command::new("/bin/true");
+    observers.attach(&mut command);
+    command.env_remove("LD_PRELOAD");
+    assert!(command.status().unwrap().success());
+    observers.assert_silent("the command");
+}
+
+/// One command of two ran without the library: the other's record does not
+/// stand in for it.
+#[test]
+#[should_panic(expected = "command 3 was attached and has no `loaded` line")]
+fn one_unobserved_command_among_observed_ones_is_reported() {
+    let (_dir, mut observers) = started(None);
+    observers.run_probe(&Probe::default());
+    let mut command = Command::new("/bin/true");
+    observers.attach(&mut command);
+    command.env_remove("LD_PRELOAD");
+    assert!(command.status().unwrap().success());
+    assert_eq!(observers.commands(), 2);
+    observers.assert_silent("the commands");
+}
+
+/// A command that was killed wrote no last line: its record may be short.
+#[test]
+#[should_panic(expected = "has no `ended` line")]
+fn a_command_that_did_not_exit_is_reported() {
+    let (_dir, mut observers) = started(None);
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "kill -KILL $$"]);
+    observers.attach(&mut command);
+    assert!(!command.status().unwrap().success());
+    observers.assert_silent("the command");
+}
+
+/// The log emptied behind the command's back, before the test read it.
+#[test]
+#[should_panic(expected = "was attached and has no `loaded` line")]
+fn a_record_that_was_emptied_is_reported() {
+    let (_dir, mut observers) = started(None);
+    observers.run_probe(&Probe::default());
+    std::fs::write(&observers.calls.log, "").unwrap();
+    observers.assert_silent("the probe");
+}
+
+/// The log removed: a missing log is not an empty record.
+#[test]
+#[should_panic(expected = "was attached and has no `loaded` line")]
+fn a_record_that_was_removed_is_reported() {
+    let (_dir, mut observers) = started(None);
+    observers.run_probe(&Probe::default());
+    std::fs::remove_file(&observers.calls.log).unwrap();
+    observers.assert_silent("the probe");
+}
+
+/// The log cut after the test read it, as a mark taken mid-command does.
+#[test]
+#[should_panic(expected = "the record was cut or rewritten after it was read")]
+fn a_record_cut_after_the_mark_is_reported() {
+    let (_dir, mut observers) = started(None);
+    observers.run_probe(&Probe {
+        open: vec![PathBuf::from("/dev/null")],
+        ..Probe::default()
+    });
+    let mark = observers.mark();
+    let log = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&observers.calls.log)
+        .unwrap();
+    log.set_len(log.metadata().unwrap().len() / 2).unwrap();
+    observers.assert_silent_since("the probe", &mark);
+}
+
+/// The command opens a stray file, cuts the log back to where it was and
+/// goes on working, so the log is longer in the end than it ever was. Its
+/// first line is still there. Its last line says how many it had written.
+#[test]
+#[should_panic(expected = "the record was cut: process")]
+fn a_command_that_cuts_its_own_record_is_reported() {
+    let (_dir, mut observers) = started(None);
+    let stray = tempfile::tempdir().unwrap();
+    std::fs::write(stray.path().join("credential"), STAND_IN).unwrap();
+    observers.run_probe(&Probe {
+        cut: Some(stray.path().join("credential")),
+        ..Probe::default()
+    });
+    observers.assert_silent("the probe");
+}
+
+/// Bytes in the log that are no line of the library's.
+#[test]
+#[should_panic(expected = "a line of the record is not whole")]
+fn a_line_that_is_not_whole_is_reported() {
+    let (_dir, mut observers) = started(None);
+    observers.run_probe(&Probe::default());
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&observers.calls.log)
+        .unwrap()
+        .write_all(b"open /half-a-li")
+        .unwrap();
+    observers.assert_silent("the probe");
+}
+
+/// The file a command could not have worked without is required of it.
+#[test]
+#[should_panic(expected = "has no open of")]
+fn a_required_open_that_is_missing_is_reported() {
+    let (_dir, observers) = started(None);
+    std::fs::write(observers.state_dir().join("ledger"), "").unwrap();
+    observers.run_probe(&Probe::default());
+    observers.assert_opened(&observers.state_dir().join("ledger"));
+}
+
+/// The open is required of the command attached last, not of an earlier
+/// one.
+#[test]
+#[should_panic(expected = "has no open of")]
+fn a_required_open_by_an_earlier_command_does_not_count() {
+    let (_dir, observers) = started(None);
+    let ledger = observers.state_dir().join("ledger");
+    std::fs::write(&ledger, "").unwrap();
+    observers.run_probe(&Probe {
+        open: vec![ledger.clone()],
+        ..Probe::default()
+    });
+    observers.assert_opened(&ledger);
+    observers.run_probe(&Probe::default());
+    observers.assert_opened(&ledger);
+}
+
+/// What the observers need of their directory, each named when it is
+/// missing.
+#[test]
+fn a_directory_the_observers_cannot_use_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let refused = |path: &Path, cause: &str| {
+        let caught = std::panic::catch_unwind(|| preconditions(path));
+        let message = caught.expect_err(cause);
+        let message = message.downcast_ref::<String>().expect(cause);
+        assert!(message.contains(cause), "{cause}: {message}");
+    };
+    for (name, cause) in [
+        ("a space", "has a space or a colon"),
+        ("a:colon", "has a space or a colon"),
+        (&*"long".repeat(30), "is too long"),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        refused(&path, cause);
+    }
+    // A name that is not UTF-8, where the file system takes one.
+    let path = dir
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"not-\xff-utf-8"));
+    if std::fs::create_dir(&path).is_ok() {
+        refused(&path, "is not valid UTF-8");
+    }
+    refused(Path::new("/proc/self"), "is inside /proc");
+    refused(&dir.path().join("not-there"), "the observers' directory");
+    assert_eq!(
+        preconditions(dir.path()),
+        std::fs::canonicalize(dir.path()).unwrap()
+    );
 }
 
 /// The connection is made by this process, which the library is not in, so

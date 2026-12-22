@@ -2539,6 +2539,14 @@ fn endpoint_address(endpoint: &str) -> &str {
 /// repository, and `/tmp`, where the host makes the directory of the model
 /// proxy whatever the temporary directory is (`create_proxy_dir` in the
 /// core). The planted tree stays closed.
+///
+/// `/tmp` is allowed whole, and that is wider than the host needs: by
+/// reading, it makes one directory there, `/tmp/sy-<32 hex digits>`. So
+/// these two tests do not notice a stray open of another file under `/tmp`,
+/// nor a connection to a Unix socket there, which is where an agent's socket
+/// usually is. The rule is to be narrowed to what a first run on the
+/// confined host shows the cancel to open. That run prints the record
+/// (`--show-output`).
 fn allow_confined(observers: &mut locality::Observers, product: &ProductMission) {
     for key in CONFINED_ENV {
         observers.allow(Path::new(&require_env(key)));
@@ -2563,9 +2571,16 @@ fn allow_confined(observers: &mut locality::Observers, product: &ProductMission)
 /// connects to the agent socket or to the endpoint. The bridge's own record
 /// agrees: its splice was granted no connection and made none.
 ///
-/// The record is of the host process. The bridge, the supervisor and `git`
-/// start with a cleared environment and are not in it: for them the watch on
-/// the planted files and the two listeners are the observers.
+/// The record is of the host process and of what inherits its environment.
+/// The bridge launcher, `git` and the version checks start with a cleared
+/// environment and are not in it: for them the watch on the planted files
+/// and the two listeners are the observers. A Linux-execution supervisor
+/// would inherit the environment and be in the record. By reading, this
+/// cancel starts none: the plan was never sent, so no tool ran.
+///
+/// The record itself is held to be there: the one observed command is in it
+/// from the library's start to the process's exit, and it has the open of
+/// the mission's ledger.
 #[test]
 fn cli_cancel_with_the_forwarder_gone_is_local() {
     for key in CONFINED_ENV {
@@ -2644,6 +2659,8 @@ fn cli_cancel_with_the_forwarder_gone_is_local() {
     let mut cancel = command("cancel", revision);
     observers.attach(&mut cancel);
     let output = cancel.output().unwrap();
+    assert_eq!(observers.commands(), 1, "the one cancel");
+    observers.assert_opened(&product.db);
 
     let stdout = serde_json::from_slice::<Value>(&output.stdout).unwrap_or(Value::Null);
     assert!(
@@ -2678,6 +2695,11 @@ fn cli_cancel_with_the_forwarder_gone_is_local() {
 /// ([`allow_confined`]) and the system trees. In the whole invocation it
 /// looks up no name and nothing opens a planted credential file or connects
 /// to the agent socket. The model is not asked again.
+///
+/// The host is in the record to its exit as well, and the record still
+/// begins with what it held when the signal was sent. By reading, the model
+/// holds the turn before any tool runs, so no supervisor that would inherit
+/// the environment is started.
 #[test]
 fn cli_ctrl_c_mid_turn_cancels_locally() {
     for key in CONFINED_ENV {
@@ -2759,6 +2781,12 @@ fn cli_ctrl_c_mid_turn_cancels_locally() {
         asked,
         "the model was asked again after Ctrl-C"
     );
+    assert_eq!(
+        observers.commands(),
+        1,
+        "the one command that was cancelled"
+    );
+    observers.assert_opened(&product.db);
     observers.assert_silent_since("the Ctrl-C cancel", &before);
     stub.finish();
 }

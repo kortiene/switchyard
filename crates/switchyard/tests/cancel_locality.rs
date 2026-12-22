@@ -18,9 +18,17 @@
 //! (`cli_cancel_with_the_forwarder_gone_is_local` and
 //! `cli_ctrl_c_mid_turn_cancels_locally`), which runs on x86_64 only.
 //!
+//! Every assertion on the record is that something is absent from it. So
+//! each test also holds the record to be there: it says how many commands it
+//! observed, the observers require each of them in the record from the
+//! library's start in the process to the process's exit, and a command that
+//! reaches the ledger must have the open of that ledger in its record. A
+//! command that ran unobserved, or a record that was cut, fails the test.
+//!
 //! What the observers cannot see is listed in `support/locality.rs`. In
-//! short: the record is of calls made through the C library by the host
-//! process, and the planted tree is watched for every process.
+//! short: the record is of calls made through the C library, by the host
+//! process and by any descendant that inherits its environment, and the
+//! planted tree is watched for every process.
 
 #![cfg(target_os = "linux")]
 
@@ -144,7 +152,9 @@ fn phase(mission: &Mission) -> String {
     status["missions"][0]["phase"].as_str().unwrap().to_owned()
 }
 
-/// `cancel`, then `confirm_cancelled`, both observed.
+/// `cancel`, then `confirm_cancelled`, both observed. Each must have opened
+/// the mission's ledger: a record with that open is a record of the command
+/// at work.
 fn cancel_to_cancelled(mission: &Mission, observers: &Observers) {
     let (code, cancelling, error) = switchyard(
         Some(observers),
@@ -164,6 +174,7 @@ fn cancel_to_cancelled(mission: &Mission, observers: &Observers) {
     assert_eq!(code, 0, "{error}");
     assert_eq!(cancelling["commandState"], "acknowledged", "{cancelling}");
     assert_eq!(cancelling["mission"]["phase"], "cancelling", "{cancelling}");
+    observers.assert_opened(Path::new(&mission.db));
     let revision = cancelling["mission"]["revision"]
         .as_u64()
         .unwrap()
@@ -185,6 +196,7 @@ fn cancel_to_cancelled(mission: &Mission, observers: &Observers) {
     );
     assert_eq!(code, 0, "{error}");
     assert_eq!(cancelled["mission"]["phase"], "cancelled", "{cancelled}");
+    observers.assert_opened(Path::new(&mission.db));
 }
 
 #[test]
@@ -197,6 +209,11 @@ fn a_cancel_reaches_cancelled_with_no_lookup_no_connection_and_no_key_file() {
         cancel_to_cancelled(&mission, &observers);
         assert_eq!(phase(&mission), "cancelled");
     }
+    assert_eq!(
+        observers.commands(),
+        4,
+        "a cancel and its confirmation, for each of the two missions"
+    );
     observers.assert_silent("the cancel");
 }
 
@@ -238,9 +255,15 @@ fn a_cancel_that_names_a_host_is_refused_without_a_lookup() {
         );
     }
     assert_eq!(phase(&mission), "draft");
+    assert_eq!(observers.commands(), 2, "the two refused cancels");
     observers.assert_silent("the refused cancel");
     // The ledger is as it was: the same cancel without the flag is admitted.
     cancel_to_cancelled(&mission, &observers);
+    assert_eq!(
+        observers.commands(),
+        4,
+        "then the cancel and its confirmation"
+    );
     observers.assert_silent("the cancel");
 }
 
@@ -283,5 +306,6 @@ fn a_cancel_that_names_a_loopback_literal_reads_it_without_a_lookup() {
         "{error}"
     );
     assert_eq!(phase(&mission), "draft");
+    assert_eq!(observers.commands(), 1, "the one cancel");
     observers.assert_silent("the cancel that could not open its runtime");
 }
