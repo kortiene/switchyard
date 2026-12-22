@@ -956,8 +956,43 @@ mod tests {
         );
     }
 
+    /// Set in the process that runs
+    /// `confined_pi_model_proxy_reclaims_completed_splices` on its own.
+    const RECLAIM_ALONE: &str = "SWITCHYARD_TEST_RECLAIM_ALONE";
+
+    /// The descriptor count at the end is of the whole process. Other tests
+    /// of this binary open and close descriptors on their own threads, so
+    /// the count is this test's only when no other test runs beside it.
+    /// The test therefore runs once more in a process of its own, and that
+    /// run is the result. The bound on the count is the same as before.
     #[test]
     fn confined_pi_model_proxy_reclaims_completed_splices() {
+        if std::env::var_os(RECLAIM_ALONE).is_none() {
+            let name = format!(
+                "{}::confined_pi_model_proxy_reclaims_completed_splices",
+                module_path!()
+                    .split_once("::")
+                    .expect("a module inside the crate")
+                    .1
+            );
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--test-threads=1", "--nocapture"])
+                .env(RECLAIM_ALONE, "1")
+                .output()
+                .unwrap();
+            let report = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            // `1 passed` shows the name still selects this test. A filter
+            // that matched nothing would also exit with success.
+            assert!(
+                output.status.success() && report.contains("test result: ok. 1 passed"),
+                "the run of {name} on its own failed:\n{report}"
+            );
+            return;
+        }
         let stub = TcpListener::bind("127.0.0.1:0").unwrap();
         stub.set_nonblocking(true).unwrap();
         let port = stub.local_addr().unwrap().port();
