@@ -1219,15 +1219,41 @@ mod os {
         ///
         /// The leaf of a start that was released and never reported entry
         /// can be empty because nothing is in it yet: its supervisor starts
-        /// the launcher only after it reads GO. This is the rule
+        /// the launcher only after it reads GO. The order is the one
         /// `rekill_writer_leaf` has on the mission stop path. What is in the
         /// leaf is killed first, and that is no proof. The stored supervisor
         /// then has to be gone, and the proof is made after that: the
-        /// launcher dies with its supervisor and does not enter the leaf by
-        /// itself (`helper::join`). The supervisor is not signalled. One
-        /// that is still there leaves the leaf unproven, with the reason
-        /// `supervisor_alive`, and the cancel is refused like any cancel
-        /// over an unproven leaf.
+        /// supervisor is what places the launcher in the leaf, and the
+        /// launcher dies with it (`helper::join`), so nothing enters the
+        /// leaf once the supervisor is gone. The supervisor is not
+        /// signalled.
+        ///
+        /// The two proofs here are `prove_effect`, which writes `cgroup.kill`
+        /// only when the leaf reads populated. `rekill_writer_leaf` writes
+        /// it every time. The result is the same: a kill written to a leaf
+        /// that reads empty ends nothing, and nothing enters afterwards.
+        ///
+        /// The wait for the supervisor is up to five seconds, and it is a
+        /// wait this path did not have. A supervisor that is still there
+        /// after it leaves the leaf unproven, with the reason
+        /// `supervisor_alive`, and the host refuses the cancel like any
+        /// cancel over an unproven leaf: no receipt, the cancel row
+        /// `not_applied`, the start row as it was and still blocking. That
+        /// replaces a receipt which said the leaf was empty while a process
+        /// could still start in it.
+        ///
+        /// A confined agent does not receive that refusal. The bridge waits
+        /// five seconds for the answer to one forwarded effect (`deadlineMs`
+        /// in `runtime/pi-source/pins.json`, the timer in `transport.ts`) and
+        /// then exits, and its wait began before this one. So when the
+        /// supervisor outlives the wait, the bridge is gone before the
+        /// refusal is written, the host records the lost bridge as
+        /// `execution_uncertain`, and on a confined ledger the attempt ends
+        /// by cancel and a successor. No test runs this with a bridge. A
+        /// supervisor that ends within the wait lets the cancel complete on
+        /// a true proof. The refusal is final for its effect key: the same
+        /// cancel sent again is answered from the stored row, and only a
+        /// cancel with a new key is proved again.
         ///
         /// The supervisor of a start this host took off its own list ended
         /// when that entry was dropped, so there is no wait for it. A row
@@ -3476,9 +3502,14 @@ mod os {
     /// is empty.
     ///
     /// The cancel is refused like any cancel over an unproven leaf: it
-    /// admitted nothing, and the start is left as it was. A cancel the agent
-    /// sends once the supervisor is gone completes. The start gets no
-    /// receipt from it, since nobody saw how that launch ended.
+    /// admitted nothing, and the start is left as it was. The refusal is
+    /// final for its effect key. A cancel with a new key, sent once the
+    /// supervisor is gone, completes. The start gets no receipt from it,
+    /// since nobody saw how that launch ended.
+    ///
+    /// This calls the host with no bridge. A real bridge gives up on the
+    /// effect before the refusal is written (`prove_cancelled_start`), so
+    /// what a confined agent gets is not what this test shows.
     #[cfg(all(test, feature = "pi-contract"))]
     #[test]
     fn pi_linux_process_cancel_waits_for_the_supervisor_of_a_start_that_never_entered() {
@@ -3511,6 +3542,16 @@ mod os {
 
         supervisor.kill().unwrap();
         supervisor.wait().unwrap();
+        // The same cancel is the same request. Its refusal is returned
+        // again, and the leaf is not proved for it a second time.
+        let (outcome, same) = send_process_cancel(&mut host, &start_id, "cancel");
+        assert_eq!(same, cancel_id);
+        assert!(
+            matches!(outcome, crate::PiEffectOutcome::Rejected),
+            "{outcome:?}"
+        );
+        let started = host.store.linux_effect(&start_id).unwrap().unwrap();
+        assert_eq!(started.state, "prepared");
         let (outcome, _) = send_process_cancel(&mut host, &start_id, "cancel again");
         let crate::PiEffectOutcome::Completed(receipt) = outcome else {
             panic!("{outcome:?}")
