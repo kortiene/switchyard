@@ -476,7 +476,29 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> std::io::Result<Vec<u8
 }
 
 fn sse_reply() -> Vec<u8> {
-    let body = "data: {\"id\":\"stub\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"stub-done\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"stub\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    sse_response(
+        "data: {\"id\":\"stub\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"stub-done\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"stub\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+    )
+}
+
+/// One streamed `write_file` call, as an OpenAI-compatible endpoint sends it.
+fn sse_write_file(path: &str, content: &str) -> Vec<u8> {
+    let chunk = |delta: Value, finish: Value| {
+        let chunk = json!({"id": "stub", "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
+        format!("data: {chunk}\n\n")
+    };
+    let arguments = json!({"path": path, "content": content}).to_string();
+    let call = json!({"role": "assistant", "tool_calls": [{"index": 0, "id": "call_write",
+        "type": "function", "function": {"name": "write_file", "arguments": arguments}}]});
+    sse_response(&format!(
+        "{}{}data: [DONE]\n\n",
+        chunk(call, Value::Null),
+        chunk(json!({}), json!("tool_calls"))
+    ))
+}
+
+fn sse_response(body: &str) -> Vec<u8> {
     let mut bytes = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
@@ -507,11 +529,34 @@ enum BriefReply {
     Hold,
     /// Close the socket without a response, as a failed provider would.
     Close,
+    /// Ask for one `write_file`, and end the turn once the request carries
+    /// that tool's result.
+    WriteFile {
+        path: &'static str,
+        content: &'static str,
+    },
 }
 
-/// Local model stub on a loopback port. A request that carries the work brief
-/// never gets a response: [`BriefReply`] says whether its socket is held open
-/// or closed. Every other request gets one SSE reply.
+/// The JSON body of a request the stub recorded.
+fn request_json(raw: &str) -> Value {
+    let body = raw.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+    serde_json::from_str(body).unwrap_or(Value::Null)
+}
+
+/// The content of every tool result a request carries.
+fn tool_results(raw: &str) -> Vec<Value> {
+    let request = request_json(raw);
+    let messages = request["messages"].as_array().cloned().unwrap_or_default();
+    messages
+        .into_iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| message["content"].clone())
+        .collect()
+}
+
+/// Local model stub on a loopback port. [`BriefReply`] says what becomes of a
+/// request that carries the work brief, which every request of that turn
+/// does. Every other request gets one SSE reply.
 struct ModelStub {
     endpoint: String,
     seen: Arc<Mutex<Vec<String>>>,
@@ -549,6 +594,17 @@ impl ModelStub {
                             // has seen the brief also sees the hold.
                             server_holding.store(true, Ordering::SeqCst);
                         }
+                        let answer = match reply {
+                            _ if !brief => Some(sse_reply()),
+                            BriefReply::WriteFile { path, content } => {
+                                Some(if tool_results(&text).is_empty() {
+                                    sse_write_file(path, content)
+                                } else {
+                                    sse_reply()
+                                })
+                            }
+                            BriefReply::Hold | BriefReply::Close => None,
+                        };
                         server_seen.lock().unwrap().push(text);
                         if hold {
                             // The child half-closes after the request body and
@@ -559,8 +615,8 @@ impl ModelStub {
                             let _ = released.recv_timeout(STUB_HOLD);
                             drop(stream);
                             server_holding.store(false, Ordering::SeqCst);
-                        } else if !brief {
-                            let _ = stream.write_all(&sse_reply());
+                        } else if let Some(answer) = answer {
+                            let _ = stream.write_all(&answer);
                         }
                         // `BriefReply::Close` drops the socket here, unanswered.
                     }
@@ -2602,4 +2658,251 @@ fn cli_terminal_ctrl_c_after_the_writer_ended_keeps_its_own_result() {
         .unwrap();
     assert_eq!(rows, 1, "the writer was started again");
     assert_no_survivors(&started, &[&writer.leaf, &bridge_leaf]);
+}
+
+/// The `rust-verify.v1` definition, as `crates/switchyard/tests/cli.rs` has it.
+const RUST_VERIFY: &str = concat!(
+    r#"{"allowedPaths":["crates/*/tests/**","docs/**"],"argv":["./scripts/rust-verify.sh"],"#,
+    r#""confinement":"linux-bubblewrap-0.9.0","deniedPaths":["crates/switchyard-core/tests/pi_bridge.rs","#,
+    r#""crates/switchyard/tests/linux_execution.rs","crates/switchyard/tests/cli_confined.rs"],"#,
+    r#""executes":true,"frozen":true,"id":"switchyard.verifier.rust-verify.v1","maxAddedLines":400,"#,
+    r#""outputCapBytes":1048576,"timeoutSeconds":1800}"#
+);
+
+/// What the stub model writes: a test the verifier has to run. It is in the
+/// allowed paths and formatted, and it checks the fixture crate.
+const ADDED_TEST_PATH: &str = "crates/demo/tests/added.rs";
+const ADDED_TEST: &str = "#[test]\nfn added_by_the_turn() {\n    assert_eq!(demo::kept(), 1);\n}\n";
+
+/// A Cargo workspace whose `scripts/rust-verify.sh` runs the three commands
+/// this repository's own one starts with. No dependency, so it builds offline.
+fn init_cargo_repo(repo: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    init_repo(repo);
+    let script = "scripts/rust-verify.sh";
+    for (path, body) in [
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/demo\"]\nresolver = \"2\"\n",
+        ),
+        (
+            "rust-toolchain.toml",
+            "[toolchain]\nchannel = \"1.99.1\"\ncomponents = [\"rustfmt\", \"clippy\"]\nprofile = \"minimal\"\n",
+        ),
+        (
+            script,
+            "#!/usr/bin/env bash\nset -euo pipefail\ncd \"$(dirname \"$0\")/..\"\ncargo fmt --all -- --check\ncargo clippy --workspace --all-targets --locked -- -D warnings\ncargo test --workspace --locked\n",
+        ),
+        (
+            "crates/demo/Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "crates/demo/src/lib.rs",
+            "pub fn kept() -> i32 {\n    1\n}\n",
+        ),
+        (
+            "crates/demo/tests/kept.rs",
+            "#[test]\nfn kept() {\n    assert_eq!(demo::kept(), 1);\n}\n",
+        ),
+    ] {
+        let path = repo.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+    std::fs::set_permissions(repo.join(script), std::fs::Permissions::from_mode(0o755)).unwrap();
+    for (program, args) in [
+        ("cargo", &["generate-lockfile", "--offline"][..]),
+        ("git", &["add", "."][..]),
+        ("git", &["commit", "-m", "fixture"][..]),
+    ] {
+        let output = Command::new(program)
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{program} {args:?}: {output:?}");
+    }
+}
+
+/// #220. One confined mission from create to a verifier PASS, each step its
+/// own `switchyard` process, as an operator runs them. A stub on a loopback
+/// port stands in for the model and nothing else is replaced: Pi runs in the
+/// bridge, the write goes through the Rust owner, `request_verification`
+/// settles the bridge under a cgroup proof, and `mission verify` runs the
+/// frozen `rust-verify.v1` in its own sandbox over what the turn wrote.
+#[test]
+fn cli_confined_mission_settles_and_passes_the_real_verifier() {
+    for key in CONFINED_ENV {
+        require_env(key);
+    }
+    let stub = ModelStub::start(BriefReply::WriteFile {
+        path: ADDED_TEST_PATH,
+        content: ADDED_TEST,
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let db = tmp.path().join("mission.sqlite");
+    let root = tmp.path().join("workspaces");
+    std::fs::create_dir(&root).unwrap();
+    init_cargo_repo(&repo);
+    let db_arg = db.to_str().unwrap();
+    let cli = |command: &str, args: &[&str]| -> Value {
+        let mut all = vec!["mission", command, "--runtime", "confined-pi"];
+        all.extend(["--model-endpoint", stub.endpoint.as_str(), "--db", db_arg]);
+        all.extend(args);
+        let (code, reply, error) = run(&all);
+        assert_eq!(code, 0, "{command} {args:?}: {error}");
+        reply
+    };
+    let created = cli(
+        "create",
+        &[
+            "--plan-source",
+            "operator",
+            "--verifier",
+            RUST_VERIFY,
+            "--repo",
+            repo.to_str().unwrap(),
+            "--issue",
+            "220",
+            "--objective",
+            "add one test",
+            "--acceptance",
+            "the verifier passes",
+        ],
+    );
+    let mission = created["mission"]["missionId"].as_str().unwrap();
+    let attempt = created["mission"]["attemptId"].as_str().unwrap();
+    let command = |kind: &str, payload: Value| -> Value {
+        let status = cli("status", &["--mission", mission]);
+        let revision = status["missions"][0]["revision"].as_u64().unwrap();
+        cli(
+            "command",
+            &[
+                "--mission",
+                mission,
+                "--kind",
+                kind,
+                "--expected-revision",
+                &revision.to_string(),
+                "--payload",
+                &payload.to_string(),
+            ],
+        )
+    };
+    let prepared = cli(
+        "workspace",
+        &[
+            "--mission",
+            mission,
+            "--attempt",
+            attempt,
+            "--root",
+            root.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(prepared["workspace"]["state"], "ready", "{prepared}");
+    let workspace = Path::new(prepared["workspace"]["path"].as_str().unwrap());
+    command("start_planning", json!({}));
+    let plan = tmp.path().join("plan.txt");
+    std::fs::write(&plan, "add one test\n").unwrap();
+    let filed = cli(
+        "plan",
+        &[
+            "--mission",
+            mission,
+            "--file",
+            plan.to_str().unwrap(),
+            "--quiescent",
+            "true",
+        ],
+    );
+    assert_eq!(filed["phase"], "awaiting_plan_approval", "{filed}");
+    assert!(stub.requests().is_empty(), "{:?}", stub.requests());
+
+    // The turn. The foreground wait returns when Pi is idle.
+    let approved = command(
+        "approve_plan",
+        json!({"planDigest": filed["mission"]["planDigest"]}),
+    );
+    assert_eq!(approved["composedScenario"], "complete", "{approved}");
+    assert_eq!(approved["mission"]["phase"], "implementing", "{approved}");
+    let effects = approved["mission"]["linuxExecutionEffects"]
+        .as_array()
+        .unwrap();
+    assert_eq!(effects.len(), 1, "{approved}");
+    assert_eq!(effects[0]["method"], "write_file", "{approved}");
+    assert_eq!(effects[0]["state"], "completed", "{approved}");
+    assert_eq!(effects[0]["simulated"], false, "{approved}");
+    assert_eq!(effects[0]["receiptRetained"], true, "{approved}");
+    assert_eq!(
+        std::fs::read_to_string(workspace.join(ADDED_TEST_PATH)).unwrap(),
+        ADDED_TEST
+    );
+    // Two model calls: the one that asked for the write, and the one that
+    // carried its result back.
+    let requests = stub.requests();
+    let results: Vec<usize> = requests.iter().map(|raw| tool_results(raw).len()).collect();
+    assert_eq!(results, [0, 1], "{requests:?}");
+
+    // Settlement. The host proves the bridge stopped and admits the fact.
+    let settled = command("request_verification", json!({"quiescent": true}));
+    assert_eq!(settled["mission"]["phase"], "verifying", "{settled}");
+    assert!(settled["mission"]["attentionReason"].is_null(), "{settled}");
+    assert_eq!(settled["mission"]["executionBlocked"], false, "{settled}");
+    assert_eq!(
+        settled["mission"]["piHost"]["lifecycle"]["termination"]["proven"], true,
+        "{settled}"
+    );
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let facts: Vec<String> = conn
+        .prepare("SELECT origin FROM commands WHERE kind='request_verification'")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(|origin| origin.unwrap())
+        .collect();
+    assert_eq!(facts, ["host_supervisor"], "{settled}");
+    drop(conn);
+
+    // The verifier, over the settled workspace.
+    let verified = cli("verify", &["--mission", mission]);
+    let (evidence, provenance): (String, String) = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT e.body_json, e.provenance_json FROM verifications v
+             JOIN evidence e ON e.id = v.evidence_id
+             WHERE v.mission_id = ?1 AND v.invalidated = 0 ORDER BY v.seq DESC LIMIT 1",
+            [mission],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(verified["outcome"], "pass", "{evidence}");
+    assert_eq!(
+        verified["mission"]["phase"], "awaiting_review",
+        "{verified}"
+    );
+    let evidence: Value = serde_json::from_str(&evidence).unwrap();
+    assert_eq!(evidence["outcome"], "pass", "{evidence}");
+    let provenance: Value = serde_json::from_str(&provenance).unwrap();
+    assert_eq!(
+        provenance["collector"], "switchyard-host-verifier",
+        "{provenance}"
+    );
+    assert_eq!(provenance["bubblewrap"], "0.9.0", "{provenance}");
+    // The model was not asked again, and the source repository is untouched.
+    assert_eq!(stub.requests().len(), 2);
+    assert!(!repo.join(ADDED_TEST_PATH).exists());
+    let source = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(
+        source.status.success() && source.stdout.is_empty(),
+        "{source:?}"
+    );
+    stub.finish();
 }
