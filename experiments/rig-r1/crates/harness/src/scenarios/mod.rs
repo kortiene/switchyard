@@ -6,6 +6,7 @@ mod core;
 mod crash;
 mod extra;
 mod revision;
+mod round3;
 
 use std::path::Path;
 use std::time::Instant;
@@ -108,7 +109,7 @@ pub fn all() -> Vec<Experiment> {
         Experiment {
             id: "e12",
             title: "Incompatible checkpoint version or fingerprint",
-            method: "Leave a mid-run checkpoint, then present fourteen incompatible variants of it (envelope version, schema and shape, an edited envelope field with and without its digest recomputed, fingerprint fields, Rig's own format number, an unknown Rig field, corruption, truncation, absence, another runtime build). Each must be refused with a reason and change nothing.",
+            method: "Leave a mid-run checkpoint, then present fourteen incompatible variants of it (envelope version, schema and shape, an edited envelope field with and without its digest recomputed, fingerprint fields, Rig's own format number, an unknown Rig field, corruption, truncation, absence, another runtime build). Each must be refused with a reason and change nothing. With the right file back the default build stays blocked; only the fault build's test-only forced resume then completes the mission.",
             mandatory: true,
             run: control::e12,
         },
@@ -212,8 +213,8 @@ pub fn all() -> Vec<Experiment> {
         },
         Experiment {
             id: "r27",
-            title: "Revision 2: a lost, altered or removed ledger tail (R-04)",
-            method: "After a write with no receipt: alter one byte of the last ledger record, remove it, cut it in half, remove the head record. Also: a torn append, a kill between a record and its head record, and a well-formed record of an unknown type.",
+            title: "Revision 2: a lost, altered or removed ledger tail, while the head record survives (R-04, N-07)",
+            method: "After a write with no receipt: alter one byte of the last ledger record, remove it, cut it in half, remove the head record. Also: a torn append, a kill between a record and its head record, and a well-formed record of an unknown type. Revision 3 adds: the head record cut short, the head record two records behind, and a last record re-chained to another predecessor with its digest and the head made to agree.",
             mandatory: false,
             run: revision::r27,
         },
@@ -237,6 +238,83 @@ pub fn all() -> Vec<Experiment> {
             method: "A catalog tool with two effect slots. One call: two effects with one tool-task id and two operation ids. Kill the driver between the slots, and the Host inside the second slot; restart.",
             mandatory: false,
             run: revision::r30,
+        },
+        Experiment {
+            id: "r31",
+            title: "Revision 3: a cancel settles when an effect is mapped and not started (N-02)",
+            method: "SIGKILL the Host after it mapped an effect and before it dispatched it. Cancel. One start of the default build must end cancelled with the effect withdrawn and nothing written. Then the same with the Host killed between the record of the stop and the withdrawal.",
+            mandatory: false,
+            run: round3::r31,
+        },
+        Experiment {
+            id: "r32",
+            title: "Revision 3: `rig-host cancel` refuses what no run would record; unknown arguments are refused (N-05, N-12)",
+            method: "Run `rig-host cancel` on a blocked, a completed and a cancelled mission, with a lost ledger tail, and on a mission that looks live and blocks at its next start. Pass each command an argument it does not know.",
+            mandatory: false,
+            run: round3::r32,
+        },
+        Experiment {
+            id: "r33",
+            title: "Revision 3: the next turn is refused until every tool call of the turn before has a receipt (N-03)",
+            method: "A fault-build driver does not ask the Host for an effect and hands the model a result of its own, at turn 1 and at turn 2. The Host must refuse the following model request. A third case measures the limit inside one turn.",
+            mandatory: false,
+            run: round3::r33,
+        },
+        Experiment {
+            id: "r34",
+            title: "Revision 3: a driver report does not complete a blocked mission, nor block a completed one (N-04)",
+            method: "A fault-build driver has a checkpoint record refused, which blocks the mission, and reports completion in the same session; reports completion before the submit is acknowledged; reports a block after the completion.",
+            mandatory: false,
+            run: round3::r34,
+        },
+        Experiment {
+            id: "k35",
+            title: "KNOWN LIMIT, not a guarantee: a ledger that loses its last record together with its head, or is restored from an earlier copy, repeats the write (N-01)",
+            method: "Kill the Host after a write, remove the last ledger record and put the head record back by one; and, separately, put the ledger and driver directories back to an earlier copy after the mission completed. Record what the default build then does. This experiment passes when the write IS repeated: it asserts the measured limit.",
+            mandatory: false,
+            run: round3::k35,
+        },
+        Experiment {
+            id: "r36",
+            title: "Revision 3: a request or a session that does not stand on the recorded checkpoint (N-09)",
+            method: "A fault-build driver sends the real effect request and the real model request with no checkpoint reference and with three wrong ones; opens on a checkpoint it never had recorded; offers a checkpoint record that skips a sequence number.",
+            mandatory: false,
+            run: round3::r36,
+        },
+        Experiment {
+            id: "r37",
+            title: "Revision 3: a turn asked out of order (N-09)",
+            method: "A fault-build driver asks for turn 2 before turn 1, for turn 3 before turn 2, and for turn 2 before the effect of turn 1 has its receipt. Each request is otherwise in order. The honest run then goes on.",
+            mandatory: false,
+            run: round3::r37,
+        },
+        Experiment {
+            id: "r38",
+            title: "Revision 3: two identical calls in one turn, and a yield order that differs from the recorded order (N-09, N-10)",
+            method: "One turn with two calls of the same tool with the same arguments, without and with a driver crash between them. Then SIMULATED: the fault build reverses the list of calls Rig yields.",
+            mandatory: false,
+            run: round3::r38,
+        },
+        Experiment {
+            id: "r39",
+            title: "Revision 3: a failed model attempt is counted (N-09)",
+            method: "A mission whose second turn fails at the provider stub, with a limit of two requests. Compare the Host's count of physical attempts with the provider's own log, before and after a forced resume (fault build).",
+            mandatory: false,
+            run: round3::r39,
+        },
+        Experiment {
+            id: "r40",
+            title: "Revision 3: no effect is admitted or started while the mission is blocked (N-09)",
+            method: "A fault-build driver has a checkpoint record refused, which blocks the mission, and then asks for its effect all the same: once for a new effect, once for an effect a previous generation mapped and did not start.",
+            mandatory: false,
+            run: round3::r40,
+        },
+        Experiment {
+            id: "r41",
+            title: "Revision 3: which build served each generation is on the Host's record (N-06, N-09)",
+            method: "Run the default build, the fault build with nothing armed, both in turn over one attempt, and a default Host with the fault-build driver. Read the driver's diagnostics and the Host's ledger.",
+            mandatory: false,
+            run: round3::r41,
         },
     ]
 }

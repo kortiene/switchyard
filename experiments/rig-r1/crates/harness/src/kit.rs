@@ -333,6 +333,15 @@ pub struct Run {
     pub build: Build,
 }
 
+/// How one `rig-host` command other than `run` ended.
+#[derive(Debug, Clone)]
+pub struct Cli {
+    pub code: i32,
+    /// The last line it printed, as JSON, or null.
+    pub stdout: Value,
+    pub stderr: String,
+}
+
 /// A host process still running.
 pub struct Running {
     child: Child,
@@ -687,6 +696,52 @@ impl Case {
         } else {
             Err(format!("rig-host cancel exited {code}"))
         }
+    }
+
+    /// Run the default build's `rig-host` with these arguments, as an
+    /// operator would type them, and report how it ended.
+    pub fn host_cli(&self, args: &[&str]) -> Result<Cli, String> {
+        let output = Command::new(&self.bins.host)
+            .args(args)
+            .env_remove("RIG_R1_HOST_FAULT")
+            .env_remove("RIG_R1_DRIVER_FAULT")
+            .env_remove("RIG_R1_FAULT_DIR")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| error.to_string())?;
+        let code = output.status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .last()
+            .and_then(|line| serde_json::from_str(line).ok())
+            .unwrap_or(Value::Null);
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let shown: Vec<String> = args
+            .iter()
+            .map(|arg| {
+                if Path::new(arg) == self.state {
+                    "state".to_owned()
+                } else {
+                    (*arg).to_owned()
+                }
+            })
+            .collect();
+        self.note(&format!("$ rig-host {} -> {code}", shown.join(" ")));
+        Ok(Cli {
+            code,
+            stdout,
+            stderr,
+        })
+    }
+
+    /// The state directory as a command-line argument.
+    pub fn state_arg(&self) -> String {
+        self.state.to_string_lossy().into_owned()
+    }
+
+    /// Whether an operator cancel is waiting in the control directory.
+    pub fn cancel_pending(&self) -> bool {
+        self.state.join("control").join("cancel.json").exists()
     }
 
     fn lines(&self, relative: &str) -> Vec<Value> {

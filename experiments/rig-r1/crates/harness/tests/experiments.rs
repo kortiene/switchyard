@@ -174,6 +174,63 @@ fn r30_two_effect_slots_in_one_tool_task() {
     run("r30");
 }
 
+#[test]
+fn r31_a_cancel_settles_with_an_effect_mapped_and_not_started() {
+    run("r31");
+}
+
+#[test]
+fn r32_cancel_refuses_what_no_run_would_record() {
+    run("r32");
+}
+
+#[test]
+fn r33_the_next_turn_waits_for_the_receipts_of_the_turn_before() {
+    run("r33");
+}
+
+#[test]
+fn r34_a_driver_report_does_not_move_a_blocked_or_completed_mission() {
+    run("r34");
+}
+
+/// Passes when the stand-in repeats a write: it records a limit, and is
+/// not a guarantee.
+#[test]
+fn k35_known_limit_a_rolled_back_ledger_repeats_the_write() {
+    run("k35");
+}
+
+#[test]
+fn r36_requests_and_sessions_off_the_recorded_checkpoint() {
+    run("r36");
+}
+
+#[test]
+fn r37_a_turn_asked_out_of_order() {
+    run("r37");
+}
+
+#[test]
+fn r38_two_identical_calls_and_a_differing_yield_order() {
+    run("r38");
+}
+
+#[test]
+fn r39_a_failed_model_attempt_is_counted() {
+    run("r39");
+}
+
+#[test]
+fn r40_no_effect_while_the_mission_is_blocked() {
+    run("r40");
+}
+
+#[test]
+fn r41_the_build_of_each_generation_is_on_record() {
+    run("r41");
+}
+
 // ----- the harness itself --------------------------------------------------
 
 fn passes(report: &mut Report, _: &Bins) -> Result<(), String> {

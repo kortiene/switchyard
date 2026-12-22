@@ -57,7 +57,7 @@ fn operation_by_hand(attempt: &str, session: &str, tool_task: &str, effect_key: 
 
 /// One model turn with several calls of the fixture tool. A `None` call id
 /// is a provider that sent none.
-fn calls(list: &[(Option<&str>, &str)]) -> Value {
+pub(super) fn calls(list: &[(Option<&str>, &str)]) -> Value {
     let calls: Vec<Value> = list
         .iter()
         .map(|(id, line)| json!({ "callId": id, "name": "fixture_append", "arguments": { "line": line } }))
@@ -66,7 +66,7 @@ fn calls(list: &[(Option<&str>, &str)]) -> Value {
 }
 
 /// The lines of the fixture file, as the Host wrote them.
-fn fixture_lines(case: &Case) -> Vec<Value> {
+pub(super) fn fixture_lines(case: &Case) -> Vec<Value> {
     std::fs::read_to_string(case.state.join("fixture/target.log"))
         .unwrap_or_default()
         .lines()
@@ -74,7 +74,7 @@ fn fixture_lines(case: &Case) -> Vec<Value> {
         .collect()
 }
 
-fn pluck(list: &[Value], key: &str) -> Value {
+pub(super) fn pluck(list: &[Value], key: &str) -> Value {
     json!(
         list.iter()
             .map(|item| item[key].clone())
@@ -82,11 +82,11 @@ fn pluck(list: &[Value], key: &str) -> Value {
     )
 }
 
-fn phase(status: &Value) -> Value {
+pub(super) fn phase(status: &Value) -> Value {
     json!([status["phase"], status["phaseReason"]])
 }
 
-fn never_completed(case: &Case) -> bool {
+pub(super) fn never_completed(case: &Case) -> bool {
     case.records("phase")
         .iter()
         .all(|record| record["phase"] != "completed")
@@ -1442,7 +1442,104 @@ pub fn r27(r: &mut Report, bins: &Bins) -> Result<(), String> {
         json!([before, 0]),
     );
 
-    r.limit("The head record makes a lost, altered or removed last record detectable. It is not authenticated: someone who rewrites the last record, its digest and the head record together is not detected. Nor is the loss of more than the tail distinguishable in kind from the loss of one record; both block the mission.");
+    // (h) The head record cut short (the second review's N-07): the file
+    //     is there and is not a head record. In revision 2 the Host failed
+    //     outright here, `status` included.
+    let h = killed_after_write(r, bins, "head-record-cut-short")?;
+    let head =
+        std::fs::read(h.state.join("ledger/head.json")).map_err(|error| error.to_string())?;
+    std::fs::write(h.state.join("ledger/head.json"), &head[..head.len() / 2])
+        .map_err(|error| error.to_string())?;
+    let before = h.status();
+    r.eq(
+        "head-record-cut-short: `status` still answers, and reports what is wrong without changing anything",
+        before.as_ref().map_or(Value::Null, |status| json!([
+            status["ledger"]["tail"],
+            status["ledger"]["tailDetail"]["kind"]
+        ])),
+        json!(["lost", "head_unreadable"]),
+    );
+    expect_lost(r, "head-record-cut-short", &h, "head_unreadable")?;
+    r.eq(
+        "head-record-cut-short: no record was removed from the log",
+        &h.status()?["ledgerInDoubt"]["quarantinedBytes"],
+        0,
+    );
+
+    // (i) The head record names a record two behind the end of the log.
+    let i = killed_after_write(r, bins, "head-record-two-behind")?;
+    let ledger = i.ledger();
+    let older = ledger
+        .len()
+        .checked_sub(3)
+        .and_then(|index| ledger.get(index))
+        .cloned()
+        .unwrap_or(Value::Null);
+    std::fs::write(
+        i.state.join("ledger/head.json"),
+        json!({ "schema": "rig-r1.ledger-head.v1", "seq": older["seq"], "digest": older["digest"] })
+            .to_string(),
+    )
+    .map_err(|error| error.to_string())?;
+    r.eq(
+        "head-record-two-behind: `status` still answers, and reports what is wrong",
+        i.status().as_ref().map_or(Value::Null, |status| {
+            json!([
+                status["ledger"]["tail"],
+                status["ledger"]["tailDetail"]["kind"]
+            ])
+        }),
+        json!(["lost", "head_disagrees"]),
+    );
+    expect_lost(r, "head-record-two-behind", &i, "head_disagrees")?;
+
+    // (j) The last record made to point at another predecessor, with its
+    //     own digest recomputed and the head record naming the result. The
+    //     record verifies by itself and the head agrees; only the chain
+    //     link is wrong.
+    let j = killed_after_write(r, bins, "last-record-chained-to-another-predecessor")?;
+    let bytes = read(&j)?;
+    let start = last_start(&bytes);
+    let line = String::from_utf8_lossy(&bytes[start..bytes.len() - 1]).into_owned();
+    let record: Value = serde_json::from_str(&line).map_err(|error| error.to_string())?;
+    let (prev, old_digest) = (
+        record["prev"].as_str().unwrap_or_default().to_owned(),
+        record["digest"].as_str().unwrap_or_default().to_owned(),
+    );
+    let elsewhere = format!("sha256:{}", "1".repeat(64));
+    let core = line
+        .strip_suffix(&format!(",\"digest\":\"{old_digest}\"}}"))
+        .unwrap_or_default()
+        .replacen(
+            &format!("\"prev\":\"{prev}\""),
+            &format!("\"prev\":\"{elsewhere}\""),
+            1,
+        );
+    let digest = bytes_hash(format!("{core}}}").as_bytes());
+    r.check(
+        "last-record-rechained: the record was rewritten with another predecessor and a digest that matches it",
+        !prev.is_empty() && core.contains(&elsewhere) && digest != old_digest,
+        json!([prev, digest]),
+    );
+    let mut rewritten = bytes[..start].to_vec();
+    rewritten.extend_from_slice(format!("{core},\"digest\":\"{digest}\"}}\n").as_bytes());
+    write(&j, &rewritten)?;
+    std::fs::write(
+        j.state.join("ledger/head.json"),
+        json!({ "schema": "rig-r1.ledger-head.v1", "seq": record["seq"], "digest": digest })
+            .to_string(),
+    )
+    .map_err(|error| error.to_string())?;
+    expect_lost(r, "last-record-rechained", &j, "altered")?;
+    r.check(
+        "last-record-rechained: the Host says the record does not chain to its predecessor",
+        j.status()?["ledgerInDoubt"]["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("does not chain to its predecessor")),
+        &j.status()?["ledgerInDoubt"]["detail"],
+    );
+
+    r.limit("The head record makes a lost, altered or removed last record detectable WHILE THE HEAD RECORD SURVIVES and still names it. A loss of the last record together with the head update that named it, or a restore of the whole ledger to an earlier copy, reads as a clean ledger: it is not detected and the write is repeated (measured in experiment k35). The check is not authenticated either: someone who rewrites the last record, its digest and the head record together, keeping the chain, is not detected. Nor is the loss of more than the tail distinguishable in kind from the loss of one record; both block the mission.");
     r.limit("After a lost tail the mission stays blocked for good in this stand-in: it has no operator command that settles an uncertain effect. The fault-build resume switch does not clear it.");
     r.limit("This is detection on a stand-in ledger, not a second ledger implementation. The real ledger's integrity and recovery rules are Switchyard's own and are not exercised.");
     Ok(())

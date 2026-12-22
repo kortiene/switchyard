@@ -934,16 +934,38 @@ pub fn e12(r: &mut Report, bins: &Bins) -> Result<(), String> {
     let run = restored.run("", "")?;
     check_exit(r, "restored: refused first", &run, 13, "open blocked");
     std::fs::write(restored.checkpoint_path(), original).map_err(|error| error.to_string())?;
+    // The default build has no way back: the refusal blocked the mission,
+    // and putting the right file back does not release it.
+    let run = restored.run("", "")?;
+    check_exit(
+        r,
+        "restored: with the original file back, the default build stays blocked",
+        &run,
+        10,
+        "needs attention",
+    );
+    r.eq(
+        "restored: the mission is still blocked for the reason of the refusal, and nothing was written",
+        json!([
+            restored.status()?["phase"],
+            restored.status()?["phaseReason"],
+            restored.writes()?
+        ]),
+        json!(["needs_attention", "incompatible_checkpoint", 0]),
+    );
+    // Fault build only: `host.resume_when_blocked` stands in for an
+    // operator's decision to resume. No default build has it.
     let run = restored.run("host.resume_when_blocked", "")?;
     check_exit(
         r,
-        "restored: with the original file back and an operator resume",
+        "restored: with the original file back and the fault build's test-only forced resume",
         &run,
         0,
         "completed",
     );
     check_writes(r, "restored", &restored, 1)?;
 
+    r.limit("A refusal blocks the mission for good in the default build: with the right checkpoint back in place the mission stays blocked (measured above). The run that then completes uses `host.resume_when_blocked`, a switch that exists only in the fault build and stands in for an operator command the stand-in does not have. It shows the refusal damaged nothing; it does not show a resume path.");
     r.limit("The envelope's digest and the Host's record of the checkpoint digest detect a change to the file. Neither is authenticated: someone who can rewrite both the driver's storage and the Host's ledger directory can replace both consistently.");
     r.limit("No real second Rig version was built. `format 8` and an unknown key are planted in the stored bytes; Rig 0.47.2's own deserializer does the refusing.");
     r.limit("Rig checks only its format number. Two Rig versions that share format 7 but differ in meaning would not be told apart by Rig; the driver's fingerprint (exact crate versions) is what refuses them.");
