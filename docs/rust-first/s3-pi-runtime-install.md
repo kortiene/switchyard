@@ -29,9 +29,12 @@ scenario. It waits until the run completes or fails, a frozen budget runs out,
 the operator stops it, or a poll of the runtime or the ledger fails. It reports
 `composedScenario`: `complete`, `failed`, `needs_attention`, `cancelled`,
 `rejected` when Pi refused the approval, or `pending` when the host stopped
-waiting without seeing the run end. That field is not an error: the approval is
-already committed. `cancelled` means the cancel was confirmed. A stop whose cancel is not confirmed, or one that arrives before
-the approval is admitted, is an error with no `composedScenario`.
+waiting without seeing the run end. That field is not an error: the approval
+was admitted and is in the ledger before the wait begins, whatever the field
+says. `rejected` means that Pi then refused it, so no run started. `cancelled`
+means the cancel was confirmed. A stop whose cancel is not confirmed, or one
+that arrives before the approval is admitted, is an error with no
+`composedScenario`.
 
 `authorize_bounded_repair` and `request_changes` wait as well, and can also
 report `rejected` when Pi refused the repair, or `repair_after_settle` when it
