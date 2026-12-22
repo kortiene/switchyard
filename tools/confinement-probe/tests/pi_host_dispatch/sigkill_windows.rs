@@ -108,6 +108,14 @@ fn effect_leaves(world: &World) -> Vec<PathBuf> {
 ///   stored;
 /// - a process that enters a stored leaf after the first look, leaves it
 ///   before the second and writes nothing;
+/// - a launch that began after the proof and ended before the first look
+///   here. It leaves the one write in the marker, perhaps a heartbeat, no
+///   process and nothing that changes. That is what a launch before the
+///   proof leaves, and it is admitted as one run. The proof the reconcile
+///   stores can be that early (see `released_start_is_unsettled_turn`), so
+///   of the launches after an early proof the watch sees only one that is
+///   still in a leaf or still writing when it looks. The assertion this
+///   helper replaced admitted that outcome as well;
 /// - a write later than the watch. Both callers read the marker again later.
 fn marker_after_proof(workspace: &Path, leaves: &[PathBuf], label: &str) -> Option<String> {
     let read = || {
@@ -368,6 +376,12 @@ fn assert_unsettled_and_blocked(crash: &Crash, host: &Host, entered: bool, label
         effect["startedGeneration"], crash.dead_generation,
         "{label}: {effect}"
     );
+    // The reconcile's proof. A reconcile that waits for the dead host's
+    // supervisor stores an unproven `supervisor_alive` when that supervisor
+    // outlives the wait, and this line then fails. That row is not admitted
+    // here: a supervisor still there that long after its host was killed is
+    // to be looked at, and a defect that kept it alive, or that took a dead
+    // one for alive, would leave the same row.
     assert_eq!(effect["quiescence"], "populated 0", "{label}: {effect}");
 
     // Nothing was sent. Pi holds the one submission the dead generation
@@ -400,17 +414,21 @@ fn released_start_is_unsettled_turn(stage: &str, entered: bool) {
     let proof = &recovered["piHost"]["lifecycle"]["recovered"];
     assert_eq!(proof["proven"], true, "{stage}: {proof}");
     assert_eq!(proof["generation"], crash.dead_generation, "{stage}");
-    // The proof stored by now is the reconcile's, not a cancel's. The
-    // reconcile kills and proves the leaf as it finds it and does not wait
-    // for the dead host's supervisor, so it can store `populated 0` while
-    // that supervisor is still about to start the workload. #256 and #257
-    // describe that gap for two other callers. The watch is made here all
-    // the same. It is what tells an empty marker left by a start that was
-    // cut before the proof from one read while a start is under way after
-    // it, and only the first is admitted. So a failure of the watch here,
-    // "a process is in a proved leaf" or "something ran after the proof",
-    // is that gap in the product and not a defect of this test. GO was
-    // never written at `released`.
+    // The proof stored by now is the reconcile's, not a cancel's. Whether
+    // the reconcile waits for the dead host's supervisor before it stores
+    // that proof is not fixed by this test. Where it does not wait, it
+    // kills and proves the leaf as it finds it, and can store `populated 0`
+    // while that supervisor is still about to start the workload; #256 and
+    // #257 describe that gap for two other callers. Where it waits, it
+    // stores `populated 0` only once that supervisor is gone, and an
+    // unproven `supervisor_alive` while it is there, which the assertion
+    // on the stored proof in `assert_unsettled_and_blocked` does not admit.
+    // The watch is made here in both cases. It is what tells an empty
+    // marker left by a start that was cut before the proof from one read
+    // while a start is under way after it, and only the first is admitted.
+    // So a failure of the watch here, "a process is in a proved leaf" or
+    // "something ran after the proof", is an early proof in the product
+    // and not a defect of this test. GO was never written at `released`.
     let settled_marker = marker_after_proof(
         &world.workspace,
         &effect_leaves(world),
