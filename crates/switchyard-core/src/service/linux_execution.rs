@@ -3260,6 +3260,109 @@ mod os {
         assert!(host.cancel_blocked(&mission).unwrap());
     }
 
+    /// The next owner of a ledger whose host died with one verifier row that
+    /// was released and had not reported entry. `supervisor` is what the
+    /// release stored, a pid and its start time, or nothing for a row
+    /// migrated from a ledger older than v8.
+    #[cfg(all(test, feature = "pi-contract"))]
+    fn reopened_over_a_released_verifier(
+        dir: &Path,
+        supervisor: Option<(u32, String)>,
+    ) -> (Host, String, String, CgroupIdentity) {
+        let (host, mission, id, leaf) = reopened_over_a_writer(dir, "released start");
+        let (pid, start) = supervisor.unzip();
+        rusqlite::Connection::open(dir.join("mission.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE linux_execution_effects
+                 SET request_json=json_set(request_json, '$.kind', 'verifier'),
+                     launcher_pid=?1, launcher_start=?2",
+                rusqlite::params![pid, start],
+            )
+            .unwrap();
+        (host, mission, id, leaf)
+    }
+
+    /// #256. The leaf of a verifier that was released and never reported
+    /// entry is empty also while its supervisor has still to read GO and
+    /// start it. The reconcile used to record such a row as `not_applied` on
+    /// that empty leaf. It now waits for the supervisor, as the stop path
+    /// does for a writer: while the supervisor is there the row is
+    /// quarantined with an unproven leaf, and once it is gone the row
+    /// settles.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_reconcile_waits_for_the_supervisor_of_a_verifier_that_never_entered() {
+        let dir = tempfile::tempdir().unwrap();
+        // Stands in for a supervisor that has not come to its GO.
+        let mut supervisor = Command::new("sleep").arg("60").spawn().unwrap();
+        let named = (supervisor.id(), start_time(supervisor.id()).unwrap());
+        let (mut host, mission, id, _) = reopened_over_a_released_verifier(dir.path(), Some(named));
+
+        host.reconcile_execution(&mission).unwrap();
+        let effect = host.store.linux_effect(&id).unwrap().unwrap();
+        let proof: Value =
+            serde_json::from_str(effect.quiescence_json.as_deref().unwrap()).unwrap();
+        assert_eq!(effect.state, "uncertain", "{proof}");
+        assert!(effect.receipt_json.is_none());
+        assert_eq!(proof["proven"], false, "{proof}");
+        assert_eq!(proof["reason"], "supervisor_alive", "{proof}");
+        assert!(host.store.ops_blocked(&mission).unwrap());
+        // As for any verifier leaf that is not proved empty, the mission
+        // needs attention and stays blocked.
+        let snapshot = host.snapshot(&mission).unwrap();
+        assert_eq!(snapshot.phase, Phase::NeedsAttention);
+        assert_eq!(
+            snapshot.attention_reason.as_deref(),
+            Some("execution_uncertain")
+        );
+        assert!(snapshot.execution_blocked);
+
+        // It ends while the next reconcile waits for it, and that one settles.
+        let end = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            supervisor.kill().unwrap();
+            supervisor.wait().unwrap();
+        });
+        host.reconcile_execution(&mission).unwrap();
+        end.join().unwrap();
+        let effect = host.store.linux_effect(&id).unwrap().unwrap();
+        assert_eq!(effect.state, "not_applied");
+        assert!(effect.receipt_json.is_none());
+        let proof: Value =
+            serde_json::from_str(effect.quiescence_json.as_deref().unwrap()).unwrap();
+        assert_eq!(proof["proven"], true, "{proof}");
+    }
+
+    /// The same row whose supervisor is gone settles on the first reconcile,
+    /// as it did. So does a row migrated from a ledger older than v8, which
+    /// names no supervisor: there is nothing to wait for.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_reconcile_settles_a_released_verifier_with_no_supervisor_left() {
+        for case in ["its supervisor has ended", "it names no supervisor"] {
+            let dir = tempfile::tempdir().unwrap();
+            let named = (case == "its supervisor has ended").then(|| {
+                let mut ended = Command::new("sleep").arg("60").spawn().unwrap();
+                let named = (ended.id(), start_time(ended.id()).unwrap());
+                ended.kill().unwrap();
+                ended.wait().unwrap();
+                named
+            });
+            let (mut host, mission, id, _) = reopened_over_a_released_verifier(dir.path(), named);
+
+            let started = std::time::Instant::now();
+            host.reconcile_execution(&mission).unwrap();
+            assert!(started.elapsed() < Duration::from_secs(4), "{case}");
+            let effect = host.store.linux_effect(&id).unwrap().unwrap();
+            assert_eq!(effect.state, "not_applied", "{case}");
+            assert!(effect.receipt_json.is_none(), "{case}");
+            let proof: Value =
+                serde_json::from_str(effect.quiescence_json.as_deref().unwrap()).unwrap();
+            assert_eq!(proof["proven"], true, "{case}: {proof}");
+        }
+    }
+
     /// A process an agent cancels keeps its own end when it had one (#246).
     /// `finished` had exited and nothing had polled it. `unannounced` had
     /// written its result and not said so. `ended late` writes its result
@@ -4290,7 +4393,6 @@ with open(result, "w") as file:
 
     /// Wait until the process `pid` that started at `start` has ended. A zombie
     /// has. A process that cannot be read is not known to have ended.
-    #[cfg(feature = "pi-contract")]
     fn supervisor_gone(pid: u32, start: &str, wait: Duration) -> bool {
         let deadline = std::time::Instant::now() + wait;
         loop {
@@ -4337,6 +4439,41 @@ with open(result, "w") as file:
         Ok(())
     }
 
+    /// Kill and prove the leaf of a verifier row.
+    ///
+    /// The leaf of a verifier that was released and never reported entry can
+    /// be empty because nothing is in it yet: its supervisor starts the
+    /// launcher only after it reads GO. This is the rule `rekill_writer_leaf`
+    /// has for a writer. What is in the leaf is killed first, and that is no
+    /// proof. The stored supervisor then has to be gone, and the proof is
+    /// made after that: the launcher dies with its supervisor and does not
+    /// enter the leaf by itself (`helper::join`). The supervisor is not
+    /// signalled. One that is still there leaves the leaf unproven, with the
+    /// reason `supervisor_alive`. A row migrated from a ledger older than v8
+    /// names no supervisor, and its empty leaf is the proof, as before.
+    fn prove_verifier_leaf(
+        host: &Host,
+        effect: &crate::persistence::linux_execution::LinuxEffectRecord,
+    ) -> Result<serde_json::Value> {
+        let proof = host.prove_effect(effect)?;
+        if effect.released_at.is_some()
+            && effect.entered_at.is_none()
+            && let (Some(pid), Some(start)) = (effect.launcher_pid, &effect.launcher_start)
+        {
+            if !supervisor_gone(pid, start, Duration::from_secs(5)) {
+                return Ok(quiescence_document(
+                    false,
+                    "supervisor_alive",
+                    None,
+                    "",
+                    None,
+                ));
+            }
+            return host.prove_effect(effect);
+        }
+        Ok(proof)
+    }
+
     fn reconcile_verifier_effect(
         host: &mut Host,
         id: &str,
@@ -4346,8 +4483,9 @@ with open(result, "w") as file:
         // An abandoned in-flight run is marked uncertain on the first empty
         // proof so the next `mission verify` stays `execution_blocked`.
         // `mission recover` settles it once that proof is empty. A run that
-        // never entered is `not_applied` on the first empty proof.
-        let proof = match host.prove_effect(effect) {
+        // never entered is `not_applied` on the first empty proof, and
+        // `prove_verifier_leaf` says when the leaf of such a run is proved.
+        let proof = match prove_verifier_leaf(host, effect) {
             Ok(proof) => proof,
             Err(_) => {
                 if effect.state != "uncertain" {
