@@ -10,6 +10,11 @@ version.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Compiles the fault points in. Off by default: a default build reads no
+# fault variable and cannot be armed. The experiments enable it explicitly.
+fault-injection = []
+
 [dependencies]
 rustix.workspace = true
 serde.workspace = true

@@ -1,10 +1,13 @@
 //! Durable identities.
 //!
-//! Every identity is derived from durable inputs only. None includes the
-//! supervisor generation, a wire id, a process id, a timestamp or a retry
-//! ordinal: those change at recovery, and using them would defeat
-//! deduplication (`docs/rust-first/runtime-protocol.md`, "Stable execution
-//! identity under tool replay").
+//! Every identity here is derived from inputs the Host can check against its
+//! own ledger: the attempt, the session, the submission's request id, a
+//! model turn, a slot in that turn's recorded response, an effect key. None
+//! includes the supervisor generation, a wire id, a process id, a timestamp,
+//! a retry ordinal, or any value the agent library mints in memory (Rig's
+//! call ids among them): those change at recovery, and using them would
+//! defeat deduplication (`docs/rust-first/runtime-protocol.md`, "Stable
+//! execution identity under tool replay").
 
 use serde_json::{Value, json};
 
@@ -41,27 +44,25 @@ pub fn operation_id(
     )
 }
 
-/// The tool-task identity the Rig driver assigns to one pending call of one
-/// model turn. Rig 0.47.2 has no durable task id of its own, so the owner is
-/// the persisted run position: the submission that started the run, the
-/// one-based model turn, the call's slot in that turn's batch, and the
-/// provider's call id as accepted into the checkpoint.
-pub fn tool_task_id(
-    session_id: &str,
-    request_id: &str,
-    turn: u64,
-    slot: u64,
-    call_id: &str,
-) -> String {
+/// The tool-task identity of one tool call of one model turn: the session,
+/// the submission that started the run, the one-based model turn, and the
+/// call's slot among the tool calls of that turn's response, in response
+/// order.
+///
+/// Nothing else goes in. In particular the provider's call id does not: a
+/// provider may repeat one or send none, and Rig 0.47.2 then replaces it
+/// with a random id that exists only in its run state. The Host derives
+/// this identity itself and checks the position against the model response
+/// it recorded for that turn.
+pub fn tool_task_id(session_id: &str, request_id: &str, turn: u64, slot: u64) -> String {
     derive(
-        "tt-v1",
+        "tt-v2",
         json!([
-            "rig-r1.tool-task.v1",
+            "rig-r1.tool-task.v2",
             session_id,
             request_id,
             turn.to_string(),
-            slot.to_string(),
-            call_id
+            slot.to_string()
         ]),
     )
 }
@@ -88,10 +89,10 @@ mod tests {
 
     #[test]
     fn identities_are_stable_and_separate_their_components() {
-        let a = operation_id("a-1", "s-1", "tt-v1:x", "fixture.append:v1");
+        let a = operation_id("a-1", "s-1", "tt-v2:x", "fixture.append:v1");
         assert_eq!(
             a,
-            operation_id("a-1", "s-1", "tt-v1:x", "fixture.append:v1")
+            operation_id("a-1", "s-1", "tt-v2:x", "fixture.append:v1")
         );
         assert!(a.starts_with("op-v1:") && a.len() == 6 + 64);
         // A delimiter inside a component cannot collide with a neighbour.
@@ -100,14 +101,32 @@ mod tests {
             operation_id("a,b", "c", "t", "k")
         );
         assert_ne!(
-            tool_task_id("s", "r", 1, 0, "call-1"),
-            tool_task_id("s", "r", 1, 1, "call-1"),
-            "two calls of one turn that share a provider call id stay distinct"
+            operation_id("a", "s-1", "t", "k"),
+            operation_id("a", "s-2", "t", "k"),
+            "the session is part of the effect identity"
         );
         assert_ne!(
-            tool_task_id("s", "r", 1, 0, "call-1"),
-            tool_task_id("s", "r", 2, 0, "call-1"),
-            "a call id that repeats in a later turn stays distinct"
+            operation_id("a", "s", "t", "first"),
+            operation_id("a", "s", "t", "second"),
+            "two effects of one tool task stay distinct"
+        );
+        assert_ne!(
+            tool_task_id("s", "r", 1, 0),
+            tool_task_id("s", "r", 1, 1),
+            "two calls of one turn stay distinct by slot alone"
+        );
+        assert_ne!(
+            tool_task_id("s", "r", 1, 0),
+            tool_task_id("s", "r", 2, 0),
+            "the same slot of a later turn stays distinct"
+        );
+        // Computed here from the documented text, not by `derive`.
+        let by_hand =
+            crate::canon::sha256_hex(br#"["rig-r1.tool-task.v2","s-1","a-1:c-submit-1","1","0"]"#);
+        assert_eq!(
+            tool_task_id("s-1", "a-1:c-submit-1", 1, 0),
+            format!("tt-v2:{by_hand}"),
+            "the identity is the hash of the documented array and nothing else"
         );
         assert_ne!(
             model_request_id("a", "s", "r", 1),

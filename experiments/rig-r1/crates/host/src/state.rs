@@ -40,6 +40,8 @@ pub struct ModelAttempt {
 #[serde(rename_all = "camelCase")]
 pub struct ModelRequest {
     pub model_request_id: String,
+    /// The submission the run was started for.
+    pub request_id: String,
     pub turn: u64,
     pub route: String,
     pub payload_hash: String,
@@ -53,10 +55,15 @@ pub struct ModelRequest {
 pub struct Effect {
     pub operation_id: String,
     pub tool_task_id: String,
+    /// The position the Host verified against its recorded model response.
+    pub turn: u64,
+    pub slot: u64,
     pub effect_key: String,
     pub method: String,
     pub payload_hash: String,
     pub payload: Value,
+    /// The one line this effect appends.
+    pub line: String,
     /// `mapped` (identity and payload durable, provably not started),
     /// `applying` (the executor was told to start; outcome not recorded),
     /// `completed`, `not_applied` or `uncertain`.
@@ -78,12 +85,35 @@ pub struct Abort {
     pub detail: Value,
 }
 
+/// The driver checkpoint the Host last recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Anchor {
+    pub seq: u64,
+    /// `sha256:<hex>` of the whole checkpoint file.
+    pub digest: String,
+    pub generation: u64,
+}
+
 /// Everything the Host knows, derived from the ledger alone.
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct State {
     pub frozen: Value,
     pub frozen_digest: String,
+    /// A random value made at `init`. A checkpoint that carries another one
+    /// belongs to another state directory.
+    pub state_id: String,
+    /// The newest checkpoint the Host recorded, if any.
+    pub anchor: Option<Anchor>,
+    pub checkpoint_refusals: Vec<Value>,
+    pub completion_refusals: Vec<Value>,
+    /// Repairs of the ledger's own tail (`ledger_torn_tail`).
+    pub ledger_events: Vec<Value>,
+    /// The newest `ledger_tail_lost` record, or null. Never cleared: once
+    /// records the Host acted on are gone, the ledger cannot vouch for what
+    /// happened.
+    pub ledger_in_doubt: Value,
     pub phase: String,
     pub phase_reason: String,
     pub generation: u64,
@@ -106,14 +136,29 @@ fn text(body: &Value, key: &str) -> String {
 }
 
 impl State {
-    /// Fold one record.
-    pub fn apply(&mut self, seq: u64, kind: &str, body: &Value) {
+    /// Fold one record. A record type this Host does not know is an error:
+    /// a ledger that holds one was written by something else, or damaged,
+    /// and is not acted on.
+    pub fn apply(&mut self, seq: u64, kind: &str, body: &Value) -> Result<(), String> {
         match kind {
+            "ledger_created" => {}
+            "ledger_torn_tail" => self.ledger_events.push(body.clone()),
+            "ledger_tail_lost" => self.ledger_in_doubt = body.clone(),
             "mission_created" => {
                 self.frozen = body["frozen"].clone();
                 self.frozen_digest = text(body, "frozenDigest");
+                self.state_id = text(body, "stateId");
                 self.phase = "created".to_owned();
             }
+            "checkpoint_anchor" => {
+                self.anchor = Some(Anchor {
+                    seq: body["seq"].as_u64().unwrap_or_default(),
+                    digest: text(body, "digest"),
+                    generation: self.generation,
+                });
+            }
+            "checkpoint_refused" => self.checkpoint_refusals.push(body.clone()),
+            "completion_refused" => self.completion_refusals.push(body.clone()),
             "generation_started" => {
                 self.generation = body["generation"].as_u64().unwrap_or_default();
             }
@@ -160,6 +205,7 @@ impl State {
                     Some(request) => request.attempts.push(attempt),
                     None => self.model.push(ModelRequest {
                         model_request_id: id,
+                        request_id: text(body, "requestId"),
                         turn: body["turn"].as_u64().unwrap_or_default(),
                         route: text(body, "route"),
                         payload_hash: text(body, "payloadHash"),
@@ -202,10 +248,13 @@ impl State {
             "effect_mapped" => self.effects.push(Effect {
                 operation_id: text(body, "operationId"),
                 tool_task_id: text(body, "toolTaskId"),
+                turn: body["turn"].as_u64().unwrap_or_default(),
+                slot: body["slot"].as_u64().unwrap_or_default(),
                 effect_key: text(body, "effectKey"),
                 method: text(body, "method"),
                 payload_hash: text(body, "payloadHash"),
                 payload: body["payload"].clone(),
+                line: text(body, "line"),
                 state: "mapped".to_owned(),
                 receipt: Value::Null,
                 receipt_digest: String::new(),
@@ -258,8 +307,19 @@ impl State {
                 }
             }
             "quiescence_proven" => self.quiescence = body.clone(),
-            _ => {}
+            other => return Err(format!("unknown record type `{other}`")),
         }
+        Ok(())
+    }
+
+    /// The newest `ledger_tail_lost` record, or null.
+    pub fn last_tail_loss(&self) -> &Value {
+        &self.ledger_in_doubt
+    }
+
+    /// Whether records the Host acted on were lost from the ledger.
+    pub fn in_doubt(&self) -> bool {
+        !self.ledger_in_doubt.is_null()
     }
 
     pub fn effect(&self, operation_id: &str) -> Option<&Effect> {
@@ -320,6 +380,15 @@ impl State {
             "generation": self.generation,
             "sessionInitialized": self.session_initialized,
             "frozenDigest": self.frozen_digest,
+            "stateId": self.state_id,
+            "checkpoint": {
+                "anchor": self.anchor,
+                "refused": self.checkpoint_refusals.len(),
+                "refusals": self.checkpoint_refusals,
+            },
+            "completionRefusals": self.completion_refusals,
+            "ledgerInDoubt": self.ledger_in_doubt,
+            "ledgerEvents": self.ledger_events,
             "runtimeFingerprint": self.runtime_fingerprint,
             "openBlocks": self.open_blocks,
             "commands": self.commands.iter().map(|c| json!({
@@ -337,7 +406,8 @@ impl State {
                 "denied": self.model_denials.len(),
                 "denials": self.model_denials,
                 "requests": self.model.iter().map(|r| json!({
-                    "modelRequestId": r.model_request_id, "turn": r.turn, "route": r.route,
+                    "modelRequestId": r.model_request_id, "requestId": r.request_id,
+                    "turn": r.turn, "route": r.route,
                     "payloadHash": r.payload_hash, "replays": r.replays,
                     "attempts": r.attempts.iter().map(|a| json!({
                         "attempt": a.attempt, "state": a.state, "generation": a.generation,
@@ -358,6 +428,7 @@ impl State {
                 "denials": self.effect_denials,
                 "list": self.effects.iter().map(|e| json!({
                     "operationId": e.operation_id, "toolTaskId": e.tool_task_id,
+                    "turn": e.turn, "slot": e.slot,
                     "effectKey": e.effect_key, "method": e.method,
                     "payloadHash": e.payload_hash, "state": e.state, "reason": e.reason,
                     "receiptDigest": e.receipt_digest, "receipt": e.receipt,

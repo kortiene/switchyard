@@ -6,13 +6,14 @@
 //!
 //! Writes `DIR/results.json`, and per experiment `DIR/<id>/report.json`,
 //! `DIR/<id>/experiment.log` and the state directories of its cases. Exits 0
-//! only if every experiment that ran passed.
+//! only if every experiment that ran passed, 1 if one did not (a scenario
+//! that panics or cannot be set up is one that did not), 2 on a usage error
+//! and 3 only if `results.json` itself cannot be written.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use rig_r1_harness::scenarios::{all, execute};
-use serde_json::{Value, json};
+use rig_r1_harness::scenarios::{all, run_all};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -47,64 +48,19 @@ fn main() -> ExitCode {
         eprintln!("rig-experiments: {}: {error}", out.display());
         return ExitCode::from(2);
     }
-    let started = std::time::Instant::now();
-    let mut reports: Vec<Value> = Vec::new();
-    let mut counts = std::collections::BTreeMap::<&'static str, u64>::new();
-    for experiment in all() {
-        if only
-            .as_ref()
-            .is_some_and(|only| !only.iter().any(|id| id == experiment.id))
-        {
-            continue;
+    let chosen: Vec<_> = all()
+        .into_iter()
+        .filter(|experiment| {
+            only.as_ref()
+                .is_none_or(|only| only.iter().any(|id| id == experiment.id))
+        })
+        .collect();
+    match run_all(&chosen, &out) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(1),
+        Err(error) => {
+            eprintln!("rig-experiments: cannot write results.json: {error}");
+            ExitCode::from(3)
         }
-        let report = match execute(&experiment, &out) {
-            Ok(report) => report,
-            Err(error) => {
-                eprintln!("rig-experiments: {}: {error}", experiment.id);
-                return ExitCode::from(3);
-            }
-        };
-        println!(
-            "{} {:<10} {:>7.2}s  {:>3} checks  {}",
-            report.id,
-            report.status(),
-            report.seconds,
-            report.checks.len(),
-            report.title
-        );
-        for failure in report.failures() {
-            println!("    FAILED CHECK: {failure}");
-        }
-        *counts.entry(report.status()).or_default() += 1;
-        let mut value = report.to_json();
-        value["mandatory"] = json!(experiment.mandatory);
-        reports.push(value);
-    }
-    let all_passed = counts.iter().all(|(status, _)| *status == "PASS");
-    let results = json!({
-        "schema": "rig-r1.results.v1",
-        "issue": 261,
-        "rig": { "rigAgent": "0.47.2", "rigCore": "0.47.2" },
-        "unixTime": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
-        "seconds": (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
-        "summary": counts,
-        "allPassed": all_passed,
-        "experiments": reports,
-    });
-    let text = serde_json::to_string_pretty(&results).unwrap_or_default();
-    if let Err(error) = std::fs::write(out.join("results.json"), text) {
-        eprintln!("rig-experiments: cannot write results.json: {error}");
-        return ExitCode::from(3);
-    }
-    println!(
-        "summary: {} in {:.2}s -> {}",
-        json!(counts),
-        started.elapsed().as_secs_f64(),
-        out.join("results.json").display()
-    );
-    if all_passed {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
     }
 }

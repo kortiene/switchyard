@@ -8,21 +8,49 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use rig_r1_common::canon::bytes_hash;
+use rig_r1_common::canon::{bytes_hash, payload_hash};
 use serde_json::{Map, Value, json};
 
-/// The three binaries an experiment runs.
+/// The binaries an experiment runs: the default build, and the build with
+/// the Cargo feature `fault-injection`, which alone can be armed.
 #[derive(Debug, Clone)]
 pub struct Bins {
     pub host: PathBuf,
     pub driver: PathBuf,
     pub verify: PathBuf,
+    pub fault_host: PathBuf,
+    pub fault_driver: PathBuf,
 }
+
+/// Which set of binaries a run uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Build {
+    /// What `cargo build` makes: no fault point can be armed.
+    Default,
+    /// Built with `fault-injection`: fault points and the driver's local
+    /// transport exist and are armed by environment.
+    Faults,
+}
+
+impl Build {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Default => "default build",
+            Self::Faults => "fault build",
+        }
+    }
+}
+
+/// The features that make the fault build.
+pub const FAULT_FEATURES: &str = "rig-r1-host/fault-injection,rig-r1-driver/fault-injection";
 
 /// Find the binaries next to the running executable, building them first.
 ///
 /// The harness never tests a stale binary: unless `RIG_R1_SKIP_BUILD=1`, it
-/// runs `cargo build --locked --bins` once (a no-op when up to date).
+/// runs `cargo build --locked` once for each set (a no-op when up to date).
+/// Both sets go under the target directory this executable was built in,
+/// whatever `CARGO_TARGET_DIR` says: the default build beside it, the fault
+/// build under `<target>/faults`.
 pub fn bins() -> Result<Bins, String> {
     static BUILT: std::sync::OnceLock<Result<Bins, String>> = std::sync::OnceLock::new();
     BUILT
@@ -35,30 +63,68 @@ pub fn bins() -> Result<Bins, String> {
             if dir.file_name().is_some_and(|name| name == "deps") {
                 dir.pop();
             }
-            let release = dir.file_name().is_some_and(|name| name == "release");
+            let profile = dir
+                .file_name()
+                .ok_or("the executable is in no profile directory")?
+                .to_owned();
+            let target = dir
+                .parent()
+                .ok_or("the profile directory has no parent")?
+                .to_owned();
+            let fault_target = target.join("faults");
+            let fault_dir = fault_target.join(&profile);
             if std::env::var_os("RIG_R1_SKIP_BUILD").is_none() {
                 let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-                let mut cargo =
-                    Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
-                cargo
-                    .current_dir(&workspace)
-                    .args(["build", "--locked", "--bins", "--quiet"]);
-                if release {
-                    cargo.arg("--release");
-                }
-                let status = cargo
-                    .status()
-                    .map_err(|error| format!("cannot run cargo: {error}"))?;
-                if !status.success() {
-                    return Err(format!("`cargo build --locked --bins` failed: {status}"));
-                }
+                let cargo = |arguments: &[&str], target: &Path| -> Result<(), String> {
+                    let mut cargo =
+                        Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+                    cargo
+                        .current_dir(&workspace)
+                        .args(["build", "--locked", "--quiet"])
+                        .args(arguments)
+                        .arg("--target-dir")
+                        .arg(target);
+                    if profile == "release" {
+                        cargo.arg("--release");
+                    }
+                    let status = cargo
+                        .status()
+                        .map_err(|error| format!("cannot run cargo: {error}"))?;
+                    if status.success() {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "`cargo build --locked {arguments:?}` failed: {status}"
+                        ))
+                    }
+                };
+                cargo(&["--bins"], &target)?;
+                cargo(
+                    &[
+                        "-p",
+                        "rig-r1-host",
+                        "-p",
+                        "rig-r1-driver",
+                        "--features",
+                        FAULT_FEATURES,
+                    ],
+                    &fault_target,
+                )?;
             }
             let bins = Bins {
                 host: dir.join("rig-host"),
                 driver: dir.join("rig-driver"),
                 verify: dir.join("fixture-verify"),
+                fault_host: fault_dir.join("rig-host"),
+                fault_driver: fault_dir.join("rig-driver"),
             };
-            for path in [&bins.host, &bins.driver, &bins.verify] {
+            for path in [
+                &bins.host,
+                &bins.driver,
+                &bins.verify,
+                &bins.fault_host,
+                &bins.fault_driver,
+            ] {
                 if !path.is_file() {
                     return Err(format!("{} is not built", path.display()));
                 }
@@ -263,6 +329,8 @@ pub struct Run {
     /// Driver processes of this state directory that were still alive two
     /// seconds after the host was gone and had to be killed by the harness.
     pub orphans_killed: u64,
+    /// The set of binaries the run used.
+    pub build: Build,
 }
 
 /// A host process still running.
@@ -271,6 +339,14 @@ pub struct Running {
     started: Instant,
     stdout: PathBuf,
     command: String,
+    build: Build,
+}
+
+impl Running {
+    /// The process id of the host.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
 }
 
 /// One state directory and everything run over it.
@@ -330,24 +406,71 @@ impl Case {
         Ok(())
     }
 
-    /// Start one host run with the named fault points armed.
+    /// Start one host run. A run that arms no fault point uses the default
+    /// build, which has none; a run that arms one uses the fault build.
     pub fn spawn(&self, host_fault: &str, driver_fault: &str) -> Result<Running, String> {
+        let build = if host_fault.is_empty() && driver_fault.is_empty() {
+            Build::Default
+        } else {
+            Build::Faults
+        };
+        self.spawn_with(build, host_fault, driver_fault, None, &[])
+    }
+
+    /// Start one host run of a chosen build. The fault variables are set
+    /// whenever they are not empty, whatever the build: that is how an
+    /// experiment shows the default build ignores them. `driver` replaces
+    /// the driver program; `env` adds variables to the Host's environment.
+    pub fn spawn_with(
+        &self,
+        build: Build,
+        host_fault: &str,
+        driver_fault: &str,
+        driver: Option<&Path>,
+        env: &[(&str, &str)],
+    ) -> Result<Running, String> {
         let n = self.runs.get() + 1;
         self.runs.set(n);
         let stdout = self.root.join(format!("run-{n}.stdout"));
         let stderr = self.root.join(format!("run-{n}.stderr"));
-        let command = format!(
-            "RIG_R1_HOST_FAULT='{host_fault}' RIG_R1_DRIVER_FAULT='{driver_fault}' RIG_R1_FAULT_DIR=faults rig-host run --state state"
-        );
+        let (host, own_driver) = match build {
+            Build::Default => (&self.bins.host, &self.bins.driver),
+            Build::Faults => (&self.bins.fault_host, &self.bins.fault_driver),
+        };
+        let armed = build == Build::Faults || !host_fault.is_empty() || !driver_fault.is_empty();
+        let extra: String = env
+            .iter()
+            .map(|(name, value)| format!("{name}='{value}' "))
+            .collect();
+        let command = if armed {
+            format!(
+                "{extra}RIG_R1_HOST_FAULT='{host_fault}' RIG_R1_DRIVER_FAULT='{driver_fault}' RIG_R1_FAULT_DIR=faults rig-host run --state state [{}]",
+                build.name()
+            )
+        } else {
+            format!("{extra}rig-host run --state state [{}]", build.name())
+        };
         self.note(&format!("$ {command}   (run {n})"));
-        let child = Command::new(&self.bins.host)
+        let mut process = Command::new(host);
+        process
             .args(["run", "--state"])
             .arg(&self.state)
             .arg("--driver")
-            .arg(&self.bins.driver)
-            .env("RIG_R1_HOST_FAULT", host_fault)
-            .env("RIG_R1_DRIVER_FAULT", driver_fault)
-            .env("RIG_R1_FAULT_DIR", &self.faults)
+            .arg(driver.unwrap_or(own_driver))
+            // Whatever armed the harness's own caller does not arm a run.
+            .env_remove("RIG_R1_HOST_FAULT")
+            .env_remove("RIG_R1_DRIVER_FAULT")
+            .env_remove("RIG_R1_FAULT_DIR");
+        if armed {
+            process
+                .env("RIG_R1_HOST_FAULT", host_fault)
+                .env("RIG_R1_DRIVER_FAULT", driver_fault)
+                .env("RIG_R1_FAULT_DIR", &self.faults);
+        }
+        for (name, value) in env {
+            process.env(name, value);
+        }
+        let child = process
             .stdin(Stdio::null())
             .stdout(std::fs::File::create(&stdout).map_err(|error| error.to_string())?)
             .stderr(std::fs::File::create(&stderr).map_err(|error| error.to_string())?)
@@ -358,6 +481,7 @@ impl Case {
             started: Instant::now(),
             stdout,
             command,
+            build,
         })
     }
 
@@ -406,6 +530,7 @@ impl Case {
             summary,
             seconds,
             orphans_killed,
+            build: running.build,
         })
     }
 
@@ -518,10 +643,15 @@ impl Case {
         let file = self.state.join("provider").join("requests.log");
         let (_, value) = self.tool(
             &self.bins.verify,
-            &[&file.to_string_lossy(), "--key", "modelRequestId"],
+            &[
+                &file.to_string_lossy(),
+                "--key",
+                "modelRequestId",
+                "--allow-duplicates",
+            ],
         )?;
         self.note(&format!(
-            "$ fixture-verify state/provider/requests.log --key modelRequestId -> physicalRequests {} byKey {}",
+            "$ fixture-verify state/provider/requests.log --key modelRequestId --allow-duplicates -> physicalRequests {} byKey {}",
             value["physicalWrites"], value["writesByKey"]
         ));
         Ok(value)
@@ -589,8 +719,25 @@ impl Case {
             .and_then(|record| record["seq"].as_u64())
     }
 
+    /// The sequence and digest of the last ledger record, as the record
+    /// itself states them.
     pub fn ledger_head(&self) -> Value {
-        self.ledger().last().map_or(Value::Null, |record| json!({ "seq": record["seq"], "digest": bytes_hash(record.to_string().as_bytes()) }))
+        self.ledger().last().map_or(
+            Value::Null,
+            |record| json!({ "seq": record["seq"], "digest": record["digest"] }),
+        )
+    }
+
+    pub fn ledger_path(&self) -> PathBuf {
+        self.state.join("ledger").join("ledger.jsonl")
+    }
+
+    /// The separately written head record of the ledger.
+    pub fn ledger_head_record(&self) -> Value {
+        std::fs::read(self.state.join("ledger").join("head.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or(Value::Null)
     }
 
     pub fn driver_diag(&self, kind: &str) -> Vec<Value> {
@@ -657,8 +804,10 @@ impl Case {
     }
 
     /// Replace the checkpoint with `header` and `run_line`, as a tamperer
-    /// with file access would. `fix_digest` recomputes the envelope's digest
-    /// of the run line so the tampering is not caught as corruption.
+    /// with file access would. The envelope's own digest is recomputed, so
+    /// the change is not caught as a damaged envelope and reaches the check
+    /// the experiment is about. `fix_digest` also recomputes the envelope's
+    /// digest of the run line.
     pub fn write_checkpoint(
         &self,
         mut header: Value,
@@ -669,8 +818,45 @@ impl Case {
             header["runBytes"] = json!(run_line.len());
             header["runDigest"] = json!(bytes_hash(run_line.as_bytes()));
         }
+        if let Some(map) = header.as_object_mut() {
+            map.remove("envelopeDigest");
+        }
+        let digest = payload_hash(&header).map_err(|error| error.to_string())?;
+        header["envelopeDigest"] = json!(digest);
+        self.write_checkpoint_raw(&header, run_line)
+    }
+
+    /// Replace the checkpoint with exactly these two lines, recomputing
+    /// nothing.
+    pub fn write_checkpoint_raw(&self, header: &Value, run_line: &str) -> Result<(), String> {
         let text = format!("{header}\n{run_line}\n");
         std::fs::write(self.checkpoint_path(), text).map_err(|error| error.to_string())
+    }
+
+    /// The checkpoint the Host last recorded, from its ledger: `{seq,
+    /// digest}`, or null.
+    pub fn anchor(&self) -> Value {
+        self.records("checkpoint_anchor").last().map_or(
+            Value::Null,
+            |anchor| json!({ "seq": anchor["seq"], "digest": anchor["digest"] }),
+        )
+    }
+
+    /// The state id the Host gave this state directory at `init`.
+    pub fn state_id(&self) -> Value {
+        self.records("mission_created")
+            .first()
+            .map_or(Value::Null, |created| created["stateId"].clone())
+    }
+
+    /// The parameters a Host would open this case's session with.
+    pub fn open_params(&self) -> Value {
+        let (frozen, digest) = self.frozen();
+        let anchor = self.anchor();
+        json!({
+            "requireExisting": !anchor.is_null(), "frozen": frozen, "frozenDigest": digest,
+            "stateId": self.state_id(), "anchor": anchor,
+        })
     }
 
     pub fn marker(&self, name: &str) -> bool {
@@ -696,13 +882,23 @@ impl Case {
         Ok(case)
     }
 
-    /// Start the driver alone, with the harness in the Host's seat.
+    /// Start the driver alone, with the harness in the Host's seat. The
+    /// harness then answers the driver's `checkpoint.record` requests the
+    /// way `acknowledge` says and keeps them for the experiment to read.
     pub fn direct_driver(&self, driver_fault: &str) -> Result<DirectDriver, String> {
-        let mut child = Command::new(&self.bins.driver)
+        let mut process = if driver_fault.is_empty() {
+            Command::new(&self.bins.driver)
+        } else {
+            let mut process = Command::new(&self.bins.fault_driver);
+            process
+                .env("RIG_R1_DRIVER_FAULT", driver_fault)
+                .env("RIG_R1_FAULT_DIR", &self.faults);
+            process
+        };
+        let mut child = process
             .arg("--state")
             .arg(self.state.join("driver"))
-            .env("RIG_R1_DRIVER_FAULT", driver_fault)
-            .env("RIG_R1_FAULT_DIR", &self.faults)
+            .env_remove("RIG_R1_HOST_FAULT")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -717,6 +913,8 @@ impl Case {
             next: 0,
             log: self.log.clone(),
             name: self.name.clone(),
+            recorded: Vec::new(),
+            refuse_checkpoints: None,
         })
     }
 
@@ -757,6 +955,10 @@ pub struct DirectDriver {
     next: u64,
     log: PathBuf,
     name: String,
+    /// The parameters of every `checkpoint.record` the driver sent.
+    pub recorded: Vec<Value>,
+    /// If set, `checkpoint.record` is refused with this category.
+    pub refuse_checkpoints: Option<String>,
 }
 
 impl DirectDriver {
@@ -791,6 +993,28 @@ impl DirectDriver {
             let Ok(response) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
+            if response["kind"] == "request" && response["method"] == "checkpoint.record" {
+                // The harness is in the Host's seat: it answers the save.
+                self.recorded.push(response["params"].clone());
+                let mut answer = json!({
+                    "protocol": 0, "kind": "response", "id": response["id"],
+                    "binding": response["binding"],
+                });
+                match &self.refuse_checkpoints {
+                    Some(category) => {
+                        answer["error"] = json!({
+                            "category": category, "admission": "rejected",
+                            "detail": "refused by the harness in the Host's seat",
+                        });
+                    }
+                    None => answer["result"] = json!({ "recorded": true }),
+                }
+                let stdin = self.stdin.as_mut().ok_or("the driver's stdin is closed")?;
+                writeln!(stdin, "{answer}")
+                    .and_then(|()| stdin.flush())
+                    .map_err(|error| error.to_string())?;
+                continue;
+            }
             if response["kind"] == "response" && response["id"] == id.as_str() {
                 let outcome = if response["error"].is_null() {
                     "ok".to_owned()

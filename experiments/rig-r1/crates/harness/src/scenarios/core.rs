@@ -3,7 +3,7 @@
 
 use serde_json::Value;
 
-use super::{check_exit, check_writes, effects, one_write, provider_counts, two_writes};
+use super::{check_exit, check_writes, effect, effects, one_write, provider_counts, two_writes};
 use crate::kit::{Bins, Case, Report};
 
 pub fn e01(r: &mut Report, bins: &Bins) -> Result<(), String> {
@@ -262,7 +262,7 @@ pub fn e03(r: &mut Report, bins: &Bins) -> Result<(), String> {
     );
     r.eq(
         "a: the original receipt still names the one line there",
-        &effects(&status)[0]["receipt"]["result"]["lineDigest"],
+        &effect(&status, 0)["receipt"]["result"]["lineDigest"],
         &fixture["lineDigests"][0],
     );
     r.eq(
@@ -367,12 +367,12 @@ pub fn e04(r: &mut Report, bins: &Bins) -> Result<(), String> {
     let status = a.status()?;
     r.eq(
         "a: the effect was requested under the identity persisted before the crash",
-        &effects(&status)[0]["toolTaskId"],
+        &effect(&status, 0)["toolTaskId"],
         &task["toolTaskId"],
     );
     r.eq(
         "a: the effect was mapped in generation 2",
-        &effects(&status)[0]["mappedGeneration"],
+        &effect(&status, 0)["mappedGeneration"],
         2,
     );
     check_writes(r, "a after restart", &a, 1)?;
@@ -400,7 +400,7 @@ pub fn e04(r: &mut Report, bins: &Bins) -> Result<(), String> {
     let status = b.status()?;
     r.eq(
         "b: the ledger holds the mapping",
-        &effects(&status)[0]["state"],
+        &effect(&status, 0)["state"],
         "mapped",
     );
     r.eq(
@@ -408,7 +408,7 @@ pub fn e04(r: &mut Report, bins: &Bins) -> Result<(), String> {
         b.records("effect_applying").len(),
         0usize,
     );
-    let operation = effects(&status)[0]["operationId"].clone();
+    let operation = effect(&status, 0)["operationId"].clone();
     check_writes(r, "b after the crash", &b, 0)?;
     let run = b.run("", "")?;
     check_exit(r, "b run 2", &run, 0, "completed");
@@ -420,7 +420,7 @@ pub fn e04(r: &mut Report, bins: &Bins) -> Result<(), String> {
     );
     r.eq(
         "b: still one effect, the same operation id",
-        &effects(&status)[0]["operationId"],
+        &effect(&status, 0)["operationId"],
         &operation,
     );
     r.eq("b: ledger effects", &status["effects"]["total"], 1);
@@ -432,12 +432,12 @@ pub fn e04(r: &mut Report, bins: &Bins) -> Result<(), String> {
     );
     r.eq(
         "b: mapped in generation 1",
-        &effects(&status)[0]["mappedGeneration"],
+        &effect(&status, 0)["mappedGeneration"],
         1,
     );
     r.eq(
         "b: applied in generation 2",
-        &effects(&status)[0]["receipt"]["appliedGeneration"],
+        &effect(&status, 0)["receipt"]["appliedGeneration"],
         2,
     );
     let fixture = check_writes(r, "b after restart", &b, 1)?;

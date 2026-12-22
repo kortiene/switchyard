@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::core::count_requests;
-use super::{call, check_exit, check_writes, effects, mission, one_write, provider_counts, text};
+use super::{call, check_exit, check_writes, effect, mission, one_write, provider_counts, text};
 use crate::kit::{Bins, Case, Report, wait_until};
 
 const HOLD_BEFORE: &str = "host.effect.hold_before_apply";
@@ -41,7 +41,7 @@ pub fn e10(r: &mut Report, bins: &Bins) -> Result<(), String> {
     );
     r.eq(
         "a: the ledger says applying",
-        &effects(&a.status()?)[0]["state"],
+        &effect(&a.status()?, 0)["state"],
         "applying",
     );
     check_writes(r, "a before the cancel", &a, 0)?;
@@ -52,10 +52,10 @@ pub fn e10(r: &mut Report, bins: &Bins) -> Result<(), String> {
     r.eq("a: mission phase", &status["phase"], "cancelled");
     r.eq(
         "a: the effect settled as not_applied, with a reason",
-        &effects(&status)[0]["state"],
+        &effect(&status, 0)["state"],
         "not_applied",
     );
-    r.observe("a_effect_reason", &effects(&status)[0]["reason"]);
+    r.observe("a_effect_reason", &effect(&status, 0)["reason"]);
     let (ordered, detail) = in_order(
         &a,
         &[
@@ -187,7 +187,7 @@ pub fn e10(r: &mut Report, bins: &Bins) -> Result<(), String> {
     );
     r.eq(
         "b: at that moment the effect is still applying",
-        &effects(&b.status()?)[0]["state"],
+        &effect(&b.status()?, 0)["state"],
         "applying",
     );
     r.eq(
@@ -207,7 +207,7 @@ pub fn e10(r: &mut Report, bins: &Bins) -> Result<(), String> {
     let status = b.status()?;
     r.eq(
         "b: the effect that had written settled as completed, with its receipt",
-        &effects(&status)[0]["state"],
+        &effect(&status, 0)["state"],
         "completed",
     );
     let (ordered, detail) = in_order(
@@ -224,7 +224,7 @@ pub fn e10(r: &mut Report, bins: &Bins) -> Result<(), String> {
     let fixture = check_writes(r, "b after the cancel was confirmed", &b, 1)?;
     r.eq(
         "b: the receipt names the line physically there",
-        &effects(&status)[0]["receipt"]["result"]["lineDigest"],
+        &effect(&status, 0)["receipt"]["result"]["lineDigest"],
         &fixture["lineDigests"][0],
     );
     r.eq(
@@ -334,7 +334,7 @@ pub fn e10(r: &mut Report, bins: &Bins) -> Result<(), String> {
     );
     r.eq(
         "d: the held effect was withdrawn by the Host's executor",
-        &effects(&status)[0]["state"],
+        &effect(&status, 0)["state"],
         "not_applied",
     );
     check_writes(r, "d", &d, 0)?;
@@ -365,7 +365,7 @@ pub fn e10(r: &mut Report, bins: &Bins) -> Result<(), String> {
     );
     r.eq(
         "e: because the Host's own effect is still open",
-        &effects(&status)[0]["state"],
+        &effect(&status, 0)["state"],
         "applying",
     );
     r.eq(
@@ -598,11 +598,15 @@ pub fn e11(r: &mut Report, bins: &Bins) -> Result<(), String> {
         0usize,
     );
     let run = f.run("", &local)?;
-    check_exit(r, "f run 2", &run, 0, "completed");
+    // Revision 2. In revision 1 this run completed: the Host executed the
+    // effect of a model response it had never seen. The Host now checks
+    // every effect request against its own record of the model response at
+    // that turn and slot, finds none, and refuses.
+    check_exit(r, "f run 2", &run, 10, "needs attention");
     r.eq(
         "f: Rig re-issued and the driver's transport sent the first request again",
         provider_counts(&f)?.1,
-        vec![2u64, 1],
+        vec![2u64],
     );
     let status = f.status()?;
     r.eq(
@@ -610,16 +614,38 @@ pub fn e11(r: &mut Report, bins: &Bins) -> Result<(), String> {
         &status["model"]["physicalAttempts"],
         0,
     );
+    let rig = f.checkpoint().ok_or("no checkpoint")?.run;
     r.eq(
-        "f: Rig's usage counts the request once",
-        &status["observations"][0]["usage"]["inputTokens"],
-        20,
+        "f: Rig's usage counts the request once (its own state in the checkpoint)",
+        &rig["usage"]["input_tokens"],
+        10,
     );
-    r.observe("f_gap", "provider stub received 3 requests for 2 logical turns; Host ledger counted 0; Rig usage reports 2 calls");
-    check_writes(r, "f", &f, 1)?;
+    r.eq(
+        "f: Rig's own record holds one completion call for the two requests the provider received",
+        rig["completion_calls"].as_array().map_or(0, Vec::len),
+        1usize,
+    );
+    r.eq(
+        "f: the Host refused the effect of a model response it never recorded",
+        &status["effects"]["denials"][0]["category"],
+        "unauthorized_effect",
+    );
+    r.eq(
+        "f: the refusal names the reason",
+        &status["effects"]["denials"][0]["reason"],
+        "the Host holds no answered model response for this turn",
+    );
+    r.eq(
+        "f: the mission is blocked for attention",
+        json!([status["phase"], status["phaseReason"]]),
+        json!(["needs_attention", "unauthorized_effect"]),
+    );
+    r.eq("f: no effect is on record", &status["effects"]["total"], 0);
+    r.observe("f_gap", "provider stub received 2 requests for 1 logical turn; Host ledger counted 0; Rig usage reports 1 call. The run does not go on: the Host refuses an effect for a model response it never recorded");
+    check_writes(r, "f", &f, 0)?;
 
     r.limit("Usage is unknown for every attempt that has an intent and no outcome. The provider stub answers instantly; a real provider's partial stream, timeout and billing behaviour are not modelled.");
-    r.limit("Case f is the driver-local topology on purpose: it shows what Rig does when its own transport talks to a provider. The prototype's normal topology does not allow it.");
+    r.limit("Case f is the driver-local topology on purpose: it shows what Rig does when its own transport talks to a provider. The prototype's normal topology does not allow it, and the transport that does it is compiled only into the fault build.");
     r.limit("Rig documents that a re-issued attempt is not budgeted and that an attempt that never reached model_response is not in usage(); cases b, c, e and f measure exactly that.");
     Ok(())
 }
@@ -640,7 +666,7 @@ pub fn e12(r: &mut Report, bins: &Bins) -> Result<(), String> {
     r.eq(
         "setup: the driver's envelope version",
         &good.header["version"],
-        1,
+        2,
     );
     r.observe(
         "checkpointEnvelopeKeys",
@@ -654,13 +680,40 @@ pub fn e12(r: &mut Report, bins: &Bins) -> Result<(), String> {
     type Tamper = fn(&Case) -> Result<(), String>;
     let variants: Vec<(&str, &str, &str, Tamper)> = vec![
         (
-            "envelope-version-2",
+            "envelope-version-3",
             "incompatible_checkpoint",
-            "version 2",
+            "version 3",
             |case| {
                 let c = case.checkpoint().ok_or("no checkpoint")?;
                 let mut h = c.header;
-                h["version"] = json!(2);
+                h["version"] = json!(3);
+                case.write_checkpoint(h, &c.run_line, false)
+            },
+        ),
+        // An envelope field edited in place: the envelope's own digest no
+        // longer matches (revision 1 accepted this edit).
+        (
+            "envelope-field-edited",
+            "checkpoint_corrupt",
+            "does not match its own digest",
+            |case| {
+                let c = case.checkpoint().ok_or("no checkpoint")?;
+                let mut h = c.header;
+                h["lastGeneration"] = json!(0);
+                case.write_checkpoint_raw(&h, &c.run_line)
+            },
+        ),
+        // The same edit with the envelope's digest recomputed: the driver's
+        // own checks pass, and the Host refuses a checkpoint that is not the
+        // one it recorded.
+        (
+            "envelope-field-edited-and-resealed",
+            "checkpoint_mismatch",
+            "not the recorded checkpoint",
+            |case| {
+                let c = case.checkpoint().ok_or("no checkpoint")?;
+                let mut h = c.header;
+                h["lastGeneration"] = json!(0);
                 case.write_checkpoint(h, &c.run_line, false)
             },
         ),
@@ -891,7 +944,7 @@ pub fn e12(r: &mut Report, bins: &Bins) -> Result<(), String> {
     );
     check_writes(r, "restored", &restored, 1)?;
 
-    r.limit("The envelope itself carries no digest: a change to an envelope field that is not checked (for example a tool-task entry) is caught only if it contradicts Rig's run state. Storage integrity is the Host's job, not shown here.");
+    r.limit("The envelope's digest and the Host's record of the checkpoint digest detect a change to the file. Neither is authenticated: someone who can rewrite both the driver's storage and the Host's ledger directory can replace both consistently.");
     r.limit("No real second Rig version was built. `format 8` and an unknown key are planted in the stored bytes; Rig 0.47.2's own deserializer does the refusing.");
     r.limit("Rig checks only its format number. Two Rig versions that share format 7 but differ in meaning would not be told apart by Rig; the driver's fingerprint (exact crate versions) is what refuses them.");
     Ok(())

@@ -10,6 +10,11 @@ version.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Test-only fault points (and, in the driver, the transport that reaches the
+# stub provider without the Host). Off by default; see `rig_r1_common::fault`.
+fault-injection = ["rig-r1-common/fault-injection"]
+
 [dependencies]
 rig-r1-common.workspace = true
 rig-r1-fixture.workspace = true

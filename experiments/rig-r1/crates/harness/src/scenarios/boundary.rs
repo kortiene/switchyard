@@ -654,7 +654,7 @@ pub fn e15(r: &mut Report, bins: &Bins) -> Result<(), String> {
     r.eq("d: canary strings in the redacted export", leaked, 0usize);
     let redacted_checkpoint =
         std::fs::read_to_string(export.join("checkpoint.jsonl")).unwrap_or_default();
-    r.check("d: the redacted checkpoint still shows its schema, Rig's format and the tool-task identity", redacted_checkpoint.contains("rig-r1.checkpoint.v1") && redacted_checkpoint.contains("\"format\":7") && redacted_checkpoint.contains("tt-v1:"), redacted_checkpoint.len());
+    r.check("d: the redacted checkpoint still shows its schema, Rig's format and the tool-task identity", redacted_checkpoint.contains("rig-r1.checkpoint.v2") && redacted_checkpoint.contains("\"format\":7") && redacted_checkpoint.contains("tt-v2:"), redacted_checkpoint.len());
     std::fs::remove_dir_all(&c.state).map_err(|error| error.to_string())?;
     for file in files(&c.root) {
         let name = file

@@ -8,7 +8,8 @@
 
 use std::path::Path;
 
-use rig_r1_harness::scenarios::execute_id;
+use rig_r1_harness::kit::{Bins, Report};
+use rig_r1_harness::scenarios::{Experiment, execute_id, run_all};
 
 fn run(id: &str) {
     let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rig-r1-experiments");
@@ -111,4 +112,85 @@ fn x17_extra_two_calls_with_the_same_call_id() {
 #[test]
 fn x18_extra_pins_and_dependency_boundary() {
     run("x18");
+}
+
+// ----- the harness itself --------------------------------------------------
+
+fn passes(report: &mut Report, _: &Bins) -> Result<(), String> {
+    report.eq("one is one", 1u64, 1u64);
+    Ok(())
+}
+
+fn panics(report: &mut Report, _: &Bins) -> Result<(), String> {
+    report.eq("a check that ran before the panic", 1u64, 1u64);
+    let nothing: Vec<u64> = Vec::new();
+    // What revision 1 did on an unexpected state: index a list that is
+    // shorter than the scenario assumed.
+    let index = report.checks.len() + 2;
+    report.eq("never reached", nothing[index], 0u64);
+    Ok(())
+}
+
+fn gives_up(_: &mut Report, _: &Bins) -> Result<(), String> {
+    Err("the scenario could not go on".to_owned())
+}
+
+/// A scenario that panics, and one that returns an error, are FAIL entries
+/// in `results.json`; the run goes on to the next experiment and reports
+/// that not everything passed.
+#[test]
+fn a_panicking_scenario_is_a_fail_with_results() {
+    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rig-r1-harness-self-test");
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).expect("the output directory");
+    let experiment = |id, run| Experiment {
+        id,
+        title: "harness self-test",
+        method: "none",
+        mandatory: false,
+        run,
+    };
+    let list = [
+        experiment("t1", panics),
+        experiment("t2", gives_up),
+        experiment("t3", passes),
+    ];
+    let all_passed = run_all(&list, &out).expect("results.json is written");
+    assert!(!all_passed, "a panic and an error must not count as a pass");
+    let results: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(out.join("results.json")).expect("results.json exists"),
+    )
+    .expect("results.json parses");
+    assert_eq!(results["allPassed"], false);
+    assert_eq!(results["summary"]["FAIL"], 2);
+    assert_eq!(results["summary"]["PASS"], 1);
+    let status = |index: usize| results["experiments"][index]["status"].clone();
+    assert_eq!([status(0), status(1), status(2)], ["FAIL", "FAIL", "PASS"]);
+    let failed: Vec<String> = results["experiments"][0]["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .filter(|check| check["ok"] == false)
+        .map(|check| format!("{}: {}", check["name"], check["detail"]))
+        .collect();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(
+        failed[0].contains("the scenario ran to its end")
+            && failed[0].contains("the scenario panicked"),
+        "{failed:?}"
+    );
+    assert_eq!(results["experiments"][0]["checksPassed"], 1);
+    assert!(
+        results["experiments"][1]["checks"][0]["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("could not go on")),
+        "{}",
+        results["experiments"][1]
+    );
+    for id in ["t1", "t2", "t3"] {
+        assert!(
+            out.join(id).join("report.json").is_file(),
+            "{id} has a report"
+        );
+    }
 }

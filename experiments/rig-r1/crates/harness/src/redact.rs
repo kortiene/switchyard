@@ -3,18 +3,22 @@
 //! The checkpoint and the ledger hold conversation content, tool arguments
 //! and provider response bodies. Evidence that leaves the state directory is
 //! redacted by default-deny: every string is replaced by its digest and
-//! length unless its key is one of a short list of structural keys or its
-//! value is an identifier this prototype derives. Keys, numbers, booleans
-//! and structure are kept, so the redacted evidence still shows what
-//! happened and can still be matched against the raw files by digest.
+//! length unless it is, as a whole, an identifier this prototype derives, or
+//! it stands under one of a short list of structural keys and is itself
+//! shaped like an identifier. Keys, numbers, booleans and structure are
+//! kept, so the redacted evidence still shows what happened and can still be
+//! matched against the raw files by digest.
+//!
+//! A key name or a prefix alone keeps nothing: a sentence under `type`, or a
+//! string that merely starts with `sha256:`, is redacted like any other.
 
 use std::path::Path;
 
 use rig_r1_common::canon::bytes_hash;
 use serde_json::{Map, Value, json};
 
-/// Keys whose string values name a state, a kind or an identity and never
-/// carry content.
+/// Keys whose string values name a state, a kind or an identity. A value
+/// under one of them is kept only if it is shaped like an identifier.
 const STRUCTURAL: &[&str] = &[
     "type",
     "kind",
@@ -32,6 +36,7 @@ const STRUCTURAL: &[&str] = &[
     "via",
     "by",
     "after",
+    "at",
     "driver",
     "build",
     "driverVersion",
@@ -43,8 +48,7 @@ const STRUCTURAL: &[&str] = &[
     "missionId",
     "attemptId",
     "sessionId",
-    "id",
-    "prev",
+    "stateId",
     "runStatus",
     "topology",
     "probe",
@@ -52,10 +56,41 @@ const STRUCTURAL: &[&str] = &[
     "role",
 ];
 
-/// Prefixes of identifiers and digests this prototype derives itself.
-const DERIVED: &[&str] = &[
-    "sha256:", "op-v1:", "tt-v1:", "mr-v1:", "host:", "driver:", "harness:",
-];
+/// Whether `text` is shaped like an identifier: at most 96 characters, each
+/// an ASCII letter, a digit or one of `_ . : -`. No space, no slash, no
+/// quote: prose and paths are not identifiers.
+fn identifier(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 96
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-'))
+}
+
+/// Whether `text` is, as a whole, an identifier or digest this prototype
+/// derives: a prefix followed by exactly the form that prefix has.
+fn derived(text: &str) -> bool {
+    let hex = |rest: &str| {
+        rest.len() == 64
+            && rest
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    let counter = |rest: &str| {
+        !rest.is_empty() && rest.len() <= 12 && rest.bytes().all(|b| b.is_ascii_digit())
+    };
+    for prefix in ["sha256:", "op-v1:", "tt-v2:", "mr-v1:"] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            return hex(rest);
+        }
+    }
+    for prefix in ["host:", "driver:", "harness:"] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            return counter(rest);
+        }
+    }
+    false
+}
 
 /// The redacted form of one JSON value.
 pub fn redact(value: &Value) -> Value {
@@ -65,7 +100,7 @@ pub fn redact(value: &Value) -> Value {
 fn walk(value: &Value, structural: bool) -> Value {
     match value {
         Value::String(text) => {
-            if structural || DERIVED.iter().any(|prefix| text.starts_with(prefix)) {
+            if derived(text) || (structural && identifier(text)) {
                 value.clone()
             } else {
                 json!({ "redacted": bytes_hash(text.as_bytes()), "bytes": text.len() })
@@ -126,15 +161,44 @@ mod tests {
     fn content_is_replaced_and_structure_is_kept() {
         let value = json!({
             "type": "model_answered",
-            "modelRequestId": "mr-v1:abc",
+            "modelRequestId": format!("mr-v1:{}", "ab".repeat(32)),
             "response": { "choice": [{ "type": "text", "text": "a private answer" }], "usage": { "inputTokens": 3 } },
         });
         let text = redact(&value).to_string();
         assert!(!text.contains("a private answer"));
         assert!(text.contains("model_answered"));
-        assert!(text.contains("mr-v1:abc"));
+        assert!(text.contains(&format!("mr-v1:{}", "ab".repeat(32))));
         assert!(text.contains("\"inputTokens\":3"));
         assert!(text.contains("\"bytes\":16"));
+    }
+
+    #[test]
+    fn a_key_name_or_a_prefix_alone_keeps_nothing() {
+        let value = json!({
+            "type": "a private sentence under a structural key",
+            "role": "path/like/content",
+            "tool": "fixture_append",
+            "id": "an id that is not a wire id",
+            "wire": "host:42",
+            "notAnId": "host:rm -rf /",
+            "digest": format!("sha256:{}", "0f".repeat(32)),
+            "notADigest": "sha256:a private string behind a digest prefix",
+            "identity": format!("tt-v2:{}", "c0".repeat(32)),
+            "oldIdentity": "tt-v1:anything",
+        });
+        let text = redact(&value).to_string();
+        for private in [
+            "private",
+            "path/like/content",
+            "not a wire id",
+            "rm -rf",
+            "tt-v1:anything",
+        ] {
+            assert!(!text.contains(private), "{private} survived in {text}");
+        }
+        for kept in ["fixture_append", "\"host:42\"", "sha256:0f0f", "tt-v2:c0c0"] {
+            assert!(text.contains(kept), "{kept} was redacted in {text}");
+        }
     }
 
     #[test]

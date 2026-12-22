@@ -107,7 +107,7 @@ pub fn all() -> Vec<Experiment> {
         Experiment {
             id: "e12",
             title: "Incompatible checkpoint version or fingerprint",
-            method: "Leave a mid-run checkpoint, then present eleven incompatible variants of it (envelope version, fingerprint fields, Rig's own format number, an unknown Rig field, corruption, truncation, absence, another runtime build). Each must be refused with a reason and change nothing.",
+            method: "Leave a mid-run checkpoint, then present fourteen incompatible variants of it (envelope version, schema and shape, an edited envelope field with and without its digest recomputed, fingerprint fields, Rig's own format number, an unknown Rig field, corruption, truncation, absence, another runtime build). Each must be refused with a reason and change nothing.",
             mandatory: true,
             run: control::e12,
         },
@@ -141,8 +141,8 @@ pub fn all() -> Vec<Experiment> {
         },
         Experiment {
             id: "x17",
-            title: "Extra: two tool calls in one turn with the same provider call id (contract row D2)",
-            method: "One model turn returns two calls that share a call id. Show two distinct identities and two writes, then crash after the first receipt and restart.",
+            title: "Extra: two tool calls in one turn with the same provider call id",
+            method: "One model turn returns two calls that share a call id. Show two distinct identities derived from position alone, two writes, and that the id Rig mints for the repeated call is random and part of no identity; then crash after the first receipt, and before the response is stored, and restart.",
             mandatory: false,
             run: extra::x17,
         },
@@ -160,7 +160,21 @@ pub fn all() -> Vec<Experiment> {
 pub fn execute(experiment: &Experiment, out: &Path) -> Result<Report, String> {
     let mut report = Report::new(experiment.id, experiment.title, experiment.method, out)?;
     let started = Instant::now();
-    match bins().and_then(|bins| (experiment.run)(&mut report, &bins)) {
+    // A scenario that panics is a failed experiment with a report, like any
+    // other: the panic is caught and recorded, and the remaining experiments
+    // still run.
+    let outcome = bins().and_then(|bins| {
+        let run = std::panic::AssertUnwindSafe(|| (experiment.run)(&mut report, &bins));
+        std::panic::catch_unwind(run).unwrap_or_else(|panic| {
+            let text = panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+                .unwrap_or_else(|| "no message".to_owned());
+            Err(format!("the scenario panicked: {text}"))
+        })
+    });
+    match outcome {
         Ok(()) => {}
         // A scenario that could not run to its end is a failure, with the
         // reason, never a pass on the checks that happened to run first.
@@ -176,6 +190,73 @@ pub fn execute(experiment: &Experiment, out: &Path) -> Result<Report, String> {
         serde_json::to_string_pretty(&report.to_json()).map_err(|error| error.to_string())?;
     std::fs::write(report.dir.join("report.json"), text).map_err(|error| error.to_string())?;
     Ok(report)
+}
+
+/// Run these experiments into `out`, print one line each and write
+/// `<out>/results.json`. Returns whether every one of them passed.
+///
+/// An experiment that panics, or that cannot be set up or recorded, is a
+/// FAIL entry in `results.json`; the others still run.
+pub fn run_all(experiments: &[Experiment], out: &Path) -> Result<bool, String> {
+    let started = Instant::now();
+    let mut reports: Vec<Value> = Vec::new();
+    let mut counts = std::collections::BTreeMap::<&'static str, u64>::new();
+    for experiment in experiments {
+        let report = match execute(experiment, out) {
+            Ok(report) => report,
+            Err(error) => {
+                eprintln!("rig-experiments: {}: {error}", experiment.id);
+                println!(
+                    "{} {:<10} {:>7.2}s  {:>3} checks  {}",
+                    experiment.id, "FAIL", 0.0, 1, experiment.title
+                );
+                println!("    FAILED CHECK: the experiment ran and was recorded: {error}");
+                *counts.entry("FAIL").or_default() += 1;
+                reports.push(json!({
+                    "id": experiment.id, "title": experiment.title, "method": experiment.method,
+                    "status": "FAIL", "seconds": 0.0, "mandatory": experiment.mandatory,
+                    "checks": [{ "name": "the experiment ran and was recorded", "ok": false, "detail": error }],
+                    "checksPassed": 0, "checksFailed": 1,
+                }));
+                continue;
+            }
+        };
+        println!(
+            "{} {:<10} {:>7.2}s  {:>3} checks  {}",
+            report.id,
+            report.status(),
+            report.seconds,
+            report.checks.len(),
+            report.title
+        );
+        for failure in report.failures() {
+            println!("    FAILED CHECK: {failure}");
+        }
+        *counts.entry(report.status()).or_default() += 1;
+        let mut value = report.to_json();
+        value["mandatory"] = json!(experiment.mandatory);
+        reports.push(value);
+    }
+    let all_passed = counts.iter().all(|(status, _)| *status == "PASS");
+    let results = json!({
+        "schema": "rig-r1.results.v1",
+        "issue": 261,
+        "rig": { "rigAgent": "0.47.2", "rigCore": "0.47.2" },
+        "unixTime": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+        "seconds": (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
+        "summary": counts,
+        "allPassed": all_passed,
+        "experiments": reports,
+    });
+    let text = serde_json::to_string_pretty(&results).map_err(|error| error.to_string())?;
+    std::fs::write(out.join("results.json"), text).map_err(|error| error.to_string())?;
+    println!(
+        "summary: {} in {:.2}s -> {}",
+        json!(counts),
+        started.elapsed().as_secs_f64(),
+        out.join("results.json").display()
+    );
+    Ok(all_passed)
 }
 
 /// Run the experiment with this id.
@@ -253,6 +334,12 @@ pub fn effects(status: &Value) -> Vec<Value> {
         .as_array()
         .cloned()
         .unwrap_or_default()
+}
+
+/// The `index`th effect the Host's ledger knows, or null if there is none.
+/// A check against null fails; indexing a missing effect would panic.
+pub fn effect(status: &Value, index: usize) -> Value {
+    effects(status).get(index).cloned().unwrap_or(Value::Null)
 }
 
 /// Whether the fixture holds exactly `expected` lines and no operation id

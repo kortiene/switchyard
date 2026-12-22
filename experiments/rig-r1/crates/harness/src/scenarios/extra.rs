@@ -40,7 +40,10 @@ pub fn x16(r: &mut Report, bins: &Bins) -> Result<(), String> {
     );
     r.eq(
         "a: acknowledged by",
-        &a.records("command_acked")[0]["via"],
+        &a.records("command_acked")
+            .first()
+            .cloned()
+            .unwrap_or(Value::Null)["via"],
         "submit",
     );
     check_writes(r, "a", &a, 1)?;
@@ -69,7 +72,10 @@ pub fn x16(r: &mut Report, bins: &Bins) -> Result<(), String> {
     );
     r.eq(
         "b: acknowledged by",
-        &b.records("command_acked")[0]["via"],
+        &b.records("command_acked")
+            .first()
+            .cloned()
+            .unwrap_or(Value::Null)["via"],
         "inspect",
     );
     r.eq(
@@ -111,21 +117,34 @@ pub fn x17(r: &mut Report, bins: &Bins) -> Result<(), String> {
         "a_tool_tasks",
         json!(tasks.as_object().map(|map| {
             map.iter()
-                .map(|(key, task)| json!([key, task["callId"], task["toolTaskId"]]))
+                .map(|(key, task)| json!([key, task["providerCallId"], task["toolTaskId"]]))
                 .collect::<Vec<_>>()
         })),
     );
-    // Observed, not assumed: Rig 0.47.2 keeps the provider's id on the first
-    // call and replaces the repeated one with an id it mints itself.
     r.eq(
-        "a: the first call keeps the provider's call id",
-        &tasks["1:0"]["callId"],
+        "a: both planned calls carry the provider's call id as it was given (for reading only)",
+        json!([
+            tasks["1:0"]["providerCallId"],
+            tasks["1:1"]["providerCallId"]
+        ]),
+        json!(["same-id", "same-id"]),
+    );
+    // Observed, not assumed: Rig 0.47.2 keeps the provider's id on the first
+    // call and replaces the repeated one with an id it mints itself. The
+    // driver writes Rig's id to its diagnostics and uses it for nothing.
+    let rig_ids = |case: &Case| -> Vec<String> {
+        case.driver_diag("tool_call_bound")
+            .iter()
+            .map(|bound| bound["rigCallId"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+    let bound = rig_ids(&a);
+    r.eq(
+        "a: Rig yields the first call under the provider's call id",
+        bound.first().cloned().unwrap_or_default(),
         "same-id",
     );
-    let minted = tasks["1:1"]["callId"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
+    let minted = bound.get(1).cloned().unwrap_or_default();
     r.check(
         "a: Rig replaced the repeated call id with one it minted (a UUID)",
         minted != "same-id" && minted.len() == 36 && minted.matches('-').count() == 4,
@@ -138,6 +157,24 @@ pub fn x17(r: &mut Report, bins: &Bins) -> Result<(), String> {
             .run_line
             .contains(&format!("{{\"local\":\"{minted}\"}}")),
         true,
+    );
+    let derived = |slot: u64| rig_r1_common::ids::tool_task_id("s-1", "a-1:c-submit-1", 1, slot);
+    r.eq(
+        "a: the two identities are the ones derived from session, request, turn and slot alone",
+        json!([
+            listed.first().map(|e| e["toolTaskId"].clone()),
+            listed.get(1).map(|e| e["toolTaskId"].clone())
+        ]),
+        json!([derived(0), derived(1)]),
+    );
+    r.eq(
+        "a: the id Rig minted is in neither identity nor in the driver's envelope",
+        a.checkpoint()
+            .ok_or("no checkpoint")?
+            .header
+            .to_string()
+            .contains(&minted),
+        false,
     );
     check_writes(r, "a", &a, 2)?;
 
@@ -154,18 +191,27 @@ pub fn x17(r: &mut Report, bins: &Bins) -> Result<(), String> {
         &b.status()?["effects"]["replays"],
         1,
     );
-    let persisted =
-        b.checkpoint().ok_or("no checkpoint")?.header["toolTasks"]["1:1"]["callId"].clone();
     let requested: Vec<Value> = [1u64, 2]
         .iter()
         .flat_map(|generation| b.frames(*generation, "in"))
         .filter(|frame| frame["method"] == "execution.request")
         .map(|frame| frame["params"]["toolTaskId"].clone())
         .collect();
-    r.check("b: the identity built on the minted id was the same after the restart (it was in the checkpoint)", requested.len() == 3 && requested[0] == requested[1], json!({ "requested": requested, "mintedCallId": persisted }));
+    r.check(
+        "b: the first call was asked under the same identity before and after the restart",
+        requested.len() == 3 && requested[0] == requested[1],
+        json!({ "requested": requested }),
+    );
+    r.eq(
+        "b: the identities are the derived ones",
+        json!(requested),
+        json!([derived(0), derived(0), derived(1)]),
+    );
 
     // The minted id exists only in Rig's state. If the driver dies holding a
     // model response it has not stored, the re-issued turn mints another.
+    // In revision 1 that id was part of the identity, so the identity was
+    // only as stable as the checkpoint that held it. It no longer is.
     let c = Case::new(r, bins, "same-call-id-response-not-stored")?;
     c.init(&twins())?;
     let run = c.run("", "driver.model.after_response=kill")?;
@@ -182,9 +228,26 @@ pub fn x17(r: &mut Report, bins: &Bins) -> Result<(), String> {
         provider_counts(&c)?.1,
         vec![1u64, 1],
     );
+    let minted_again = rig_ids(&c).get(1).cloned().unwrap_or_default();
+    r.check(
+        "c: Rig minted a different id for the same call in this state directory (the id is random)",
+        minted_again.len() == 36 && minted_again != minted,
+        json!({ "caseA": minted.len(), "caseC": minted_again.len(), "equal": minted_again == minted }),
+    );
+    r.eq(
+        "c: the identities are the same as in case a all the same",
+        json!(
+            effects(&c.status()?)
+                .iter()
+                .map(|e| e["toolTaskId"].clone())
+                .collect::<Vec<_>>()
+        ),
+        json!([derived(0), derived(1)]),
+    );
     check_writes(r, "c after restart", &c, 2)?;
-    r.limit("Rig's minted call id is random and lives only in Rig's run state. An identity that includes it is stable only once the checkpoint holding it is on disk; this driver stores that checkpoint before it dispatches anything, which is why case c is safe. A driver that dispatched first would give the same call two identities.");
-    r.limit("The tool-task identity uses the call's turn and slot, which Rig 0.47.2 exposes only in the serialized form of a pending call, not through a public accessor.");
+    r.limit("Rig's minted call id is random and lives only in Rig's run state. Revision 2 keeps it out of every identity: the tool-task id is derived from session, request, turn and slot.");
+    r.limit("The turn is Rig's public count of model calls. The slot is the call's index among the tool calls of the model response as the driver's transport received it from the Host. Rig 0.47.2 has no public accessor for a pending call's index, so the driver matches the calls Rig yields to slots by order, tool and arguments; it reads no non-public field. Two calls of one turn with the same tool and the same arguments are told apart by order alone.");
+    r.limit("This experiment is about two tool calls in one turn. It does not cover contract row D2 (two effects inside one tool task).");
     Ok(())
 }
 

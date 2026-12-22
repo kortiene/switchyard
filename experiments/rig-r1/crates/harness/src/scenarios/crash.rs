@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use super::core::count_requests;
-use super::{check_exit, check_writes, effects, one_write, provider_counts, two_writes};
+use super::{check_exit, check_writes, effect, effects, one_write, provider_counts, two_writes};
 use crate::kit::{Bins, Case, Report, Run};
 
 /// The fault that commits the receipt and kills the driver before replying.
@@ -80,8 +80,8 @@ pub fn e05(r: &mut Report, bins: &Bins) -> Result<(), String> {
     );
     r.eq(
         "driver checkpoint: no receipt digest",
-        &checkpoint.header["toolTasks"]["1:0"]["receiptDigest"],
-        "",
+        &checkpoint.header["toolTasks"]["1:0"]["receipts"],
+        json!({}),
     );
     r.eq(
         "driver checkpoint: same identity the Host recorded",
@@ -290,7 +290,7 @@ pub fn e07(r: &mut Report, bins: &Bins) -> Result<(), String> {
     let checkpoint = a.checkpoint().ok_or("no checkpoint")?;
     r.eq(
         "a: the driver checkpoint now holds the original receipt digest",
-        &checkpoint.header["toolTasks"]["1:0"]["receiptDigest"],
+        &checkpoint.header["toolTasks"]["1:0"]["receipts"]["append"],
         &original["receiptDigest"],
     );
 
@@ -349,6 +349,30 @@ pub fn e07(r: &mut Report, bins: &Bins) -> Result<(), String> {
         "control: it counts 2 under the duplicated operation id",
         &count["writesByKey"][operation.as_str()],
         2,
+    );
+    // The duplicate alone, with no line count given, fails the verifier.
+    let (code, alone) = a.verify_file(&planted, &[])?;
+    r.eq(
+        "control: the verifier exits 1 on the duplicated operation id alone (no expected line count given)",
+        code,
+        1,
+    );
+    r.eq(
+        "control: it names the duplicated operation id and reports not ok",
+        json!([alone["duplicatedKeys"], alone["ok"]]),
+        json!([[operation.as_str()], false]),
+    );
+    let (code, _) = a.verify_file(&planted, &["--allow-duplicates"])?;
+    r.eq(
+        "control: only the explicit --allow-duplicates makes it exit 0 on that file",
+        code,
+        0,
+    );
+    let (code, real) = a.verify_file(&a.state.join("fixture/target.log"), &[])?;
+    r.eq(
+        "control: the real fixture passes the same verifier",
+        json!([code, real["ok"]]),
+        json!([0, true]),
     );
 
     r.limit("Exactly one write is shown for these kill points: the driver killed after the Host's receipt commit, and the driver killed after it received the receipt. It is not a general exactly-once guarantee: when the Host itself dies between starting the write and committing the receipt, the outcome is unknown (experiment 9).");
@@ -586,7 +610,7 @@ pub fn e09(r: &mut Report, bins: &Bins) -> Result<(), String> {
         );
         r.eq(
             &format!("{label}: the ledger's last word on the effect is `applying`"),
-            &effects(&case.status()?)[0]["state"],
+            &effect(&case.status()?, 0)["state"],
             "applying",
         );
         check_writes(
@@ -602,7 +626,7 @@ pub fn e09(r: &mut Report, bins: &Bins) -> Result<(), String> {
         let status = case.status()?;
         r.eq(
             &format!("{label}: recovery marked the effect uncertain"),
-            &effects(&status)[0]["state"],
+            &effect(&status, 0)["state"],
             "uncertain",
         );
         r.eq(

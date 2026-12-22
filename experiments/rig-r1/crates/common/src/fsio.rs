@@ -42,6 +42,53 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     fsync_dir(dir)
 }
 
+/// Write `bytes` to `path` in place and make the file and its directory
+/// entry durable. Not atomic: use it only for a file nothing reads until it
+/// is complete (the pending checkpoint, which is renamed into place later).
+pub fn write_durable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    fsync_dir(path.parent().unwrap_or_else(|| Path::new(".")))
+}
+
+/// Rename `from` over `to` and make the directory entry durable.
+pub fn rename_durable(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)?;
+    fsync_dir(to.parent().unwrap_or_else(|| Path::new(".")))
+}
+
+/// Remove what a killed [`write_atomic`] left in `dir`: files named
+/// `.<name>.tmp.<pid>`. Only the owner of the directory calls this (it
+/// holds the lock), so no live writer can own one. Returns the names removed.
+pub fn remove_stale_temporaries(dir: &Path) -> std::io::Result<Vec<String>> {
+    let mut removed = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let stale = name.starts_with('.')
+            && name.rsplit_once(".tmp.").is_some_and(|(_, pid)| {
+                !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit())
+            });
+        if stale && entry.file_type()?.is_file() {
+            std::fs::remove_file(entry.path())?;
+            removed.push(name);
+        }
+    }
+    if !removed.is_empty() {
+        fsync_dir(dir)?;
+    }
+    removed.sort();
+    Ok(removed)
+}
+
 /// Append `line` plus a newline to `file` with one `write`, then fsync.
 pub fn append_durable(file: &mut File, line: &[u8]) -> std::io::Result<()> {
     let mut buffer = Vec::with_capacity(line.len() + 1);

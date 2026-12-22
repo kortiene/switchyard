@@ -15,13 +15,13 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use rig_r1_common::canon::payload_hash;
-use rig_r1_common::fault::{self, Faults};
+use rig_r1_common::fault::Faults;
 use rig_r1_common::mission::{Frozen, effect_payload};
 use rig_r1_common::wire::{Binding, Frame, Kind, WireError, read_frame, write_frame};
 use rig_r1_common::{fsio, ids};
 use serde_json::{Value, json};
 
-use crate::ledger::{Ledger, LedgerError};
+use crate::ledger::{Ledger, LedgerError, Tail};
 use crate::state::State;
 use rig_r1_fixture::provider::{Provider, Reply};
 
@@ -128,10 +128,13 @@ pub fn init(dir: &Path, mission: &Path) -> Result<Value, HostError> {
     let digest = frozen
         .digest()
         .map_err(|error| HostError::Invalid(error.to_string()))?;
+    // What ties a driver checkpoint to this state directory and no other:
+    // a sibling initialised from the same mission file gets another value.
+    let state_id = random_state_id()?;
     let mut ledger = Ledger::create(&ledger_dir(dir))?;
     ledger.append(
         "mission_created",
-        json!({ "frozen": frozen, "frozenDigest": digest }),
+        json!({ "frozen": frozen, "frozenDigest": digest, "stateId": state_id }),
     )?;
     let payload = json!({ "type": "submit", "content": frozen.prompt });
     let hash = payload_hash(&payload).map_err(|error| HostError::Invalid(error.to_string()))?;
@@ -145,17 +148,73 @@ pub fn init(dir: &Path, mission: &Path) -> Result<Value, HostError> {
             "payloadHash": hash,
         }),
     )?;
-    Ok(json!({ "initialized": true, "frozenDigest": digest, "ledgerRecords": ledger.seq() }))
+    Ok(
+        json!({ "initialized": true, "frozenDigest": digest, "stateId": state_id, "ledgerRecords": ledger.seq() }),
+    )
+}
+
+/// Sixteen bytes from the kernel, as hex.
+fn random_state_id() -> Result<String, HostError> {
+    use std::io::Read as _;
+    let mut bytes = [0u8; 16];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// The tool calls of a recorded model response, in response order. A
+/// call's index here is its slot.
+fn tool_calls(response: &Value) -> Vec<Value> {
+    response["choice"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["type"] == "toolCall")
+        .cloned()
+        .collect()
+}
+
+/// Whether two JSON values are the same content, whatever their key order.
+fn same_content(a: &Value, b: &Value) -> bool {
+    match (payload_hash(a), payload_hash(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// The one line an effect slot would append, if the arguments carry a valid
+/// one under `argument`.
+fn valid_line<'a>(arguments: &'a Value, argument: &str) -> Option<&'a str> {
+    arguments[argument]
+        .as_str()
+        .filter(|line| !line.is_empty() && !line.contains('\n') && line.len() <= 64 * 1024)
+}
+
+/// Whether `digest` has the shape `sha256:<64 hex digits>`.
+fn well_formed_digest(digest: &str) -> bool {
+    digest.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    })
 }
 
 /// The state folded from the ledger, without owning it.
 pub fn status(dir: &Path) -> Result<Value, HostError> {
     let replayed = crate::ledger::replay(&ledger_dir(dir))?;
     let mut summary = replayed.state.summary();
+    let detail = match &replayed.tail {
+        Tail::Lost { kind, detail } => json!({ "kind": kind, "detail": detail }),
+        _ => Value::Null,
+    };
     summary["ledger"] = json!({
         "records": replayed.seq,
         "head": replayed.head,
         "tornTailBytes": replayed.torn_tail_bytes,
+        "badTailBytes": replayed.bad_tail_bytes,
+        "tail": replayed.tail.name(),
+        "tailDetail": detail,
+        "headRecord": replayed.head_record.as_ref().map(|head| json!({ "seq": head.seq, "digest": head.digest })),
     });
     Ok(summary)
 }
@@ -212,7 +271,14 @@ type Outcome = Result<Value, WireError>;
 
 impl Host {
     fn open(dir: &Path, driver_path: &Path) -> Result<Self, HostError> {
-        let ledger = Ledger::open(&ledger_dir(dir))?;
+        let faults = Arc::new(Faults::host());
+        let mut ledger = Ledger::open(&ledger_dir(dir))?;
+        // A fault build can die between a record and the head record that
+        // names it. In a default build the point is inert.
+        let hooked = Arc::clone(&faults);
+        ledger.before_head = Some(Box::new(move |kind| {
+            hooked.hit(&format!("host.ledger.before_head.{kind}"));
+        }));
         let frozen: Frozen = serde_json::from_value(ledger.state.frozen.clone())
             .map_err(|error| HostError::Invalid(format!("no frozen mission: {error}")))?;
         let (tx, rx) = channel();
@@ -229,7 +295,7 @@ impl Host {
             driver_path: driver_path.to_owned(),
             ledger,
             frozen,
-            faults: Arc::new(Faults::from_env(fault::HOST_ENV)),
+            faults,
             binding,
             child: None,
             stdin: None,
@@ -288,9 +354,26 @@ impl Host {
             "generation_started",
             json!({ "generation": generation, "hostPid": std::process::id() }),
         )?;
-        if self.ledger.repaired_torn_bytes > 0 {
-            let bytes = self.ledger.repaired_torn_bytes;
-            self.diag(json!({ "type": "torn_ledger_tail_dropped", "bytes": bytes }));
+        // Records this Host acted on are gone from the ledger. Whether an
+        // effect that looks `mapped` was started, or one that looks
+        // `applying` has a receipt, cannot be read from it any more: every
+        // open effect is uncertain. None is applied again.
+        if let Tail::Lost { kind, .. } = self.ledger.found.clone() {
+            let open: Vec<String> = self
+                .state()
+                .open_effects()
+                .iter()
+                .map(|e| e.operation_id.clone())
+                .collect();
+            for operation_id in open {
+                self.append(
+                    "effect_uncertain",
+                    json!({
+                        "operationId": operation_id,
+                        "reason": format!("ledger_tail_lost ({kind}): the record of this effect's start or receipt may be among the lost records"),
+                    }),
+                )?;
+            }
         }
         // An effect the previous generation told its executor to start, with
         // no outcome on record: the write may or may not have happened. The
@@ -352,7 +435,9 @@ impl Host {
                 )?;
             }
         }
-        if self.state().has_uncertain_effect() && !self.state().terminal() {
+        if self.state().in_doubt() && !self.state().terminal() {
+            self.set_phase("needs_attention", "ledger_tail_lost")?;
+        } else if self.state().has_uncertain_effect() && !self.state().terminal() {
             self.set_phase("needs_attention", "execution_uncertain")?;
         }
         Ok(())
@@ -362,6 +447,11 @@ impl Host {
         let mut child = Command::new(&self.driver_path)
             .arg("--state")
             .arg(self.dir.join("driver"))
+            // The driver gets none of the Host's environment. A default
+            // build hands it nothing at all; a fault build hands it its own
+            // two fault variables and nothing else.
+            .env_clear()
+            .envs(Faults::driver_environment())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -610,6 +700,11 @@ impl Host {
                         Ok(())
                     }
                     "execution.request" => self.execution_request(frame),
+                    "checkpoint.record" => {
+                        let outcome = self.checkpoint_record(&frame)?;
+                        self.reply(&frame, outcome);
+                        Ok(())
+                    }
                     other => {
                         let error = WireError::rejected(
                             "unsupported_capability",
@@ -683,6 +778,37 @@ impl Host {
                 "modelRequestId is not derived from this attempt, session, request and turn",
             )));
         }
+        // The run the Host started is the one for its submit command. A
+        // model request under any other request id belongs to no run.
+        if request_id != self.submitted_request_id() {
+            self.append(
+                "model_denied",
+                json!({ "category": "unknown_request", "requestId": request_id, "modelRequestId": id, "turn": turn, "generation": generation }),
+            )?;
+            return Ok(Err(WireError::rejected(
+                "unknown_request",
+                "the request id is not the one of the submitted command",
+            )));
+        }
+        // Turns are asked in order: turn N is admitted only after the Host
+        // recorded an answer to turn N-1.
+        let previous_answered =
+            turn == 1 || (turn > 1 && self.answered_calls(&request_id, turn - 1).is_some());
+        if !previous_answered {
+            self.append(
+                "model_denied",
+                json!({ "category": "turn_out_of_order", "modelRequestId": id, "turn": turn, "generation": generation }),
+            )?;
+            return Ok(Err(WireError::rejected(
+                "turn_out_of_order",
+                format!(
+                    "turn {turn} is asked before the Host recorded an answer to the turn before it"
+                ),
+            )));
+        }
+        if let Some(error) = self.checkpoint_reference(&params, "model.request")? {
+            return Ok(Err(error));
+        }
         // What the model would be offered must be inside the frozen catalog.
         let outside: Vec<String> = params["payload"]["tools"]
             .as_array()
@@ -749,6 +875,18 @@ impl Host {
                 }
             }
         }
+        // A blocked mission sends nothing new to the provider. A request
+        // already answered was replayed from the record above.
+        if self.state().phase == "needs_attention" {
+            self.append(
+                "model_denied",
+                json!({ "category": "mission_blocked", "modelRequestId": id, "turn": turn, "generation": generation }),
+            )?;
+            return Ok(Err(WireError::rejected(
+                "mission_blocked",
+                "the mission is blocked; no model request is sent",
+            )));
+        }
         // The budget counts physical attempts, uncertain ones included.
         let spent = self.state().physical_model_attempts();
         if spent >= self.frozen.limits.max_model_requests {
@@ -769,7 +907,7 @@ impl Host {
         // that a crash stopped just before it was sent.
         self.append(
             "model_intent",
-            json!({ "modelRequestId": id, "turn": turn, "route": route, "payloadHash": hash, "attempt": attempt, "generation": generation }),
+            json!({ "modelRequestId": id, "requestId": request_id, "turn": turn, "route": route, "payloadHash": hash, "attempt": attempt, "generation": generation }),
         )?;
         self.faults.hit("host.model.after_intent");
         self.provider.receive(&id, attempt, turn)?;
@@ -809,12 +947,201 @@ impl Host {
 
     // ----- effects -------------------------------------------------------
 
+    /// Refuse an effect request and record why. The record changes no
+    /// effect and no mission state.
+    fn deny_effect(
+        &mut self,
+        frame: &Frame,
+        category: &str,
+        reason: &str,
+    ) -> Result<(), HostError> {
+        let params = frame.params.clone().unwrap_or(Value::Null);
+        self.append(
+            "effect_denied",
+            json!({
+                "category": category, "reason": reason,
+                "tool": params["tool"], "method": params["method"],
+                "scope": params["scope"], "deadlineMs": params["deadlineMs"],
+                "toolTaskId": params["toolTaskId"], "effectKey": params["effectKey"],
+                "requestId": params["requestId"], "turn": params["turn"], "slot": params["slot"],
+                "generation": self.binding.generation,
+            }),
+        )?;
+        self.reply(frame, Err(WireError::rejected(category, reason)));
+        Ok(())
+    }
+
+    /// The request id of the mission's one submit command.
+    fn submitted_request_id(&self) -> String {
+        self.state()
+            .command(SUBMIT_COMMAND)
+            .map(|command| command.request_id.clone())
+            .unwrap_or_default()
+    }
+
+    /// The tool calls of the answer the Host recorded for `turn` of the
+    /// request, in response order. `None` if no answer is on record.
+    fn answered_calls(&self, request_id: &str, turn: u64) -> Option<Vec<Value>> {
+        let id = ids::model_request_id(
+            &self.frozen.attempt_id,
+            &self.frozen.session_id,
+            request_id,
+            turn,
+        );
+        self.state()
+            .model_request(&id)?
+            .attempts
+            .iter()
+            .rev()
+            .find(|attempt| attempt.state == "answered")
+            .map(|attempt| tool_calls(&attempt.response))
+    }
+
+    /// A request that depends on a checkpoint names it. It must be the one
+    /// the Host last recorded; a request made from an older or another
+    /// checkpoint is refused before anything is admitted.
+    fn checkpoint_reference(
+        &mut self,
+        params: &Value,
+        method: &str,
+    ) -> Result<Option<WireError>, HostError> {
+        if self.faults.is_set("host.accept_any_checkpoint") {
+            return Ok(None);
+        }
+        let offered = params["checkpoint"].clone();
+        let seq = offered["seq"].as_u64();
+        let digest = offered["digest"].as_str().unwrap_or_default();
+        let anchor = self.state().anchor.clone();
+        let (category, detail) = match &anchor {
+            Some(anchor) if seq == Some(anchor.seq) && digest == anchor.digest => {
+                return Ok(None);
+            }
+            Some(anchor) if seq.is_some_and(|seq| seq < anchor.seq) => (
+                "stale_checkpoint",
+                format!(
+                    "the request is made from checkpoint {}; the Host recorded checkpoint {}",
+                    seq.unwrap_or_default(),
+                    anchor.seq
+                ),
+            ),
+            Some(anchor) => (
+                "checkpoint_mismatch",
+                format!(
+                    "the request names a checkpoint that is not the recorded checkpoint {}",
+                    anchor.seq
+                ),
+            ),
+            None => (
+                "checkpoint_missing",
+                "the Host has recorded no checkpoint for this session".to_owned(),
+            ),
+        };
+        self.append(
+            "checkpoint_refused",
+            json!({ "category": category, "detail": detail, "at": method, "offered": offered, "anchor": anchor, "generation": self.binding.generation }),
+        )?;
+        Ok(Some(WireError::rejected(category, detail)))
+    }
+
+    /// The driver has written a checkpoint beside the current one and asks
+    /// the Host to record it. The Host judges whether it continues the
+    /// checkpoint it last recorded; only then does the driver put it in
+    /// place. Nothing that depends on a checkpoint is admitted before this
+    /// record exists.
+    fn checkpoint_record(&mut self, frame: &Frame) -> Result<Outcome, HostError> {
+        let params = frame.params.clone().unwrap_or(Value::Null);
+        let generation = self.binding.generation;
+        let seq = params["seq"].as_u64().unwrap_or_default();
+        let digest = params["digest"].as_str().unwrap_or_default().to_owned();
+        let base = params["base"].clone();
+        let anchor = self.state().anchor.clone();
+        self.faults.hit("host.checkpoint.before_record");
+        let based = (base["seq"].as_u64(), base["digest"].as_str());
+        let refusal: Option<(&str, String)> = if params["stateId"] != json!(self.state().state_id) {
+            Some((
+                "foreign_checkpoint",
+                "the checkpoint carries the state id of another state directory".to_owned(),
+            ))
+        } else if seq == 0 || !well_formed_digest(&digest) {
+            Some((
+                "invalid_checkpoint",
+                "a checkpoint record needs a sequence and a sha256 digest".to_owned(),
+            ))
+        } else if self.faults.is_set("host.accept_any_checkpoint") {
+            None
+        } else {
+            match (&anchor, based) {
+                (None, _) if base.is_null() => None,
+                (None, _) => Some((
+                    "checkpoint_mismatch",
+                    "the driver builds on a checkpoint this Host never recorded".to_owned(),
+                )),
+                (Some(anchor), _) if base.is_null() => Some((
+                    "checkpoint_missing",
+                    format!(
+                        "the Host recorded checkpoint {} and the driver starts from none",
+                        anchor.seq
+                    ),
+                )),
+                (Some(anchor), (Some(base_seq), Some(base_digest)))
+                    if base_seq == anchor.seq && base_digest == anchor.digest =>
+                {
+                    (seq != base_seq + 1).then(|| {
+                        (
+                            "checkpoint_mismatch",
+                            format!("checkpoint {seq} does not follow checkpoint {base_seq}"),
+                        )
+                    })
+                }
+                (Some(anchor), (Some(base_seq), _)) if base_seq < anchor.seq => Some((
+                    "stale_checkpoint",
+                    format!(
+                        "the driver builds on checkpoint {base_seq}; the Host recorded checkpoint {}",
+                        anchor.seq
+                    ),
+                )),
+                (Some(anchor), _) => Some((
+                    "checkpoint_mismatch",
+                    format!(
+                        "the driver builds on a checkpoint that is not the recorded checkpoint {}",
+                        anchor.seq
+                    ),
+                )),
+            }
+        };
+        if let Some((category, detail)) = refusal {
+            self.append(
+                "checkpoint_refused",
+                json!({
+                    "category": category, "detail": detail, "at": "checkpoint.record",
+                    "offered": { "seq": seq, "digest": digest, "base": base, "stateId": params["stateId"] },
+                    "anchor": anchor, "generation": generation,
+                }),
+            )?;
+            // A checkpoint the Host cannot place blocks the mission. It is
+            // not replayed and not repaired here.
+            if !self.state().stopping() && !self.state().terminal() {
+                self.set_phase("needs_attention", category)?;
+            }
+            return Ok(Err(WireError::rejected(category, detail)));
+        }
+        self.append(
+            "checkpoint_anchor",
+            json!({ "seq": seq, "digest": digest, "base": base, "status": params["status"], "step": params["step"], "generation": generation }),
+        )?;
+        self.faults.hit("host.checkpoint.after_record");
+        Ok(Ok(
+            json!({ "recorded": true, "seq": seq, "digest": digest }),
+        ))
+    }
+
     fn execution_request(&mut self, frame: Frame) -> Result<(), HostError> {
         let params = frame.params.clone().unwrap_or(Value::Null);
         let text = |key: &str| params[key].as_str().unwrap_or_default().to_owned();
         let (tool, method) = (text("tool"), text("method"));
         let (tool_task_id, effect_key, scope) =
             (text("toolTaskId"), text("effectKey"), text("scope"));
+        let request_id = text("requestId");
         let deadline_ms = params["deadlineMs"].as_u64().unwrap_or_default();
         let generation = self.binding.generation;
         if self.state().stopping() {
@@ -831,24 +1158,53 @@ impl Host {
             .filter(|spec| spec.method == method)
             .cloned()
         else {
-            self.append(
-                "effect_denied",
-                json!({ "category": "unauthorized_tool", "tool": tool, "method": method, "toolTaskId": tool_task_id, "generation": generation }),
-            )?;
-            let error = WireError::rejected(
+            return self.deny_effect(
+                &frame,
                 "unauthorized_tool",
-                format!("tool `{tool}` with method `{method}` is not in the frozen catalog"),
+                &format!("tool `{tool}` with method `{method}` is not in the frozen catalog"),
+            );
+        };
+        if scope != spec.scope || deadline_ms != spec.deadline_ms {
+            return self.deny_effect(
+                &frame,
+                "unauthorized_scope",
+                "scope or deadline differs from the frozen catalog",
+            );
+        }
+        let Some(line_argument) = spec.line_argument(&effect_key) else {
+            let error = WireError::rejected(
+                "invalid_identity",
+                "the tool has no effect with this effect key",
             );
             self.reply(&frame, Err(error));
             return Ok(());
         };
-        if tool_task_id.is_empty() || effect_key != spec.effect_key {
-            let error = WireError::rejected(
-                "invalid_identity",
-                "missing tool task id or unknown effect key",
+        // Identity. The Host derives the tool-task id from the position the
+        // request states: session, submitted request, turn, slot. Nothing
+        // the runtime mints is part of it, and a stated id that is not the
+        // derived one is refused.
+        let position = (params["turn"].as_u64(), params["slot"].as_u64());
+        let (Some(turn), Some(slot)) = position else {
+            return self.deny_effect(
+                &frame,
+                "unauthorized_effect",
+                "the request states no (turn, slot) position",
             );
-            self.reply(&frame, Err(error));
-            return Ok(());
+        };
+        if request_id != self.submitted_request_id() {
+            return self.deny_effect(
+                &frame,
+                "unauthorized_effect",
+                "the request id is not the one of the submitted command",
+            );
+        }
+        let derived = ids::tool_task_id(&self.frozen.session_id, &request_id, turn, slot);
+        if derived != tool_task_id {
+            return self.deny_effect(
+                &frame,
+                "unauthorized_effect",
+                "the tool task id is not the one derived from session, request, turn and slot",
+            );
         }
         let payload = effect_payload(&method, &params["arguments"], &scope, deadline_ms);
         let hash = match payload_hash(&payload) {
@@ -869,26 +1225,52 @@ impl Host {
                 return Ok(());
             }
         };
-        // The Host derives the identity. Generation is not part of it.
+        // Generation is not part of the operation id.
         let operation_id = ids::operation_id(
             &self.frozen.attempt_id,
             &self.frozen.session_id,
             &tool_task_id,
             &effect_key,
         );
-        if let Some(existing) = self.state().effect(&operation_id).cloned() {
-            if existing.payload_hash != hash {
-                self.append(
-                    "effect_conflict",
-                    json!({ "operationId": operation_id, "offeredPayloadHash": hash, "generation": generation }),
-                )?;
-                let error = WireError::rejected(
-                    "operation_conflict",
-                    "this operation identity is bound to a different payload",
-                );
-                self.reply(&frame, Err(error));
-                return Ok(());
+        let existing = self.state().effect(&operation_id).cloned();
+        if let Some(existing) = &existing
+            && existing.payload_hash != hash
+        {
+            self.append(
+                "effect_conflict",
+                json!({ "operationId": operation_id, "offeredPayloadHash": hash, "generation": generation }),
+            )?;
+            let error = WireError::rejected(
+                "operation_conflict",
+                "this operation identity is bound to a different payload",
+            );
+            self.reply(&frame, Err(error));
+            return Ok(());
+        }
+        // Content. The Host recorded every model response at its gateway.
+        // The request must be the tool call that response holds at this
+        // position: same tool, same arguments. A request that matches no
+        // recorded tool call is not something the model asked for.
+        let recorded = self.answered_calls(&request_id, turn);
+        let mismatch = match recorded.as_ref().map(|calls| calls.get(slot as usize)) {
+            None => Some("the Host holds no answered model response for this turn"),
+            Some(None) => Some("the recorded model response has no tool call at this slot"),
+            Some(Some(call)) if call["name"] != json!(tool) => {
+                Some("the recorded tool call at this position names another tool")
             }
+            Some(Some(call)) if !same_content(&call["arguments"], &params["arguments"]) => {
+                Some("the recorded tool call at this position has other arguments")
+            }
+            Some(Some(_)) => None,
+        };
+        if let Some(reason) = mismatch {
+            return self.deny_effect(&frame, "unauthorized_effect", reason);
+        }
+        if let Some(error) = self.checkpoint_reference(&params, "execution.request")? {
+            self.reply(&frame, Err(error));
+            return Ok(());
+        }
+        if let Some(existing) = existing {
             match existing.state.as_str() {
                 "completed" => {
                     self.append(
@@ -903,6 +1285,15 @@ impl Host {
                         &frame,
                         Err(WireError::rejected("execution_rejected", existing.reason)),
                     );
+                }
+                // A blocked mission starts nothing, also not an effect that
+                // was mapped before the block.
+                "mapped" if self.state().phase == "needs_attention" => {
+                    let error = WireError::rejected(
+                        "execution_rejected",
+                        "the mission is blocked; no effect is started",
+                    );
+                    self.reply(&frame, Err(error));
                 }
                 "mapped" => self.start_effect(&operation_id, frame)?,
                 "applying" => match self.in_flight.get_mut(&operation_id) {
@@ -934,34 +1325,22 @@ impl Host {
             self.reply(&frame, Err(error));
             return Ok(());
         }
-        if scope != spec.scope || deadline_ms != spec.deadline_ms {
-            self.append(
-                "effect_denied",
-                json!({ "category": "unauthorized_scope", "tool": tool, "scope": scope, "deadlineMs": deadline_ms, "toolTaskId": tool_task_id, "generation": generation }),
-            )?;
-            let error = WireError::rejected(
-                "unauthorized_scope",
-                "scope or deadline differs from the frozen catalog",
-            );
-            self.reply(&frame, Err(error));
-            return Ok(());
-        }
-        let line = params["arguments"]["line"].as_str().unwrap_or_default();
-        if line.is_empty() || line.contains('\n') || line.len() > 64 * 1024 {
+        let Some(line) = valid_line(&params["arguments"], &line_argument).map(str::to_owned) else {
             self.reply(
                 &frame,
                 Err(WireError::rejected(
                     "invalid_arguments",
-                    "`line` must be one non-empty line",
+                    format!("`{line_argument}` must be one non-empty line"),
                 )),
             );
             return Ok(());
-        }
+        };
         // The mapping is durable before anything is dispatched.
         self.append(
             "effect_mapped",
             json!({
                 "operationId": operation_id, "toolTaskId": tool_task_id, "effectKey": effect_key,
+                "requestId": request_id, "turn": turn, "slot": slot, "line": line,
                 "tool": tool, "method": method, "payloadHash": hash, "payload": payload, "generation": generation,
             }),
         )?;
@@ -987,7 +1366,7 @@ impl Host {
         let line = json!({
             "operationId": effect.operation_id,
             "payloadHash": effect.payload_hash,
-            "line": effect.payload["arguments"]["line"],
+            "line": effect.line,
         })
         .to_string();
         let operation = operation_id.to_owned();
@@ -1000,6 +1379,11 @@ impl Host {
                     "withdrawn by the executor before the write: a stop was requested".to_owned(),
                 )
             } else {
+                // Past the check above the write is no longer withdrawn. A
+                // stop that arrives from here on finds the effect running:
+                // it completes and its receipt is recorded before the Host
+                // calls execution quiescent.
+                faults.gate("host.effect.hold_at_write", limit, &|| false);
                 match rig_r1_fixture::append(&path, &line) {
                     Ok(appended) => {
                         faults.hit("host.effect.after_apply");
@@ -1093,16 +1477,17 @@ impl Host {
                 body["kind"] = json!("run_completed");
                 body["generation"] = json!(generation);
                 self.append("observation", body)?;
-                let unsettled = self.state().effects.iter().any(|e| e.state != "completed");
-                let unacked = self
-                    .state()
-                    .commands
-                    .iter()
-                    .any(|c| c.kind == "submit" && c.state != "acked");
+                // The report is the driver's claim. The mission completes
+                // only if the Host's own record shows the same thing.
+                let gaps = self.completion_gaps();
                 if self.state().stopping() {
                     // A stop wins over a late completion report.
-                } else if unsettled || unacked {
-                    self.set_phase("needs_attention", "completion_reported_with_unsettled_work")?;
+                } else if !gaps.is_empty() {
+                    self.append(
+                        "completion_refused",
+                        json!({ "gaps": gaps, "generation": generation }),
+                    )?;
+                    self.set_phase("needs_attention", "completion_not_corroborated")?;
                 } else {
                     self.set_phase("completed", "run_completed_and_every_effect_has_a_receipt")?;
                 }
@@ -1112,7 +1497,8 @@ impl Host {
                 body["kind"] = json!("run_blocked");
                 body["generation"] = json!(generation);
                 self.append("observation", body)?;
-                if !self.state().stopping() {
+                // A mission that is already blocked keeps its first reason.
+                if !self.state().stopping() && self.state().phase != "needs_attention" {
                     let reason = params["category"]
                         .as_str()
                         .unwrap_or("run_blocked")
@@ -1133,6 +1519,87 @@ impl Host {
             other => self.diag(json!({ "type": "unknown_event", "method": other })),
         }
         Ok(())
+    }
+
+    /// What the Host's own record lacks for a completion report to be
+    /// true. Empty means: the submit is acknowledged, every model turn of
+    /// the submitted request is answered in order, the last one asks for no
+    /// tool, every effect has a receipt, and every recorded tool call that
+    /// maps to an effect has that effect completed.
+    fn completion_gaps(&self) -> Vec<String> {
+        let state = self.state();
+        let mut gaps = Vec::new();
+        if !state
+            .command(SUBMIT_COMMAND)
+            .is_some_and(|command| command.state == "acked")
+        {
+            gaps.push("the submit command is not acknowledged".to_owned());
+        }
+        for effect in &state.effects {
+            if effect.state != "completed" {
+                gaps.push(format!(
+                    "effect {} is {}, not completed",
+                    effect.operation_id, effect.state
+                ));
+            }
+        }
+        let request_id = self.submitted_request_id();
+        let mut turns: Vec<_> = state
+            .model
+            .iter()
+            .filter(|request| request.request_id == request_id)
+            .collect();
+        turns.sort_by_key(|request| request.turn);
+        if turns.is_empty() {
+            gaps.push("no model turn is on record for the submitted request".to_owned());
+        }
+        if state.model.len() != turns.len() {
+            gaps.push("a model request of another request id is on record".to_owned());
+        }
+        for (index, request) in turns.iter().enumerate() {
+            let turn = request.turn;
+            if turn != index as u64 + 1 {
+                gaps.push(format!(
+                    "model turn {} is missing from the record",
+                    index + 1
+                ));
+            }
+            let Some(calls) = self.answered_calls(&request_id, turn) else {
+                gaps.push(format!("model turn {turn} has no recorded answer"));
+                continue;
+            };
+            if index + 1 == turns.len() && !calls.is_empty() {
+                gaps.push(format!(
+                    "the last recorded model turn ({turn}) asks for {} tool call(s); no final answer is on record",
+                    calls.len()
+                ));
+            }
+            for (slot, call) in calls.iter().enumerate() {
+                let name = call["name"].as_str().unwrap_or_default();
+                let Some(spec) = self.frozen.tool(name) else {
+                    continue;
+                };
+                let tool_task_id =
+                    ids::tool_task_id(&self.frozen.session_id, &request_id, turn, slot as u64);
+                for (effect_key, argument) in spec.effects() {
+                    if valid_line(&call["arguments"], &argument).is_none() {
+                        continue;
+                    }
+                    let operation_id = ids::operation_id(
+                        &self.frozen.attempt_id,
+                        &self.frozen.session_id,
+                        &tool_task_id,
+                        &effect_key,
+                    );
+                    if state.effect(&operation_id).is_none() {
+                        gaps.push(format!(
+                            "the tool call at turn {turn} slot {slot} (`{name}`) has no effect `{effect_key}` on record"
+                        ));
+                    }
+                }
+            }
+        }
+        gaps
     }
 
     // ----- cancellation --------------------------------------------------
@@ -1331,16 +1798,44 @@ impl Host {
             );
             return self.block_open("incompatible_runtime", &detail).map(Some);
         }
+        // The driver is told which checkpoint the Host last recorded and
+        // which state directory it belongs to. Its first save of this
+        // generation comes back as `checkpoint.record`, where the Host
+        // judges what the driver loaded.
+        let anchor = self.state().anchor.clone();
         let params = json!({
-            "requireExisting": self.state().session_initialized,
+            "requireExisting": anchor.is_some(),
             "frozen": self.frozen,
             "frozenDigest": self.state().frozen_digest,
+            "stateId": self.state().state_id,
+            "anchor": anchor.as_ref().map(|anchor| json!({ "seq": anchor.seq, "digest": anchor.digest })),
         });
         let Some(opened) = self.call("runtime.open", params)? else {
             return Ok(Some(Exit::DriverLost));
         };
         match opened {
             Ok(opened) => {
+                // The session the driver opened must stand on the
+                // checkpoint the Host recorded, whatever the driver says
+                // it checked itself.
+                let anchor = self.state().anchor.clone();
+                let reported = &opened["checkpoint"];
+                let same = anchor.as_ref().is_some_and(|anchor| {
+                    reported["seq"] == json!(anchor.seq)
+                        && reported["digest"] == json!(anchor.digest)
+                });
+                if !same && !self.faults.is_set("host.accept_any_checkpoint") {
+                    let detail = format!(
+                        "the driver opened on checkpoint {} and the Host recorded {}",
+                        reported,
+                        json!(anchor)
+                    );
+                    self.append(
+                        "checkpoint_refused",
+                        json!({ "category": "checkpoint_mismatch", "detail": detail, "at": "runtime.open", "offered": reported, "anchor": anchor, "generation": self.binding.generation }),
+                    )?;
+                    return self.block_open("checkpoint_mismatch", &detail).map(Some);
+                }
                 let pid = self.child.as_ref().map(Child::id);
                 self.append(
                     "session_opened",
@@ -1516,7 +2011,8 @@ impl Host {
             // Test-only stand-in for an operator's decision to resume. An
             // uncertain effect is not cleared by it: the mission stays
             // blocked and the experiment observes what a resume is told.
-            if !self.state().has_uncertain_effect() {
+            // Nor is a ledger that lost records it had acted on.
+            if !self.state().has_uncertain_effect() && !self.state().in_doubt() {
                 self.set_phase("running", "operator_resume")?;
             }
         }
@@ -1640,6 +2136,10 @@ pub fn run(dir: &Path, driver_path: &Path) -> Result<(Exit, Value), HostError> {
     host.recover()?;
     let exit = if host.state().terminal() {
         exit_for(host.state())
+    } else if host.state().in_doubt() && !host.faults.is_set("host.resume_when_blocked") {
+        // The ledger lost records this Host had acted on. No driver is
+        // started and nothing is replayed.
+        Exit::NeedsAttention
     } else {
         let exit = host.session()?;
         // No driver process outlives its host run.
@@ -1648,7 +2148,7 @@ pub fn run(dir: &Path, driver_path: &Path) -> Result<(Exit, Value), HostError> {
     };
     let mut summary = host.state().summary();
     summary["exit"] = json!(exit.name());
-    summary["ledger"] = json!({ "records": host.ledger.seq(), "head": host.ledger.head() });
+    summary["ledger"] = json!({ "records": host.ledger.seq(), "head": host.ledger.head(), "tailFoundOnOpen": host.ledger.found.name() });
     Ok((exit, summary))
 }
 

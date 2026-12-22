@@ -6,10 +6,12 @@
 //! `CallModel` step is at most one `send`. This transport adds none either:
 //! a failure is returned to Rig as a failure.
 //!
-//! A second mode exists for one measurement only. `driver.local_model=<dir>`
-//! points the same transport straight at the stub provider, the way a Rig
-//! provider client would own its own HTTP connection. The Host then sees no
-//! model request at all; the experiment shows what that costs.
+//! A second mode exists for one measurement only, and only in a build with
+//! the Cargo feature `fault-injection`. `driver.local_model=<dir>` points the
+//! same transport straight at the stub provider, the way a Rig provider
+//! client would own its own HTTP connection. The Host then sees no model
+//! request at all; the experiment shows what that costs. A default build
+//! does not compile that mode: its transport has one destination.
 
 use std::fs::File;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -24,6 +26,7 @@ use rig_r1_common::canon::payload_hash;
 use rig_r1_common::fault::Faults;
 use rig_r1_common::fsio;
 use rig_r1_common::wire::WireError;
+#[cfg(feature = "fault-injection")]
 use rig_r1_fixture::provider::{Provider, Reply};
 use serde_json::{Value, json};
 
@@ -64,6 +67,11 @@ pub struct Slot {
     pub closed: bool,
     /// `attempt`, `replayed` and `responseDigest` of the last answer.
     pub meta: Value,
+    /// The tool calls of the last answer, in response order, as the
+    /// transport received them. A call's index here is its slot.
+    pub tool_calls: Vec<Value>,
+    /// The checkpoint the next request is made from: `{seq, digest}`.
+    pub checkpoint: Value,
 }
 
 /// The transport behind the driver's one model.
@@ -75,6 +83,7 @@ pub struct Gateway {
     pub diag: Arc<Diag>,
     pub route: String,
     /// The stub provider, in the driver-local topology only.
+    #[cfg(feature = "fault-injection")]
     pub local: Option<Arc<Provider>>,
 }
 
@@ -110,27 +119,36 @@ impl Refused {
 
 impl Gateway {
     fn exchange(&self, request: &CompletionRequest) -> Result<Opened<MockFrame>, Refused> {
-        let (id, request_id, turn, sends) = {
+        let (id, request_id, turn, sends, checkpoint) = {
             let mut slot = lock(&self.slot);
             slot.sends += 1;
             slot.error = None;
             slot.meta = Value::Null;
+            slot.tool_calls = Vec::new();
             (
                 slot.model_request_id.clone(),
                 slot.request_id.clone(),
                 slot.turn,
                 slot.sends,
+                slot.checkpoint.clone(),
             )
         };
         let payload = serde_json::to_value(request)
             .map_err(|error| Refused::Other(format!("request does not serialize: {error}")))?;
+        #[cfg(feature = "fault-injection")]
+        let local = self.local.clone();
+        #[cfg(not(feature = "fault-injection"))]
+        let local: Option<()> = None;
         self.diag.write(json!({
             "type": "transport_send", "pid": std::process::id(), "modelRequestId": id, "turn": turn,
             "sendInThisProcess": sends,
-            "topology": if self.local.is_some() { "driver_local" } else { "host_gateway" },
+            "topology": if local.is_some() { "driver_local" } else { "host_gateway" },
         }));
-        let reply = match &self.local {
+        let reply = match &local {
+            #[cfg(feature = "fault-injection")]
             Some(provider) => self.local_exchange(provider, &id, turn, sends),
+            #[cfg(not(feature = "fault-injection"))]
+            Some(()) => unreachable!("a default build has no local transport"),
             None => {
                 let hash = payload_hash(&payload).map_err(|error| {
                     Refused::Other(format!("request is not canonical: {error}"))
@@ -142,14 +160,39 @@ impl Gateway {
                     .to_owned();
                 let params = json!({
                     "modelRequestId": id, "route": route, "requestId": request_id, "turn": turn,
-                    "payload": payload, "payloadHash": hash,
+                    "payload": payload, "payloadHash": hash, "checkpoint": checkpoint,
                 });
-                lock(&self.link).call("model.request", params)
+                let reply = lock(&self.link).call("model.request", params.clone());
+                if reply.is_ok() && self.faults.fires("driver.conflicting_model_request") {
+                    // The same model request identity with another payload.
+                    let mut altered = params;
+                    altered["payload"]["forgedByTheDriver"] = json!(true);
+                    altered["payloadHash"] =
+                        json!(payload_hash(&altered["payload"]).unwrap_or_default());
+                    let outcome = lock(&self.link).call("model.request", altered);
+                    let outcome = match &outcome {
+                        Ok(_) => "accepted".to_owned(),
+                        Err(CallError::Wire(error)) => error.category.clone(),
+                        Err(CallError::Closed(_)) => "connection_closed".to_owned(),
+                    };
+                    self.diag.write(json!({
+                        "type": "conflicting_model_request", "modelRequestId": id, "turn": turn,
+                        "outcome": outcome,
+                    }));
+                }
+                reply
             }
         };
         match reply {
             Ok(result) => {
                 let response = decode(&result["response"]).map_err(Refused::Other)?;
+                lock(&self.slot).tool_calls = result["response"]["choice"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|item| item["type"] == "toolCall")
+                    .cloned()
+                    .collect();
                 lock(&self.slot).meta = json!({
                     "attempt": result["attempt"], "replayed": result["replayed"],
                     "responseDigest": result["responseDigest"],
@@ -180,6 +223,7 @@ impl Gateway {
 
     /// SIMULATED provider, reached without the Host. The request is counted
     /// by the provider and by nobody else.
+    #[cfg(feature = "fault-injection")]
     fn local_exchange(
         &self,
         provider: &Provider,

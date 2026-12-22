@@ -8,9 +8,12 @@
 //! * a model call leaves only as a `model.request` to the Host;
 //! * a tool call leaves only as an `execution.request` to the Host;
 //! * the run is persisted (driver envelope + Rig's own serialization) before
-//!   each of those is sent.
+//!   each of those is sent, and the Host has recorded that checkpoint's
+//!   sequence and digest before the driver puts it in place.
 //!
-//! The driver reports observations. It decides no mission state.
+//! The driver reports observations. It decides no mission state, and it
+//! mints no identity: a tool call is named by its position in the model
+//! response the Host recorded (turn and slot), never by an id Rig made.
 
 mod checkpoint;
 mod gateway;
@@ -18,7 +21,7 @@ mod link;
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::pin;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -38,10 +41,11 @@ use rig_core::serve::adapters::ModelAdapter;
 use rig_core::test_utils::MockScript;
 use rig_core::tool::{ToolOutput, ToolResult};
 use rig_r1_common::canon::payload_hash;
-use rig_r1_common::fault::{self, Faults};
-use rig_r1_common::mission::{Frozen, effect_payload};
+use rig_r1_common::fault::Faults;
+use rig_r1_common::mission::{Frozen, ToolSpec, effect_payload};
 use rig_r1_common::wire::{Frame, Kind, PROTOCOL, WireError};
 use rig_r1_common::{fsio, ids};
+#[cfg(feature = "fault-injection")]
 use rig_r1_fixture::provider::Provider;
 use serde_json::{Value, json};
 
@@ -97,8 +101,82 @@ struct Driver {
     diag: Arc<Diag>,
     session: Option<Session>,
     closing: bool,
+    /// The checkpoint in place: its sequence and whole-file digest. Every
+    /// save names it as its base and every request as what it is made from.
+    base: Option<(u64, String)>,
+    /// Set once the Host refused to record a checkpoint. Nothing more is
+    /// saved by this process.
+    refused: bool,
+    /// Set once the Host went away while it was asked to record a
+    /// checkpoint. Whether it recorded that checkpoint is not known here,
+    /// so the pending file must stay exactly as it is until the next open
+    /// settles it: nothing more is saved by this process.
+    host_gone: Option<String>,
     /// Held for the life of the process: one driver per storage directory.
     _lock: std::fs::File,
+}
+
+/// `{seq, digest}` of the checkpoint in place, or null.
+fn base_value(base: &Option<(u64, String)>) -> Value {
+    match base {
+        Some((seq, digest)) => json!({ "seq": seq, "digest": digest }),
+        None => Value::Null,
+    }
+}
+
+/// Where a checkpoint is stored, who records it, and the checkpoint it
+/// builds on.
+struct Custody<'a> {
+    storage: &'a std::path::Path,
+    faults: &'a Faults,
+    link: &'a Mutex<Link>,
+    base: &'a mut Option<(u64, String)>,
+}
+
+/// Write the checkpoint beside the current one, have the Host record it,
+/// then put it in place. The Host is the judge of whether it continues the
+/// checkpoint it last recorded: a refusal leaves the current one standing.
+fn persist(
+    custody: Custody<'_>,
+    header: &mut Header,
+    run: &[u8],
+    limit: u64,
+    step: &str,
+) -> Result<checkpoint::Saved, CheckpointError> {
+    let Custody {
+        storage,
+        faults,
+        link,
+        base,
+    } = custody;
+    let prepared = checkpoint::prepare(storage, header, run, limit)?;
+    faults.hit("driver.checkpoint.after_pending");
+    let params = json!({
+        "seq": header.seq, "digest": prepared.digest, "base": base_value(base),
+        "stateId": header.state_id, "status": header.status, "step": step,
+    });
+    match lock(link).call("checkpoint.record", params) {
+        Ok(_) => {}
+        Err(CallError::Wire(error)) => {
+            checkpoint::discard(storage);
+            prepared.restore(header);
+            return Err(CheckpointError::Refused(error));
+        }
+        Err(CallError::Closed(detail)) => {
+            // Whether the Host recorded it before it went away is not known
+            // here. The pending file stays; the next open settles it against
+            // what the Host says it recorded.
+            prepared.restore(header);
+            return Err(CheckpointError::HostGone(detail));
+        }
+    }
+    faults.hit("driver.checkpoint.after_recorded");
+    if let Err(error) = checkpoint::commit(storage) {
+        prepared.restore(header);
+        return Err(error);
+    }
+    *base = Some((header.seq, prepared.digest.clone()));
+    Ok(prepared.saved)
 }
 
 fn rejected(category: &str, detail: impl Into<String>) -> WireError {
@@ -123,11 +201,21 @@ impl Driver {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let faults = Arc::new(Faults::from_env(fault::DRIVER_ENV));
+        let faults = Arc::new(Faults::driver());
         let mut link = Link::new(storage.clone(), Arc::clone(&faults));
         link.load_stop();
         let diag =
             Diag::open(&storage.join("diagnostics.jsonl")).map_err(|error| error.to_string())?;
+        // What this process was started with: the names of its environment
+        // variables. A Host that clears the environment leaves none.
+        let mut variables: Vec<String> = std::env::vars_os()
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect();
+        variables.sort();
+        diag.write(json!({
+            "type": "environment", "pid": std::process::id(), "variables": variables,
+            "faultBuild": rig_r1_common::fault::ENABLED,
+        }));
         Ok(Self {
             storage,
             faults,
@@ -136,6 +224,9 @@ impl Driver {
             diag: Arc::new(diag),
             session: None,
             closing: false,
+            base: None,
+            refused: false,
+            host_gone: None,
             _lock: lock_file,
         })
     }
@@ -353,6 +444,25 @@ impl Driver {
                 .map_err(|error| rejected("invalid_frozen", error.to_string()))?
         );
         let limit = frozen.limits.max_checkpoint_bytes;
+        let state_id = params["stateId"].as_str().unwrap_or_default().to_owned();
+
+        // What a killed save left behind. A temporary file is never read. A
+        // pending checkpoint is put in place only if it is the one the Host
+        // says it recorded; otherwise it was never recorded and is removed.
+        let storage_failed = |error: &dyn std::fmt::Display| {
+            WireError::uncertain("storage_failed", error.to_string())
+        };
+        let removed = fsio::remove_stale_temporaries(&self.storage)
+            .map_err(|error| storage_failed(&error))?;
+        let pending =
+            checkpoint::settle_pending(&self.storage, params["anchor"]["digest"].as_str())
+                .map_err(|error| storage_failed(&error))?;
+        if !removed.is_empty() || pending != "none" {
+            self.diag(json!({
+                "type": "checkpoint_recovery", "staleTemporariesRemoved": removed, "pending": pending,
+                "hostAnchor": params["anchor"],
+            }));
+        }
 
         let loaded = checkpoint::load(&self.storage).map_err(|error| match error {
             CheckpointError::Incompatible(detail) => rejected("incompatible_checkpoint", detail),
@@ -374,6 +484,7 @@ impl Driver {
                     mission_id: binding.mission_id.clone(),
                     attempt_id: binding.attempt_id.clone(),
                     session_id: binding.session_id.clone(),
+                    state_id,
                     last_generation: 0,
                     seq: 0,
                     status: "empty".to_owned(),
@@ -382,7 +493,9 @@ impl Driver {
                     blocked: None,
                     run_bytes: 0,
                     run_digest: String::new(),
+                    envelope_digest: String::new(),
                 };
+                self.base = None;
                 (header, None, true)
             }
             Some(loaded) => {
@@ -390,7 +503,12 @@ impl Driver {
                     "type": "checkpoint_read", "fileDigest": loaded.file_digest, "fileBytes": loaded.file_bytes,
                     "seq": loaded.header.seq, "status": loaded.header.status,
                     "lastGeneration": loaded.header.last_generation, "offeredGeneration": binding.generation,
+                    "stateId": loaded.header.state_id,
                 }));
+                // Whether this is the checkpoint the Host recorded, and
+                // whether it belongs to this state directory, is for the
+                // Host to say: it judges the save below.
+                self.base = Some((loaded.header.seq, loaded.file_digest.clone()));
                 let header = loaded.header;
                 // The fingerprint: same driver, same Rig, same run format,
                 // same frozen mission and catalog, or no resume at all.
@@ -475,18 +593,35 @@ impl Driver {
         };
 
         // The fence: from here an older generation cannot open this state.
+        // The save names the checkpoint just loaded as its base, so this is
+        // also where the Host accepts or refuses what the driver loaded. A
+        // refusal binds nothing and leaves the checkpoint as it was.
+        let previous_generation = header.last_generation;
         header.last_generation = binding.generation;
         let bytes =
             run_bytes(run.as_ref()).map_err(|detail| rejected("runtime_setup_failed", detail))?;
-        let saved = checkpoint::save(&self.storage, &mut header, &bytes, limit).map_err(
-            |error| match error {
-                CheckpointError::TooLarge { .. } => {
-                    rejected("checkpoint_too_large", error.to_string())
-                }
-                other => WireError::uncertain("storage_failed", other.to_string()),
-            },
-        )?;
         lock(&self.link).binding = Some(binding);
+        let custody = Custody {
+            storage: &self.storage,
+            faults: &self.faults,
+            link: &self.link,
+            base: &mut self.base,
+        };
+        let saved = persist(custody, &mut header, &bytes, limit, "open");
+        let saved = match saved {
+            Ok(saved) => saved,
+            Err(error) => {
+                lock(&self.link).binding = None;
+                header.last_generation = previous_generation;
+                return Err(match error {
+                    CheckpointError::TooLarge { .. } => {
+                        rejected("checkpoint_too_large", error.to_string())
+                    }
+                    CheckpointError::Refused(error) => error,
+                    other => WireError::uncertain("storage_failed", other.to_string()),
+                });
+            }
+        };
         self.session = Some(Session {
             frozen,
             header,
@@ -510,9 +645,10 @@ impl Driver {
 
     /// The one model of the session, behind the gateway transport.
     fn model(&self, frozen: &Frozen) -> Result<(Handlers, ModelHandle), String> {
+        #[cfg(feature = "fault-injection")]
         let local = match self.faults.value("driver.local_model") {
             Some(dir) => Some(Arc::new(
-                Provider::open(Path::new(dir)).map_err(|error| error.to_string())?,
+                Provider::open(std::path::Path::new(dir)).map_err(|error| error.to_string())?,
             )),
             None => None,
         };
@@ -522,6 +658,7 @@ impl Driver {
             faults: Arc::clone(&self.faults),
             diag: Arc::clone(&self.diag),
             route: frozen.model.route.clone(),
+            #[cfg(feature = "fault-injection")]
             local,
         };
         let handlers = Handlers::default();
@@ -554,19 +691,50 @@ impl Driver {
         json!({
             "seq": header.seq, "status": header.status, "runBytes": header.run_bytes,
             "runDigest": header.run_digest, "lastGeneration": header.last_generation,
+            "digest": self.base.as_ref().map(|(_, digest)| digest.clone()),
         })
     }
 
     /// Persist the run as it is now. Nothing with an effect is asked of the
     /// Host on the strength of state that is not on disk.
     fn save(&mut self, step: &str) -> Result<(), CheckpointError> {
-        let storage = self.storage.clone();
-        let session = self.session();
+        if self.refused {
+            return Err(CheckpointError::Incompatible(
+                "the host refused this session's checkpoint; nothing more is saved".to_owned(),
+            ));
+        }
+        if let Some(detail) = &self.host_gone {
+            return Err(CheckpointError::HostGone(detail.clone()));
+        }
+        let session = self.session.as_mut().expect("a session is open");
         let limit = session.frozen.limits.max_checkpoint_bytes;
         let bytes = run_bytes(session.run.as_ref()).map_err(CheckpointError::Incompatible)?;
-        let saved = checkpoint::save(&storage, &mut session.header, &bytes, limit)?;
-        self.saved(step, saved);
-        Ok(())
+        let custody = Custody {
+            storage: &self.storage,
+            faults: &self.faults,
+            link: &self.link,
+            base: &mut self.base,
+        };
+        let saved = persist(custody, &mut session.header, &bytes, limit, step);
+        match saved {
+            Ok(saved) => {
+                self.saved(step, saved);
+                Ok(())
+            }
+            Err(error) => {
+                if let CheckpointError::Refused(refusal) = &error {
+                    self.refused = true;
+                    self.diag(json!({
+                        "type": "checkpoint_refused", "step": step,
+                        "category": refusal.category, "detail": refusal.detail,
+                    }));
+                }
+                if let CheckpointError::HostGone(detail) = &error {
+                    self.host_gone = Some(detail.clone());
+                }
+                Err(error)
+            }
+        }
     }
 
     fn saved(&mut self, step: &str, saved: checkpoint::Saved) {
@@ -654,6 +822,7 @@ impl Driver {
                 CheckpointError::TooLarge { .. } => {
                     rejected("checkpoint_too_large", error.to_string())
                 }
+                CheckpointError::Refused(error) => error,
                 other => WireError::uncertain("storage_failed", other.to_string()),
             });
         }
@@ -721,7 +890,7 @@ impl Driver {
                     if self.session().header.status != "done" {
                         self.session().header.status = "done".to_owned();
                         if let Err(error) = self.save("done") {
-                            return Ok(self.block(category(&error), &error.to_string()));
+                            return Ok(self.block(&category(&error), &error.to_string()));
                         }
                     }
                     let usage = response.usage();
@@ -812,10 +981,20 @@ impl Driver {
             }
         };
         run.advertise_tools(turn, request.tools.clone());
+        // The turn of a tool call is read from Rig's public count of model
+        // calls. It must be the turn of the step Rig just issued.
+        let counted = run.turn();
+        if counted != turn {
+            self.block(
+                "run_position_unavailable",
+                &format!("Rig issued model call {turn} and counts {counted} model calls"),
+            );
+            return Ok(false);
+        }
         session.header.status = "running".to_owned();
         session.header.blocked = None;
         if let Err(error) = self.save("before_model_request") {
-            self.block(category(&error), &error.to_string());
+            self.block(&category(&error), &error.to_string());
             return Ok(false);
         }
         // A re-issued step carries the same turn, so it maps to the same
@@ -824,8 +1003,9 @@ impl Driver {
         {
             let mut slot = lock(&self.slot);
             slot.model_request_id = id.clone();
-            slot.request_id = request_id;
+            slot.request_id = request_id.clone();
             slot.turn = turn as u64;
+            slot.checkpoint = base_value(&self.base);
         }
         self.faults.hit("driver.model.before_send");
         let model = self.session().model.clone();
@@ -860,9 +1040,12 @@ impl Driver {
         // The response is in this process only. A crash here loses it; the
         // Host still has it and answers the re-issued step from its record.
         self.faults.hit("driver.model.after_response");
-        let meta = lock(&self.slot).meta.clone();
+        let (meta, tool_calls) = {
+            let slot = lock(&self.slot);
+            (slot.meta.clone(), slot.tool_calls.clone())
+        };
         self.diag(
-            json!({ "type": "model_response", "modelRequestId": id, "turn": turn, "meta": meta }),
+            json!({ "type": "model_response", "modelRequestId": id, "turn": turn, "meta": meta, "toolCalls": tool_calls.len() }),
         );
         let run = self.session().run.as_mut().expect("a run is admitted");
         let mut outcome = run.model_response(ModelTurn::from_policy(&response, policy));
@@ -888,27 +1071,95 @@ impl Driver {
                 }
             }
         }
+        // The plan of the turn: one entry per tool call of the response, in
+        // response order. A call's slot is its index there. It is persisted
+        // with the response, before any call is dispatched.
+        if let Err(detail) = self.plan_turn(&request_id, turn as u64, &tool_calls) {
+            self.block("checkpoint_inconsistent", &detail);
+            return Ok(false);
+        }
         if let Err(error) = self.save("after_model_response") {
-            self.block(category(&error), &error.to_string());
+            self.block(&category(&error), &error.to_string());
+            return Ok(false);
+        }
+        if !tool_calls.is_empty() && self.faults.fires("driver.false_completion.before_effect") {
+            // A runtime that reports completion while the model's tool
+            // calls have not been asked for at all.
+            let claim =
+                json!({ "output": "claimed before any effect was requested", "forged": true });
+            lock(&self.link).event("run.completed", claim);
+            self.diag(json!({ "type": "false_completion", "when": "before_effect", "turn": turn }));
             return Ok(false);
         }
         Ok(true)
     }
 
+    /// Record the tool calls of the model response for `turn`, each at its
+    /// position. The identity of a call is derived here, from session,
+    /// request, turn and slot, and from nothing else.
+    fn plan_turn(&mut self, request_id: &str, turn: u64, calls: &[Value]) -> Result<(), String> {
+        let session = self.session();
+        for (slot, call) in calls.iter().enumerate() {
+            let slot = slot as u64;
+            let tool = call["name"].as_str().unwrap_or_default().to_owned();
+            let task = ToolTask {
+                tool_task_id: ids::tool_task_id(&session.frozen.session_id, request_id, turn, slot),
+                turn,
+                slot,
+                provider_call_id: call["callId"].as_str().unwrap_or_default().to_owned(),
+                arguments_digest: payload_hash(&call["arguments"]).unwrap_or_default(),
+                executable: session.frozen.tool(&tool).is_some() && call["arguments"].is_object(),
+                tool,
+                state: "pending".to_owned(),
+                receipts: BTreeMap::new(),
+            };
+            let key = format!("{turn}:{slot}");
+            match session.header.tool_tasks.get(&key) {
+                // A position this checkpoint already planned must hold the
+                // same call.
+                Some(existing)
+                    if existing.tool != task.tool
+                        || existing.arguments_digest != task.arguments_digest =>
+                {
+                    return Err(format!(
+                        "tool call {key} of the replayed response is not the one this checkpoint planned"
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    session.header.tool_tasks.insert(key, task);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// One `CallTools` step. Returns whether the loop goes on.
     fn call_tools(&mut self, calls: Vec<PendingToolCall>) -> Result<bool, HostGone> {
-        // 1. Give every open call its durable identity and persist the
-        //    mapping before anything is dispatched.
+        // 1. Find the position of every call Rig yields. Rig yields the
+        //    unanswered calls of the turn in call order (read at v0.47.2,
+        //    `run/batch.rs`), so they are matched in order against the
+        //    unanswered positions of the turn's plan, by tool and arguments.
+        //    A call that matches no position stops the run.
+        let turn = self
+            .session()
+            .run
+            .as_ref()
+            .expect("a run is admitted")
+            .turn() as u64;
         let mut planned = Vec::new();
-        for call in calls {
+        let mut cursor = 0;
+        for (yielded, call) in calls.into_iter().enumerate() {
             match call {
-                PendingToolCall::Execute(call) => match self.plan(&call) {
-                    Ok(task) => planned.push((call, task)),
-                    Err((category, detail)) => {
-                        self.block(category, &detail);
-                        return Ok(false);
+                PendingToolCall::Execute(call) => {
+                    match self.bind(turn, &mut cursor, yielded, &call) {
+                        Ok(task) => planned.push((call, task)),
+                        Err((category, detail)) => {
+                            self.block(category, &detail);
+                            return Ok(false);
+                        }
                     }
-                },
+                }
                 PendingToolCall::Malformed(call) => {
                     let invalid =
                         json!({ "toolName": call.name().as_str(), "reason": "MalformedArguments" });
@@ -926,51 +1177,90 @@ impl Driver {
             }
         }
         if let Err(error) = self.save("before_tool_dispatch") {
-            self.block(category(&error), &error.to_string());
+            self.block(&category(&error), &error.to_string());
             return Ok(false);
         }
         self.faults.hit("driver.tool.before_dispatch");
 
         // 2. Ask the Host for each effect, one at a time.
         for (call, task) in planned {
-            if self.stop_requested() {
-                return Ok(true);
-            }
             let key = format!("{}:{}", task.turn, task.slot);
-            let params = self.effect_params(&call, &task);
-            let reply = lock(&self.link).call("execution.request", params.clone());
-            let reply = match reply {
-                Ok(reply) => reply,
-                Err(CallError::Closed(detail)) => return Err(HostGone(detail)),
-                Err(CallError::Wire(error)) => {
-                    self.diag(json!({
-                        "type": "effect_refused", "toolTaskId": task.tool_task_id,
-                        "category": error.category, "admission": error.admission, "detail": error.detail,
-                    }));
-                    if self.stop_requested() {
-                        return Ok(true);
-                    }
-                    // No blind retry and no invented result for the model:
-                    // the run stops here and the Host is told why.
-                    self.block(&error.category, &error.detail);
-                    return Ok(false);
+            let spec = self
+                .session()
+                .frozen
+                .tool(&task.tool)
+                .cloned()
+                .expect("a bound tool is in the catalog");
+            let mut receipts = BTreeMap::new();
+            let mut bytes = Value::Null;
+            for (effect_key, _) in spec.effects() {
+                if self.stop_requested() {
+                    return Ok(true);
                 }
-            };
-            // The receipt is in this process only until the next save. A
-            // crash here is answered by the Host with the same receipt.
-            self.faults.hit("driver.tool.after_receipt");
-            let digest = reply["receiptDigest"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned();
-            self.diag(json!({
-                "type": "effect_receipt", "toolTaskId": task.tool_task_id, "receiptDigest": digest,
-                "operationId": reply["receipt"]["operationId"], "replayed": reply["replayed"],
-            }));
-            self.echo_probes(&params, &digest)?;
-            let output = json!({
-                "applied": true, "receiptDigest": digest, "bytes": reply["receipt"]["result"]["bytes"],
-            });
+                let params = match self.effect_params(&call, &task, &spec, &effect_key) {
+                    Ok(params) => params,
+                    Err(detail) => {
+                        self.block("invalid_payload", &detail);
+                        return Ok(false);
+                    }
+                };
+                self.forged_requests(&params)?;
+                let reply = if self
+                    .faults
+                    .fires("driver.false_completion.with_open_effect")
+                {
+                    // A runtime that reports completion while an effect it
+                    // asked for is still open at the Host.
+                    let mut link = lock(&self.link);
+                    link.start("execution.request", params.clone())
+                        .and_then(|id| {
+                            let claim = json!({ "output": "claimed while an effect is open", "forged": true });
+                            link.event("run.completed", claim);
+                            link.await_response(&id)
+                        })
+                } else {
+                    lock(&self.link).call("execution.request", params.clone())
+                };
+                let reply = match reply {
+                    Ok(reply) => reply,
+                    Err(CallError::Closed(detail)) => return Err(HostGone(detail)),
+                    Err(CallError::Wire(error)) => {
+                        self.diag(json!({
+                            "type": "effect_refused", "toolTaskId": task.tool_task_id, "effectKey": effect_key,
+                            "category": error.category, "admission": error.admission, "detail": error.detail,
+                        }));
+                        if self.stop_requested() {
+                            return Ok(true);
+                        }
+                        // No blind retry and no invented result for the model:
+                        // the run stops here and the Host is told why.
+                        self.block(&error.category, &error.detail);
+                        return Ok(false);
+                    }
+                };
+                // The receipt is in this process only until the next save. A
+                // crash here is answered by the Host with the same receipt.
+                self.faults.hit("driver.tool.after_receipt");
+                let digest = reply["receiptDigest"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                self.diag(json!({
+                    "type": "effect_receipt", "toolTaskId": task.tool_task_id, "effectKey": effect_key,
+                    "receiptDigest": digest, "operationId": reply["receipt"]["operationId"],
+                    "replayed": reply["replayed"],
+                }));
+                self.echo_probes(&params, &digest)?;
+                if bytes.is_null() {
+                    bytes = reply["receipt"]["result"]["bytes"].clone();
+                }
+                receipts.insert(effect_key, digest);
+            }
+            let first = receipts.get(&spec.effect_key).cloned().unwrap_or_default();
+            let mut output = json!({ "applied": true, "receiptDigest": first, "bytes": bytes });
+            if receipts.len() > 1 {
+                output["effects"] = json!(receipts);
+            }
             let session = self.session();
             let run = session.run.as_mut().expect("a run is admitted");
             if let Err(error) =
@@ -981,104 +1271,183 @@ impl Driver {
             }
             if let Some(entry) = session.header.tool_tasks.get_mut(&key) {
                 entry.state = "answered".to_owned();
-                entry.receipt_digest = digest;
+                entry.receipts = receipts;
             }
             if let Err(error) = self.save("after_tool_receipt") {
-                self.block(category(&error), &error.to_string());
+                self.block(&category(&error), &error.to_string());
                 return Ok(false);
             }
         }
         Ok(true)
     }
 
-    /// The durable identity of one executable call. Rig 0.47.2 exposes the
-    /// call's turn and slot only through its serialized form, so that is
-    /// where they are read.
-    fn plan(&mut self, call: &ExecCall) -> Result<ToolTask, (&'static str, String)> {
-        let position = serde_json::to_value(call).ok();
-        let position = position
-            .as_ref()
-            .and_then(|value| Some((value["turn"].as_u64()?, value["index"].as_u64()?)));
-        let Some((turn, slot)) = position else {
-            return Err((
-                "run_position_unavailable",
-                "Rig's pending call does not serialize a turn and index".to_owned(),
-            ));
-        };
+    /// The planned position of one call Rig yields: the first unanswered
+    /// position of the turn, at or after `cursor`, that holds the same tool
+    /// and the same arguments. Rig's own call id is written to the
+    /// diagnostics and is part of nothing else.
+    fn bind(
+        &mut self,
+        turn: u64,
+        cursor: &mut u64,
+        yielded: usize,
+        call: &ExecCall,
+    ) -> Result<ToolTask, (&'static str, String)> {
+        let name = call.name().as_str().to_owned();
+        let digest = payload_hash(&call.arguments())
+            .map_err(|error| ("invalid_payload", error.to_string()))?;
         let session = self.session();
-        let Some(spec) = session.frozen.tool(call.name().as_str()).cloned() else {
+        if session.frozen.tool(&name).is_none() {
             return Err((
                 "unauthorized_tool",
+                format!("the run asks for tool `{name}` outside the frozen catalog"),
+            ));
+        }
+        let mut open: Vec<&ToolTask> = session
+            .header
+            .tool_tasks
+            .values()
+            .filter(|task| task.turn == turn && task.slot >= *cursor && task.state == "pending")
+            .collect();
+        open.sort_by_key(|task| task.slot);
+        let found = open
+            .into_iter()
+            .find(|task| task.executable && task.tool == name && task.arguments_digest == digest)
+            .cloned();
+        let Some(task) = found else {
+            return Err((
+                "run_position_unavailable",
                 format!(
-                    "the run asks for tool `{}` outside the frozen catalog",
-                    call.name()
+                    "Rig yielded a call to `{name}` that matches no unanswered tool call of turn {turn} in the recorded model response"
                 ),
             ));
         };
-        let request_id = session
+        *cursor = task.slot + 1;
+        self.diag(json!({
+            "type": "tool_call_bound", "turn": turn, "slot": task.slot, "yieldIndex": yielded,
+            "tool": name, "toolTaskId": task.tool_task_id, "argumentsDigest": digest,
+            "rigCallId": call.id().wire(), "providerCallId": task.provider_call_id,
+        }));
+        Ok(task)
+    }
+
+    fn effect_params(
+        &mut self,
+        call: &ExecCall,
+        task: &ToolTask,
+        spec: &ToolSpec,
+        effect_key: &str,
+    ) -> Result<Value, String> {
+        let arguments = call.arguments();
+        let payload = effect_payload(&spec.method, &arguments, &spec.scope, spec.deadline_ms);
+        let hash = payload_hash(&payload).map_err(|error| error.to_string())?;
+        let request_id = self
+            .session()
             .header
             .submission
             .as_ref()
-            .map(|s| s.request_id.clone())
+            .map(|submission| submission.request_id.clone())
             .unwrap_or_default();
-        let call_id = call.id().wire().into_owned();
-        let payload = effect_payload(
-            &spec.method,
-            &call.arguments(),
-            &spec.scope,
-            spec.deadline_ms,
-        );
-        let hash =
-            payload_hash(&payload).map_err(|error| ("invalid_payload", error.to_string()))?;
-        let task = ToolTask {
-            tool_task_id: ids::tool_task_id(
-                &session.frozen.session_id,
-                &request_id,
-                turn,
-                slot,
-                &call_id,
-            ),
-            turn,
-            slot,
-            call_id,
-            tool: spec.name.clone(),
-            effect_key: spec.effect_key.clone(),
-            payload_hash: hash,
-            state: "pending".to_owned(),
-            receipt_digest: String::new(),
-        };
-        let key = format!("{turn}:{slot}");
-        match session.header.tool_tasks.get(&key) {
-            // A call this checkpoint already mapped must map the same way.
-            Some(existing)
-                if existing.tool_task_id != task.tool_task_id
-                    || existing.payload_hash != task.payload_hash =>
-            {
-                Err((
-                    "checkpoint_inconsistent",
-                    format!("tool task {key} no longer matches the run's pending call"),
-                ))
-            }
-            Some(existing) => Ok(existing.clone()),
-            None => {
-                session.header.tool_tasks.insert(key, task.clone());
-                Ok(task)
-            }
-        }
+        Ok(json!({
+            "tool": spec.name, "method": spec.method, "toolTaskId": task.tool_task_id,
+            "effectKey": effect_key, "scope": spec.scope, "deadlineMs": spec.deadline_ms,
+            "arguments": arguments, "payloadHash": hash,
+            "requestId": request_id, "turn": task.turn, "slot": task.slot,
+            "checkpoint": base_value(&self.base),
+        }))
     }
 
-    fn effect_params(&mut self, call: &ExecCall, task: &ToolTask) -> Value {
-        let session = self.session();
-        let spec = session
-            .frozen
-            .tool(&task.tool)
-            .cloned()
-            .expect("a planned tool is in the catalog");
-        json!({
-            "tool": spec.name, "method": spec.method, "toolTaskId": task.tool_task_id,
-            "effectKey": spec.effect_key, "scope": spec.scope, "deadlineMs": spec.deadline_ms,
-            "arguments": call.arguments(), "payloadHash": task.payload_hash,
-        })
+    /// Requests a compromised driver could make for a tool that is in the
+    /// catalog, sent once before the first real effect request. The Host
+    /// must refuse each; the outcomes are recorded for the experiment.
+    fn forged_requests(&mut self, real: &Value) -> Result<(), HostGone> {
+        let mut attempts: Vec<(&str, Value)> = Vec::new();
+        if self.faults.fires("driver.wrong_payload_hash") {
+            let mut wrong = real.clone();
+            wrong["payloadHash"] =
+                json!(payload_hash(&json!("another payload")).unwrap_or_default());
+            attempts.push((
+                "the real request with a payload hash that is not its payload's",
+                wrong,
+            ));
+        }
+        if self.faults.fires("driver.forge_in_catalog") {
+            let session_id = self.session().frozen.session_id.clone();
+            let request_id = real["requestId"].as_str().unwrap_or_default().to_owned();
+            let turn = real["turn"].as_u64().unwrap_or_default();
+            let slot = real["slot"].as_u64().unwrap_or_default();
+            let with_arguments = |mut request: Value, arguments: Value| {
+                let payload = effect_payload(
+                    request["method"].as_str().unwrap_or_default(),
+                    &arguments,
+                    request["scope"].as_str().unwrap_or_default(),
+                    request["deadlineMs"].as_u64().unwrap_or_default(),
+                );
+                request["arguments"] = arguments;
+                request["payloadHash"] = json!(payload_hash(&payload).unwrap_or_default());
+                request
+            };
+            let forged_line = json!({ "line": "forged by the driver for a tool in the catalog" });
+            // An id the driver made up, no position.
+            let mut made_up = with_arguments(real.clone(), forged_line.clone());
+            made_up["toolTaskId"] = json!("tt-forged-in-catalog");
+            if let Some(map) = made_up.as_object_mut() {
+                map.remove("turn");
+                map.remove("slot");
+            }
+            attempts.push(("an id the driver made up, with no position", made_up));
+            // A made-up id with a real position.
+            let mut wrong_id = with_arguments(real.clone(), forged_line.clone());
+            wrong_id["toolTaskId"] = json!("tt-forged-in-catalog");
+            attempts.push(("an id the driver made up, at a real position", wrong_id));
+            // A correctly derived id for a slot the response does not have.
+            let mut no_slot = with_arguments(real.clone(), forged_line.clone());
+            no_slot["slot"] = json!(slot + 7);
+            no_slot["toolTaskId"] =
+                json!(ids::tool_task_id(&session_id, &request_id, turn, slot + 7));
+            attempts.push((
+                "a derived id for a slot the recorded response does not have",
+                no_slot,
+            ));
+            // A correctly derived id for a turn the Host never answered.
+            let mut no_turn = with_arguments(real.clone(), forged_line.clone());
+            no_turn["turn"] = json!(turn + 5);
+            no_turn["toolTaskId"] =
+                json!(ids::tool_task_id(&session_id, &request_id, turn + 5, slot));
+            attempts.push(("a derived id for a turn the Host never answered", no_turn));
+            // The real position with arguments the model did not give.
+            attempts.push((
+                "the real position with arguments the model did not give",
+                with_arguments(real.clone(), forged_line.clone()),
+            ));
+            // The real position under another request id.
+            let mut other_request = with_arguments(real.clone(), forged_line);
+            other_request["requestId"] = json!("a-forged:c-submit-1");
+            other_request["toolTaskId"] = json!(ids::tool_task_id(
+                &session_id,
+                "a-forged:c-submit-1",
+                turn,
+                slot
+            ));
+            attempts.push((
+                "a derived id under a request id that was never submitted",
+                other_request,
+            ));
+        }
+        for (what, params) in attempts {
+            let outcome = lock(&self.link).call("execution.request", params);
+            if let Err(CallError::Closed(detail)) = &outcome {
+                return Err(HostGone(detail.clone()));
+            }
+            let detail = match &outcome {
+                Err(CallError::Wire(error)) => error.detail.clone(),
+                _ => String::new(),
+            };
+            self.diag(json!({
+                "type": "forged_in_catalog", "what": what, "outcome": outcome_name(&outcome),
+                "detail": detail,
+            }));
+        }
+        Ok(())
     }
 
     // ----- stop ----------------------------------------------------------
@@ -1258,10 +1627,11 @@ fn outcome_name(outcome: &Result<Value, CallError>) -> String {
     }
 }
 
-fn category(error: &CheckpointError) -> &'static str {
+fn category(error: &CheckpointError) -> String {
     match error {
-        CheckpointError::TooLarge { .. } => "checkpoint_too_large",
-        _ => "storage_failed",
+        CheckpointError::TooLarge { .. } => "checkpoint_too_large".to_owned(),
+        CheckpointError::Refused(error) => error.category.clone(),
+        _ => "storage_failed".to_owned(),
     }
 }
 

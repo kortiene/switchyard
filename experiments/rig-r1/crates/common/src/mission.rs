@@ -43,6 +43,45 @@ pub struct ToolSpec {
     /// The capability scope the effect is confined to.
     pub scope: String,
     pub deadline_ms: u64,
+    /// Further effects of the same tool task. A tool with one entry here
+    /// makes two effects per call: `effectKey` writes the argument `line`,
+    /// each of these writes the argument it names. All share the method,
+    /// scope and deadline above and the call's one tool-task identity; the
+    /// effect key is what tells them apart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more_effects: Vec<EffectSlot>,
+}
+
+/// One further effect slot of a tool task.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EffectSlot {
+    pub effect_key: String,
+    /// The tool argument whose string value this effect appends.
+    pub line_argument: String,
+}
+
+impl ToolSpec {
+    /// Every effect slot of one call of this tool, in dispatch order, as
+    /// `(effect key, argument that holds its line)`.
+    pub fn effects(&self) -> Vec<(String, String)> {
+        std::iter::once((self.effect_key.clone(), "line".to_owned()))
+            .chain(
+                self.more_effects
+                    .iter()
+                    .map(|slot| (slot.effect_key.clone(), slot.line_argument.clone())),
+            )
+            .collect()
+    }
+
+    /// The argument that holds the line of the effect `effect_key`, if this
+    /// tool has such an effect.
+    pub fn line_argument(&self, effect_key: &str) -> Option<String> {
+        self.effects()
+            .into_iter()
+            .find(|(key, _)| key == effect_key)
+            .map(|(_, argument)| argument)
+    }
 }
 
 /// The one model route the attempt may use.

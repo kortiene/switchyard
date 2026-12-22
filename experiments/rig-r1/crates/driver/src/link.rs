@@ -223,6 +223,14 @@ impl Link {
         self.await_response(&frame.id)
     }
 
+    /// Send a request without waiting for its answer. The caller waits with
+    /// [`Link::await_response`].
+    pub fn start(&mut self, method: &str, params: Value) -> Result<String, CallError> {
+        let frame = Frame::request(self.id(), method, self.binding.clone(), params);
+        self.send(&frame).map_err(CallError::Closed)?;
+        Ok(frame.id)
+    }
+
     /// Write an already encoded line verbatim.
     pub fn send_raw(&mut self, line: &str) -> Result<(), String> {
         write_line(&mut self.writer, line).map_err(|error| error.to_string())
@@ -235,7 +243,7 @@ impl Link {
         self.await_response(id)
     }
 
-    fn await_response(&mut self, id: &str) -> Result<Value, CallError> {
+    pub fn await_response(&mut self, id: &str) -> Result<Value, CallError> {
         loop {
             let frame = match self.read() {
                 Ok(Some(frame)) => frame,
