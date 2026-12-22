@@ -1325,11 +1325,26 @@ mod os {
         ///
         /// An entered row, a row that was never released and a row that
         /// names no supervisor are proved as they were.
+        ///
+        /// Before `supervisor_alive` is returned, the leaf is killed once
+        /// more. The kill before the wait found it empty, and a supervisor
+        /// that started its launcher during the wait and now reads its
+        /// output is alive over a running workload. That kill claims no
+        /// proof: what is returned is the unproven document, because the
+        /// supervisor can still start a launcher. It is what the next
+        /// reconcile does first, made here so that the workload does not
+        /// run on until then. The kill returns when the leaf reads empty,
+        /// within the five seconds of any proof, and neither its result nor
+        /// its failure is used.
         fn prove_unsupervised_writer(
             &self,
             effect: &crate::persistence::linux_execution::LinuxEffectRecord,
         ) -> Result<serde_json::Value> {
-            self.prove_cancelled_start(effect)
+            let proof = self.prove_cancelled_start(effect)?;
+            if proof.get("reason").and_then(serde_json::Value::as_str) == Some("supervisor_alive") {
+                let _ = self.prove_effect(effect);
+            }
+            Ok(proof)
         }
 
         fn complete_start_cancelled(
@@ -3883,6 +3898,168 @@ mod os {
             (true, "populated 0\n"),
             "the stored proof is the one made before the supervisor filled the leaf: {proof}"
         );
+    }
+
+    /// A supervisor that is still there after the wait can have put its
+    /// launcher in the leaf during the wait: one whose workload is running
+    /// stays alive, because it reads that workload's output before it stops
+    /// it. The kill the reconcile made before the wait found the leaf empty.
+    /// So the reconcile kills the leaf once more before it stores
+    /// `supervisor_alive`, and returns over no process it has seen. The
+    /// stored proof stays unproven: the supervisor can still start one.
+    ///
+    /// The leaf is a real cgroup, because the kill has to be the kernel's.
+    /// So the test needs a delegated cgroup (`SWITCHYARD_CGROUP_ROOT`) and
+    /// fails without one, as the Linux execution suite does.
+    ///
+    /// No sleep orders it. A process enters the leaf only after the
+    /// reconcile has been seen to read the leaf's `cgroup.events` (an
+    /// inotify event on that file). Had anything been in the leaf before
+    /// that read, `pids.peak` would not be 0. If the read is never seen,
+    /// nothing enters the leaf, which fails the test.
+    ///
+    /// By reading, the reconcile reads the leaf once before it waits. Were
+    /// it to read it twice, the second read would find the process and the
+    /// kill made before the wait would end it, and this test would no longer
+    /// show the kill made after the wait.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_reconcile_kills_what_entered_the_leaf_before_it_stores_supervisor_alive() {
+        use rustix::fs::inotify;
+        use std::io::Read;
+        use std::os::unix::process::ExitStatusExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// Ends what the test started and removes the leaf, also when an
+        /// assertion fails.
+        struct Leaf {
+            path: PathBuf,
+            process: Child,
+            supervisor: Child,
+        }
+        impl Drop for Leaf {
+            fn drop(&mut self) {
+                for child in [&mut self.process, &mut self.supervisor] {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                let _ = fs::write(self.path.join("cgroup.kill"), "1\n");
+                for _ in 0..200 {
+                    if fs::remove_dir(&self.path).is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        let populated = |events: &str| -> Option<String> {
+            events
+                .lines()
+                .find_map(|line| line.strip_prefix("populated ").map(str::to_string))
+        };
+
+        let root = std::env::var("SWITCHYARD_CGROUP_ROOT")
+            .expect("SWITCHYARD_CGROUP_ROOT is required: this test kills a real cgroup leaf");
+        let root = fs::canonicalize(root).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, mission, id, _) = reopened_over_a_writer(dir.path(), "released start");
+        let config = LinuxExecutionConfig {
+            cgroup_root: root.clone(),
+            ..host.linux.as_ref().unwrap().config.clone()
+        };
+        host.linux = Some(LinuxSession::new(config));
+        let name = format!("tn2-{}-{}", std::process::id(), crate::domain::now_ms());
+        let identity = cgroup::create_leaf(&root, &name).unwrap();
+        let mut leaf = Leaf {
+            path: identity.path.clone(),
+            // Not in the leaf yet.
+            process: Command::new("sleep").arg("60").spawn().unwrap(),
+            // Stands in for a supervisor that outlives the wait.
+            supervisor: Command::new("sleep").arg("60").spawn().unwrap(),
+        };
+        rusqlite::Connection::open(dir.path().join("mission.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE linux_execution_effects
+                 SET cgroup_path=?1, cgroup_dev=?2, cgroup_ino=?3, boot_id=?4,
+                     launcher_pid=?5, launcher_start=?6",
+                rusqlite::params![
+                    identity.path.to_str().unwrap(),
+                    i64::try_from(identity.dev).unwrap(),
+                    i64::try_from(identity.ino).unwrap(),
+                    identity.boot_id,
+                    leaf.supervisor.id(),
+                    start_time(leaf.supervisor.id()).unwrap()
+                ],
+            )
+            .unwrap();
+
+        let watch = inotify::init(inotify::CreateFlags::CLOEXEC).unwrap();
+        inotify::add_watch(
+            &watch,
+            identity.path.join("cgroup.events"),
+            inotify::WatchFlags::CLOSE_NOWRITE,
+        )
+        .unwrap();
+        let mut watch = fs::File::from(watch);
+        let returned = std::sync::Arc::new(AtomicBool::new(false));
+        let (path, over, entering) = (identity.path.clone(), returned.clone(), leaf.process.id());
+        // What a supervisor does that reads its GO during the wait and then
+        // stays to read the output of what it started, from the reconcile's
+        // first read of the leaf on: it puts a process in the leaf.
+        let supervisor_acts = std::thread::spawn(move || {
+            let mut event = [0u8; 64];
+            let seen = watch.read(&mut event).unwrap();
+            assert_ne!(seen, 0, "the watch on the leaf ended");
+            if over.load(Ordering::SeqCst) {
+                return None;
+            }
+            let peak = fs::read_to_string(path.join("pids.peak")).unwrap();
+            fs::write(path.join("cgroup.procs"), entering.to_string()).unwrap();
+            Some(peak)
+        });
+
+        host.reconcile_execution(&mission).unwrap();
+        returned.store(true, Ordering::SeqCst);
+        // The leaf as the reconcile left it. This read also wakes the thread
+        // above, should it never have seen one.
+        let events = fs::read_to_string(identity.path.join("cgroup.events")).unwrap();
+        let procs = fs::read_to_string(identity.path.join("cgroup.procs")).unwrap();
+        let peak = supervisor_acts.join().unwrap().expect(
+            "the reconcile returned and was never seen to read the leaf, so nothing entered it",
+        );
+        assert_eq!(
+            peak.trim(),
+            "0",
+            "a process was in the leaf before the reconcile first read it"
+        );
+        // The supervisor is still there, and the stored record says so.
+        assert!(
+            leaf.supervisor.try_wait().unwrap().is_none(),
+            "the stand-in supervisor ended"
+        );
+        let effect = host.store.linux_effect(&id).unwrap().unwrap();
+        assert_eq!(effect.state, "uncertain");
+        assert!(effect.receipt_json.is_none());
+        let proof: Value =
+            serde_json::from_str(effect.quiescence_json.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            (proof["proven"].as_bool(), proof["reason"].as_str()),
+            (Some(false), Some("supervisor_alive")),
+            "{proof}"
+        );
+        // What entered the leaf during the wait was killed before that
+        // record was returned.
+        assert_eq!(
+            (populated(&events).as_deref(), procs.as_str()),
+            (Some("0"), ""),
+            "the reconcile stored `supervisor_alive` and returned over a process in the \
+             leaf that it had not killed"
+        );
+        let peak = fs::read_to_string(identity.path.join("pids.peak")).unwrap();
+        assert_ne!(peak.trim(), "0", "nothing entered the leaf");
+        let status = leaf.process.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
     }
 
     /// One `process.cancel` of `start_id` as the agent sends it, and the id
