@@ -1571,8 +1571,8 @@ fn nix_signal(pid: u32, name: &str) {
 /// Node runs a `--require` preload in every worker thread as well as in the
 /// main thread, which `guard.cjs` relies on. Without the `isMainThread` test
 /// each worker would start one more worker. The leaf would then gain a
-/// spinning thread and its memory every second or so, and would run into its
-/// memory, descriptor, or task limit at about the time the CPU cap is due.
+/// spinning thread and its memory about every two seconds, and would run into
+/// its memory, descriptor, or task limit at about the time the CPU cap is due.
 /// With the test there is one worker for the life of the bridge.
 const CPU_SPIN_PRELOAD: &str = "'use strict';\n\
      const { Worker, isMainThread } = require('node:worker_threads');\n\
@@ -1640,15 +1640,53 @@ fn bridge_cpu_usage(host: &Host, mission: &str) -> Duration {
 
 /// What the bridge leaf says about itself, for a failure message: the CPU it
 /// used, and whether it ran into its memory or task limit. The leaf outlives
-/// the bridge, so this still reads after a stop. A file that cannot be read
-/// is reported as its error.
+/// the bridge, so this still reads after a stop.
+///
+/// It is built inside the message of a failing assertion, so it must not
+/// panic: a panic there would replace the failure it describes. A snapshot
+/// that cannot be read is reported as its error, and the rest is
+/// `leaf_report`.
 fn bridge_leaf_report(host: &Host, mission: &str) -> String {
-    let leaf = bridge_leaf(host, mission);
+    match host.snapshot(mission) {
+        Ok(snapshot) => leaf_report(&snapshot.to_json()),
+        Err(error) => format!("no snapshot to find the bridge leaf in: {error}"),
+    }
+}
+
+/// The report of the leaf `snapshot` names. A snapshot that names no leaf
+/// and a file that cannot be read are reported as text.
+fn leaf_report(snapshot: &Value) -> String {
+    let Some(leaf) = snapshot["piHost"]["lifecycle"]["cgroup"]["path"].as_str() else {
+        return "the snapshot names no bridge leaf".into();
+    };
+    let leaf = std::path::Path::new(leaf);
     ["cpu.stat", "memory.events", "pids.events"]
         .iter()
         .map(|name| format!("{name}: {:?}", fs::read_to_string(leaf.join(name))))
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+/// The leaf report is text whatever the snapshot holds. It needs no bridge.
+#[test]
+fn the_bridge_leaf_report_is_text_for_a_snapshot_with_no_leaf() {
+    let missing = "the snapshot names no bridge leaf";
+    assert_eq!(leaf_report(&serde_json::json!({})), missing);
+    assert_eq!(
+        leaf_report(&serde_json::json!({"piHost": {"lifecycle": {"cgroup": {"path": 7}}}})),
+        missing
+    );
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("cpu.stat"), "usage_usec 5\n").unwrap();
+    let report = leaf_report(&serde_json::json!({
+        "piHost": {"lifecycle": {"cgroup": {"path": dir.path()}}}
+    }));
+    assert!(
+        report.contains(r#"cpu.stat: Ok("usage_usec 5\n")"#),
+        "{report}"
+    );
+    assert!(report.contains("memory.events: Err("), "{report}");
+    assert!(report.contains("pids.events: Err("), "{report}");
 }
 
 fn bridge_cpu_rlimit_seconds(host: &Host, mission: &str) -> u64 {
