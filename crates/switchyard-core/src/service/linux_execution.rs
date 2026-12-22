@@ -3787,13 +3787,25 @@ mod os {
     /// The supervisor of a dead host does leave its launcher running: it can
     /// end at its entry announcement, before it stops what it started.
     ///
-    /// One sleep puts the supervisor's end after the reconcile's first look
-    /// at the leaf. On a machine so slow that the look comes later, the test
-    /// still passes, and then shows nothing about the second proof. A wait
-    /// shorter than that sleep fails it.
+    /// No sleep orders it. The leaf is filled, and the supervisor ended,
+    /// only after the reconcile has been seen to read the leaf's
+    /// `cgroup.events` (an inotify event on that file). Until then that file
+    /// says `populated 0` and nothing has been killed, and the test asserts
+    /// both. If that read is never seen, the leaf is never filled and the
+    /// test fails.
+    ///
+    /// By reading, the reconcile reads the leaf once before it waits. Were
+    /// it to read it twice, the second read would find the leaf filled, and
+    /// this test would no longer tell the two proofs apart. It does not fix
+    /// the length of the wait either: with a wait of zero its result depends
+    /// on whether the supervisor has ended before the reconcile looks for it.
     #[cfg(all(test, feature = "pi-contract"))]
     #[test]
     fn pi_linux_reconcile_proves_again_after_the_supervisor_it_waited_for_is_gone() {
+        use rustix::fs::inotify;
+        use std::io::Read;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         let dir = tempfile::tempdir().unwrap();
         let (mut host, mission, id, leaf) = reopened_over_a_writer(dir.path(), "released start");
         let mut supervisor = Command::new("sleep").arg("60").spawn().unwrap();
@@ -3806,27 +3818,59 @@ mod os {
             )
             .unwrap();
         assert!(!leaf.path.join("cgroup.kill").exists());
-        let returned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watch = inotify::init(inotify::CreateFlags::CLOEXEC).unwrap();
+        inotify::add_watch(
+            &watch,
+            leaf.path.join("cgroup.events"),
+            inotify::WatchFlags::CLOSE_NOWRITE,
+        )
+        .unwrap();
+        let mut watch = fs::File::from(watch);
+        let returned = std::sync::Arc::new(AtomicBool::new(false));
         let (path, over) = (leaf.path.clone(), returned.clone());
-        // The supervisor fills the leaf and ends. The leaf empties when it is
-        // killed, as a cgroup does.
+        // What the supervisor of a dead host does, from the reconcile's first
+        // read of the leaf on: it fills the leaf and ends. The leaf empties
+        // when it is killed, as a cgroup does.
         let leaf_and_supervisor = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(500));
+            let mut event = [0u8; 64];
+            let seen = watch.read(&mut event).unwrap();
+            assert_ne!(seen, 0, "the watch on the leaf ended");
+            if over.load(Ordering::SeqCst) {
+                let _ = supervisor.kill();
+                let _ = supervisor.wait();
+                return None;
+            }
+            // The leaf as that first read found it.
+            let first = (
+                fs::read_to_string(path.join("cgroup.events")).unwrap(),
+                path.join("cgroup.kill").exists(),
+            );
             fs::write(path.join("cgroup.events"), "populated 1\n").unwrap();
             supervisor.kill().unwrap();
             supervisor.wait().unwrap();
             while !path.join("cgroup.kill").exists() {
-                if over.load(std::sync::atomic::Ordering::SeqCst) {
-                    return;
+                if over.load(Ordering::SeqCst) {
+                    return Some(first);
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
             fs::write(path.join("cgroup.events"), "populated 0\n").unwrap();
+            Some(first)
         });
 
         host.reconcile_execution(&mission).unwrap();
-        returned.store(true, std::sync::atomic::Ordering::SeqCst);
-        leaf_and_supervisor.join().unwrap();
+        returned.store(true, Ordering::SeqCst);
+        // The leaf as the reconcile left it. This read also wakes the thread
+        // above, should it never have seen one.
+        let events = fs::read_to_string(leaf.path.join("cgroup.events")).unwrap();
+        let first = leaf_and_supervisor.join().unwrap().expect(
+            "the reconcile returned and was never seen to read the leaf, so the leaf was never filled",
+        );
+        assert_eq!(
+            first,
+            ("populated 0\n".to_string(), false),
+            "the leaf was filled or killed before the reconcile first read it"
+        );
 
         let effect = host.store.linux_effect(&id).unwrap().unwrap();
         assert_eq!(effect.state, "uncertain");
@@ -3835,11 +3879,8 @@ mod os {
         assert_eq!(proof["proven"], true, "{proof}");
         assert_eq!(proof["populated"], 0, "{proof}");
         assert_eq!(
-            (
-                leaf.path.join("cgroup.kill").exists(),
-                fs::read_to_string(leaf.path.join("cgroup.events")).unwrap()
-            ),
-            (true, "populated 0\n".to_string()),
+            (leaf.path.join("cgroup.kill").exists(), events.as_str()),
+            (true, "populated 0\n"),
             "the stored proof is the one made before the supervisor filled the leaf: {proof}"
         );
     }
