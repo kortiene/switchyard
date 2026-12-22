@@ -9,6 +9,7 @@ resolver = "3"
 members = [
     "crates/common",
     "crates/fixture",
+    "crates/host",
 ]
 
 [workspace.package]

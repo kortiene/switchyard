@@ -1,0 +1,32 @@
+{
+  "missionId": "m-rig-r1",
+  "attemptId": "a-1",
+  "sessionId": "s-1",
+  "prompt": "Append the synthetic line to the fixture log, then report.",
+  "preamble": "You are a synthetic test agent. Nothing here is real.",
+  "maxTurns": 4,
+  "tools": [
+    {
+      "name": "fixture_append",
+      "description": "Append one line to the controlled fixture log.",
+      "parameters": {
+        "type": "object",
+        "properties": { "line": { "type": "string" } },
+        "required": ["line"]
+      },
+      "method": "fixture.append",
+      "effectKey": "append",
+      "scope": "fixture/target.log",
+      "deadlineMs": 5000
+    }
+  ],
+  "model": { "route": "stub://model/synthetic-1", "label": "synthetic-1" },
+  "limits": { "maxModelRequests": 8, "maxCheckpointBytes": 262144, "abortDeadlineMs": 2000 },
+  "policy": { "resendUncertainModelRequests": false },
+  "script": {
+    "turns": [
+      { "toolCalls": [ { "callId": "call-1", "name": "fixture_append", "arguments": { "line": "synthetic line one" } } ] },
+      { "text": "done: one line appended" }
+    ]
+  }
+}
