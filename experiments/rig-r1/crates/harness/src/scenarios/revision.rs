@@ -1690,9 +1690,175 @@ pub fn r29(r: &mut Report, bins: &Bins) -> Result<(), String> {
         );
     }
 
+    // (e) What the driver can reach through libc. Rig compiles a loopback
+    //     listener and a browser launcher into its library with every
+    //     feature off. Whether they are in the driver is a question about
+    //     the linked file: what a program calls in libc is listed in the
+    //     undefined entries of its dynamic symbol table.
+    let watched = |path: &Path| -> Result<Vec<String>, String> {
+        Ok(imports(path)?
+            .into_iter()
+            .filter(|name| NETWORK_AND_PROCESS.contains(&name.as_str()))
+            .collect())
+    };
+    for (label, path) in [
+        ("default rig-driver", &bins.driver),
+        ("fault rig-driver", &bins.fault_driver),
+    ] {
+        r.eq(
+            &format!("e: {label} imports no socket or process-creation function of libc"),
+            json!(watched(path)?),
+            json!([]),
+        );
+    }
+    let driver_imports = imports(&bins.driver)?;
+    r.eq(
+        "e: control: the same reading finds what the driver does import (getenv, write, rename)",
+        json!(
+            ["getenv", "write", "rename"]
+                .iter()
+                .map(|name| driver_imports.iter().any(|found| found == name))
+                .collect::<Vec<_>>()
+        ),
+        json!([true, true, true]),
+    );
+    let host = watched(&bins.host)?;
+    r.eq(
+        "e: control: the same reading finds what the Host starts the driver with (execvp, posix_spawnp)",
+        json!(
+            ["execvp", "posix_spawnp"]
+                .iter()
+                .map(|name| host.iter().any(|found| found == name))
+                .collect::<Vec<_>>()
+        ),
+        json!([true, true]),
+    );
+    r.observe(
+        "number of names the default driver binary imports",
+        driver_imports.len(),
+    );
+    r.observe(
+        "functions of the watched list that the Host binary imports",
+        json!(host),
+    );
+    r.observe(
+        "provider strings found in the default driver binary",
+        json!(
+            [
+                "xdg-open",
+                "OPENAI_API_KEY",
+                "ANTHROPIC_API_KEY",
+                "api.openai.com",
+                "api.anthropic.com"
+            ]
+            .iter()
+            .filter(|needle| contains(&bins.driver, needle))
+            .collect::<Vec<_>>()
+        ),
+    );
+
     r.limit("A cleared environment keeps the Host's variables from the driver process. It confines nothing else: the driver has the Host's user, working directory, file system and network namespace. No operating-system boundary is put around the driver here.");
-    r.limit("Rig's provider clients, their environment reads and a loopback OAuth listener are compiled into the driver (see DEPENDENCIES.md). This experiment shows they are given no variable to read; it does not show they cannot be reached.");
+    r.limit("Rig compiles its provider modules with every feature off, among them a loopback listener, a browser launcher and reads of API-key variables. Check (e) shows the linker left every socket and process-creation function out of this driver; provider tables and their strings are in it (see DEPENDENCIES.md). That is a property of what this driver calls, not a rule: a raw system call needs no libc function, and nothing confines the driver.");
     Ok(())
+}
+
+/// libc functions that create or use a socket, or start a program.
+const NETWORK_AND_PROCESS: &[&str] = &[
+    "socket",
+    "socketpair",
+    "bind",
+    "listen",
+    "accept",
+    "accept4",
+    "connect",
+    "sendto",
+    "sendmsg",
+    "recvfrom",
+    "recvmsg",
+    "getaddrinfo",
+    "execve",
+    "execv",
+    "execvp",
+    "execvpe",
+    "fexecve",
+    "fork",
+    "vfork",
+    "posix_spawn",
+    "posix_spawnp",
+    "system",
+    "popen",
+];
+
+/// One little-endian unsigned field of `bytes`.
+fn le(bytes: &[u8], offset: usize, width: usize) -> Option<usize> {
+    let field = bytes.get(offset..offset.checked_add(width)?)?;
+    let mut value: u64 = 0;
+    for (index, byte) in field.iter().enumerate() {
+        value |= u64::from(*byte) << (8 * index);
+    }
+    usize::try_from(value).ok()
+}
+
+/// The names an ELF file imports: the undefined entries of its dynamic
+/// symbol table (what `nm -D --undefined-only` prints). 64-bit little-endian
+/// files only, which is what this workspace builds on Linux. The harness
+/// reads the file itself, so no tool is needed.
+fn imports(path: &Path) -> Result<Vec<String>, String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let malformed = || {
+        format!(
+            "{}: not a 64-bit little-endian ELF file with a dynamic symbol table",
+            path.display()
+        )
+    };
+    if bytes.get(..6) != Some(&[0x7f, b'E', b'L', b'F', 2, 1][..]) {
+        return Err(malformed());
+    }
+    // File header: where the section headers are, their size and number.
+    let table = le(&bytes, 0x28, 8).ok_or_else(malformed)?;
+    let entry = le(&bytes, 0x3a, 2).ok_or_else(malformed)?;
+    let count = le(&bytes, 0x3c, 2).ok_or_else(malformed)?;
+    let section = |index: usize, field: usize, width: usize| {
+        le(
+            &bytes,
+            table
+                .checked_add(index.checked_mul(entry)?)?
+                .checked_add(field)?,
+            width,
+        )
+    };
+    // Section type 11 is the dynamic symbol table; its `link` field names
+    // the string table its names are in.
+    let dynsym = (0..count)
+        .find(|index| section(*index, 4, 4) == Some(11))
+        .ok_or_else(malformed)?;
+    let symbols = section(dynsym, 24, 8).ok_or_else(malformed)?;
+    let size = section(dynsym, 32, 8).ok_or_else(malformed)?;
+    let strings = section(dynsym, 40, 4).ok_or_else(malformed)?;
+    let names = section(strings, 24, 8).ok_or_else(malformed)?;
+    let mut found = Vec::new();
+    for index in 0..size / 24 {
+        // One symbol: name offset (4 bytes), info, other, then the section
+        // it is defined in (2 bytes at offset 6); 0 means undefined.
+        let symbol = symbols.checked_add(index * 24).ok_or_else(malformed)?;
+        let name = le(&bytes, symbol, 4).ok_or_else(malformed)?;
+        let defined_in = le(&bytes, symbol + 6, 2).ok_or_else(malformed)?;
+        if defined_in != 0 || name == 0 {
+            continue;
+        }
+        let text = names
+            .checked_add(name)
+            .and_then(|start| bytes.get(start..))
+            .ok_or_else(malformed)?;
+        let end = text
+            .iter()
+            .position(|byte| *byte == 0)
+            .ok_or_else(malformed)?;
+        found.push(String::from_utf8_lossy(&text[..end]).into_owned());
+    }
+    found.sort();
+    found.dedup();
+    Ok(found)
 }
 
 /// Whether the file holds `needle`, by `grep -c -a -F`: a second program

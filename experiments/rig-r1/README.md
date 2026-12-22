@@ -6,9 +6,10 @@ Switchyard workspace depends on it.
 
 The question it answers: can Rig 0.47.2's host-driven loop (`AgentRun`) be
 run as a driver process under a Host that owns every effect, and recover
-after a crash without losing or repeating a write? It runs fifteen
-experiments (plus three extras) against two real processes and reports what
-was observed, including where the answer is "no" or "unknown".
+after a crash without losing or repeating a write? It runs thirty
+experiments against two real processes (the fifteen the issue asks for,
+three extras, and twelve added by revision 2) and reports what was observed,
+including where the answer is "no" or "unknown".
 
 Revision 2 followed an independent review of the first version. It changed
 the protocol where the review showed a write could be repeated or a mission
@@ -69,10 +70,12 @@ There are two builds of `rig-host` and `rig-driver`:
 | default | `cargo build --locked` | `<target>/debug/` | No fault point, no fault variable read, no way round the Host's model gateway. The driver is started with an empty environment. |
 | fault | `cargo build --locked -p rig-r1-host -p rig-r1-driver --features rig-r1-host/fault-injection,rig-r1-driver/fault-injection --target-dir <target>/faults` | `<target>/faults/debug/` | The same code with the named fault points and probes compiled in. Used by an experiment only for a run that arms one. |
 
-The tests and `run-experiments.sh` build both (the harness runs the two
-`cargo build --locked` commands itself, into the target directory its own
-executable is in, so `CARGO_TARGET_DIR` is honoured). A run that arms no
-fault uses the default binaries. Both builds report the same runtime
+Both are built before any experiment runs. Under `cargo test` the harness
+runs the two `cargo build --locked` commands itself, into the target
+directory its own executable is in. `run-experiments.sh` runs them into the
+target directory `cargo metadata` reports. Either way `CARGO_TARGET_DIR` is
+honoured. A run that arms no fault uses the default binaries. Both builds
+report the same runtime
 fingerprint: a mission crashed under the fault build resumes under the
 default build, which is what the experiments do.
 
@@ -106,8 +109,9 @@ A check that fails makes its experiment `FAIL` and the run exit 1. A
 scenario that panics or cannot be set up is a `FAIL` with a report too, and
 the remaining experiments still run; `results.json` is written either way.
 Nothing is retried. The experiment tests need no network and no privileges.
-The thirty experiments take about eighty seconds together. Most take under
-four seconds; the longest are r22 (about eleven seconds: ten crash windows),
+The thirty experiments take about seventy-five seconds together. Most take
+under four seconds; the longest are r22 (about ten seconds: ten crash
+windows),
 e10 (about seven: one of its cases waits longer than the Host waits for a
 driver to close), r27 and e11.
 
@@ -311,7 +315,7 @@ in `crates/harness/src/scenarios/`. Each starts from a fresh state directory.
 | r26 | An uncertain attempt counts against the budget | The provider receives exactly as many requests as the frozen limit allows when one attempt is uncertain and re-sent. |
 | r27 | A lost, altered or removed ledger tail | The last record altered, removed, cut short; the head record removed; a torn append; a kill between a record and its head; a record of an unknown type. |
 | r28 | A write racing the stop | An effect past its last cancel check when the stop arrives writes once; the Host records its receipt before it records quiescence. |
-| r29 | The default build cannot be armed by environment | The default binaries with the fault variables set; the environment block of the process the Host starts; the variable names looked for in the binaries. |
+| r29 | The default build cannot be armed by environment | The default binaries with the fault variables set; the environment block of the process the Host starts; the variable names looked for in the binaries; the libc functions the driver binary imports (no socket, no process start). |
 | r30 | Two effect slots in one tool task | Contract row D2: one call, two effects, one tool-task id, two operation ids; a driver kill between the slots and a Host kill inside the second. |
 
 ### Fault points
@@ -365,10 +369,15 @@ killed by a signal as minus the signal number.
   namespace or filesystem scope exists, and a driver could open a socket or a
   file itself. The boundary tested is the Host's request handler. A cleared
   environment is not confinement.
-* Rig's provider clients are compiled into the driver even with every
-  feature off (see DEPENDENCIES.md in the evidence). The experiments show
-  the driver is given no variable and no key; they do not show that code is
-  unreachable.
+* `rig-core` compiles its provider modules even with every feature off,
+  among them a loopback listener, a launcher for `xdg-open` and reads of
+  API-key variables. Measured on the built driver (DEPENDENCIES.md in the
+  evidence): provider host names and key names are in the binary as strings
+  and part of the provider tables is linked; the listener, the launcher and
+  Rig's environment reads are not linked, and the driver imports no socket
+  or process-creation function from libc. That is what the linker left out
+  of this driver, not something a rule enforces, and no test here would
+  notice it change. The driver is given no variable and no key (r29).
 * Neither the ledger, its head record nor the checkpoint is authenticated.
   The rules catch loss, staleness, a copy from elsewhere and a single-file
   edit. Someone who can rewrite the ledger and its head together is not
