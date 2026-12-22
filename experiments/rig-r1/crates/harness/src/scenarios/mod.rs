@@ -93,7 +93,7 @@ pub fn all() -> Vec<Experiment> {
         Experiment {
             id: "e10",
             title: "Cancellation during an active tool operation",
-            method: "Hold the effect in the executor (before and, separately, after its write), cancel as the operator, and follow accepted -> settled -> quiescent in the ledger. Variants: a driver that keeps asking after the stop, and a driver that ignores the stop.",
+            method: "Hold the effect in the executor (before and, separately, after its write), cancel as the operator, and follow accepted -> settled -> quiescent in the ledger. Variants: a driver that keeps asking after the stop, a driver that ignores the stop, and a driver that reports the stop settled while its effect is still open.",
             mandatory: true,
             run: control::e10,
         },

@@ -283,7 +283,14 @@ pub fn x18(r: &mut Report, _bins: &Bins) -> Result<(), String> {
         Vec::<String>::new(),
     );
     r.observe("rigCratesLinkedByTheDriver", rig(&driver));
-    r.observe("crateCounts", json!({ "lockfilePackages": packages.len(), "hostClosure": host.len(), "driverClosure": driver.len(), "harnessClosure": harness.len() }));
+    // The closures are by package name over every platform in the lockfile;
+    // a name locked at two versions counts once.
+    let entries = std::fs::read_to_string(workspace.join("Cargo.lock"))
+        .map_err(|error| error.to_string())?
+        .lines()
+        .filter(|line| *line == "[[package]]")
+        .count();
+    r.observe("crateCounts", json!({ "lockfileEntries": entries, "lockfilePackageNames": packages.len(), "hostClosureNames": host.len(), "driverClosureNames": driver.len(), "harnessClosureNames": harness.len() }));
     let present = |names: &[&str]| {
         names
             .iter()
