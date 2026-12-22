@@ -24,22 +24,35 @@
 //!   append and the head update, before anyone acted on the record. The
 //!   record is kept and the head advanced;
 //! * the log ends before the head, or its last complete record does not
-//!   verify, or the head record is gone: records that were acted on are no
-//!   longer readable. The unreadable bytes are moved to a quarantine file, a
-//!   `ledger_tail_lost` record is appended, and the Host blocks the mission
-//!   (see `Host::recover`);
+//!   verify, or the head record is gone or cannot be read, or the head
+//!   names a record that is neither the last one nor the one before it: the
+//!   end of the log cannot be vouched for. Unreadable bytes of the log are
+//!   moved to a quarantine file, a `ledger_tail_lost` record is appended,
+//!   and the Host blocks the mission (see `Host::recover`);
 //! * bytes after the last newline with the head in agreement: an append that
 //!   `SIGKILL` cut short. They are dropped and a `ledger_torn_tail` record
 //!   says so;
 //! * anything else (a damaged record that is not the last, an unknown record
-//!   type, a log more than one record past its head) is corruption: the Host
-//!   refuses to run.
+//!   type) is corruption: the Host refuses to run.
 //!
-//! This detects loss and accidental damage. It is not authentication: a
-//! writer who rewrites the log, its digests and the head record together is
-//! not detected, and neither is a rollback of the whole directory to an
-//! older consistent copy. Durability is tested against `SIGKILL` only; power
-//! loss, torn sectors and disk exhaustion are not tested.
+//! # What it does not cover
+//!
+//! The check compares the log with the head record, so it sees a loss only
+//! while the head record still names what was lost. If the last record and
+//! the head update that named it are lost together, the log ends exactly
+//! where the older head says it does: that is a clean ledger, the loss is
+//! not seen, and an effect whose `effect_applying` record went that way is
+//! `mapped` again and is applied a second time. The same holds for a
+//! rollback of the whole directory to an older consistent copy. Both are
+//! measured (experiment k35) and neither is detected. A ledger that must
+//! not repeat a write after such a loss needs durability this stand-in
+//! does not have and did not test; that requirement is on Switchyard's own
+//! ledger.
+//!
+//! Nor is the check authentication: a writer who rewrites the log, its
+//! digests and the head record together is not detected. Durability is
+//! tested against `SIGKILL` only; power loss, torn sectors and disk
+//! exhaustion are not tested.
 
 use std::fs::File;
 use std::io::Write;
@@ -104,9 +117,11 @@ pub enum Tail {
     HeadLag,
     /// Bytes after the last newline, head in agreement: a cut-short append.
     Torn,
-    /// Recorded records are missing or unreadable. `kind` is `removed`
-    /// (the log ends before the head), `altered` (the last complete record
-    /// does not verify) or `head_missing`.
+    /// The end of the log cannot be vouched for. `kind` is `removed` (the
+    /// log ends before the head), `altered` (the last complete record does
+    /// not verify), `head_missing`, `head_unreadable` (the head record does
+    /// not parse or has another shape) or `head_disagrees` (the head names
+    /// a record that is neither the last nor the one before it).
     Lost { kind: &'static str, detail: String },
 }
 
@@ -153,26 +168,43 @@ fn head_path(dir: &Path) -> PathBuf {
     dir.join("head.json")
 }
 
-fn read_head(dir: &Path) -> Result<Option<Head>, LedgerError> {
+/// What the head file holds.
+#[derive(Debug, PartialEq, Eq)]
+enum StoredHead {
+    Missing,
+    /// The file is there and is not a head record: cut short, or of
+    /// another schema or shape. It vouches for nothing.
+    Unreadable(String),
+    Named(Head),
+}
+
+fn read_head(dir: &Path) -> Result<StoredHead, LedgerError> {
     let bytes = match std::fs::read(head_path(dir)) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(StoredHead::Missing);
+        }
         Err(error) => return Err(error.into()),
     };
-    let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
-        LedgerError::Corrupt(format!("the head record does not parse: {error}"))
-    })?;
+    let value: Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(error) => {
+            return Ok(StoredHead::Unreadable(format!(
+                "it does not parse: {error}"
+            )));
+        }
+    };
     match (
         value["schema"].as_str(),
         value["seq"].as_u64(),
         value["digest"].as_str(),
     ) {
-        (Some(HEAD_SCHEMA), Some(seq), Some(digest)) => Ok(Some(Head {
+        (Some(HEAD_SCHEMA), Some(seq), Some(digest)) => Ok(StoredHead::Named(Head {
             seq,
             digest: digest.to_owned(),
         })),
-        _ => Err(LedgerError::Corrupt(
-            "the head record has another schema or shape".to_owned(),
+        _ => Ok(StoredHead::Unreadable(
+            "it has another schema or shape".to_owned(),
         )),
     }
 }
@@ -269,15 +301,32 @@ pub fn replay(dir: &Path) -> Result<Replay, LedgerError> {
         }
     }
     replay.torn_tail_bytes = rest.len() as u64;
-    replay.head_record = read_head(dir)?;
+    let mut unreadable = None;
+    replay.head_record = match read_head(dir)? {
+        StoredHead::Named(head) => Some(head),
+        StoredHead::Missing => None,
+        StoredHead::Unreadable(detail) => {
+            unreadable = Some(detail);
+            None
+        }
+    };
     replay.tail = match (&replay.head_record, bad_tail) {
         (_, Some(detail)) => Tail::Lost {
             kind: "altered",
             detail,
         },
-        (None, None) => Tail::Lost {
-            kind: "head_missing",
-            detail: "the head record is gone; the end of the log cannot be vouched for".to_owned(),
+        (None, None) => match unreadable {
+            Some(detail) => Tail::Lost {
+                kind: "head_unreadable",
+                detail: format!(
+                    "the head record cannot be read ({detail}); the end of the log cannot be vouched for"
+                ),
+            },
+            None => Tail::Lost {
+                kind: "head_missing",
+                detail: "the head record is gone; the end of the log cannot be vouched for"
+                    .to_owned(),
+            },
         },
         (Some(head), None) if head.seq == replay.seq && head.digest == replay.head => {
             if replay.torn_tail_bytes > 0 {
@@ -305,12 +354,17 @@ pub fn replay(dir: &Path) -> Result<Replay, LedgerError> {
         {
             Tail::HeadLag
         }
-        (Some(head), None) => {
-            return Err(LedgerError::Corrupt(format!(
+        // The head names a record that is neither the last one nor the
+        // one before it. Every record of the log verifies, and the head
+        // does not vouch for where it ends: the Host cannot tell which of
+        // the two is right, so it acts on neither.
+        (Some(head), None) => Tail::Lost {
+            kind: "head_disagrees",
+            detail: format!(
                 "the log ends at record {} ({}) and its head record names record {} ({})",
                 replay.seq, replay.head, head.seq, head.digest
-            )));
-        }
+            ),
+        },
     };
     Ok(replay)
 }
@@ -498,7 +552,7 @@ mod tests {
         assert_eq!(reopened.found, Tail::Clean);
         assert_eq!(
             read_head(&dir).unwrap(),
-            Some(Head {
+            StoredHead::Named(Head {
                 seq: 2,
                 digest: head
             })
@@ -608,6 +662,102 @@ mod tests {
     }
 
     #[test]
+    fn a_head_record_that_cannot_be_read_or_disagrees_is_a_lost_tail() {
+        // Cut short: the file is there and is not a head record.
+        let (dir, intact) = two_records("head-cut");
+        let whole = std::fs::read(head_path(&dir)).unwrap();
+        std::fs::write(head_path(&dir), &whole[..whole.len() / 2]).unwrap();
+        assert!(matches!(
+            replay(&dir).unwrap().tail,
+            Tail::Lost {
+                kind: "head_unreadable",
+                ..
+            }
+        ));
+        let reopened = Ledger::open(&dir).unwrap();
+        // Both records are still there, then the record of the finding.
+        assert_eq!(reopened.seq(), 3);
+        assert_eq!(reopened.state.ledger_in_doubt["kind"], "head_unreadable");
+        assert!(reopened.state.ledger_in_doubt["expectedSeq"].is_null());
+        drop(reopened);
+        assert!(std::fs::read(log_path(&dir)).unwrap().starts_with(&intact));
+        // The repair wrote a head record again; the doubt stays on record.
+        let again = Ledger::open(&dir).unwrap();
+        assert_eq!(again.found, Tail::Clean);
+        assert_eq!(again.state.ledger_in_doubt["kind"], "head_unreadable");
+        drop(again);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // Another schema.
+        let (dir, _) = two_records("head-shape");
+        std::fs::write(head_path(&dir), br#"{"schema":"other","seq":2}"#).unwrap();
+        assert!(matches!(
+            replay(&dir).unwrap().tail,
+            Tail::Lost {
+                kind: "head_unreadable",
+                ..
+            }
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // Two records behind the end of the log.
+        let (dir, _) = two_records("head-behind");
+        let mut ledger = Ledger::open(&dir).unwrap();
+        ledger
+            .append("generation_started", json!({ "generation": 2 }))
+            .unwrap();
+        drop(ledger);
+        let first = String::from_utf8(std::fs::read(log_path(&dir)).unwrap()).unwrap();
+        let first: Value = serde_json::from_str(first.lines().next().unwrap()).unwrap();
+        write_head(&dir, 1, first["digest"].as_str().unwrap()).unwrap();
+        assert!(matches!(
+            replay(&dir).unwrap().tail,
+            Tail::Lost {
+                kind: "head_disagrees",
+                ..
+            }
+        ));
+        let reopened = Ledger::open(&dir).unwrap();
+        assert_eq!(reopened.state.ledger_in_doubt["kind"], "head_disagrees");
+        assert_eq!(
+            (
+                reopened.state.ledger_in_doubt["expectedSeq"].as_u64(),
+                reopened.state.ledger_in_doubt["foundSeq"].as_u64()
+            ),
+            (Some(1), Some(3))
+        );
+        // Nothing was removed from the log: three records, then the finding.
+        assert_eq!((reopened.seq(), reopened.state.generation), (4, 2));
+        drop(reopened);
+        assert_eq!(Ledger::open(&dir).unwrap().found, Tail::Clean);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The limit N-01 names: the last record and the head update that named
+    /// it lost together. The log then ends where the older head says, and
+    /// that is a clean ledger. Nothing here detects it.
+    #[test]
+    fn known_limit_a_last_record_lost_with_its_head_update_reads_as_clean() {
+        let (dir, _) = two_records("rolled-back");
+        let before = std::fs::read(log_path(&dir)).unwrap();
+        let StoredHead::Named(head) = read_head(&dir).unwrap() else {
+            panic!("the head record is there");
+        };
+        let mut ledger = Ledger::open(&dir).unwrap();
+        ledger
+            .append("generation_started", json!({ "generation": 2 }))
+            .unwrap();
+        drop(ledger);
+        std::fs::write(log_path(&dir), &before).unwrap();
+        write_head(&dir, head.seq, &head.digest).unwrap();
+        let read = replay(&dir).unwrap();
+        assert_eq!(read.tail, Tail::Clean);
+        assert_eq!((read.seq, read.state.generation), (2, 1));
+        assert!(read.state.ledger_in_doubt.is_null());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_record_one_past_the_head_is_kept_and_an_unknown_type_is_corruption() {
         // The Host died between the append and the head update.
         let (dir, _) = two_records("lag");
@@ -617,7 +767,9 @@ mod tests {
             .append("generation_started", json!({ "generation": 2 }))
             .unwrap();
         drop(ledger);
-        let head = before.unwrap();
+        let StoredHead::Named(head) = before else {
+            panic!("the head record is there");
+        };
         write_head(&dir, head.seq, &head.digest).unwrap();
         assert_eq!(replay(&dir).unwrap().tail, Tail::HeadLag);
         let reopened = Ledger::open(&dir).unwrap();
