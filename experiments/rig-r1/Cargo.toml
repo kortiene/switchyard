@@ -1,0 +1,45 @@
+# Rig R1 feasibility prototype (issue #261, tracker #260).
+#
+# This is an INDEPENDENT workspace with its own Cargo.lock. It is not a member
+# of the Switchyard workspace at the repository root and nothing in the root
+# workspace depends on it. Deleting `experiments/rig-r1/` removes the whole
+# experiment.
+[workspace]
+resolver = "3"
+members = [
+    "crates/common",
+    "crates/fixture",
+]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+publish = false
+rust-version = "1.99.1"
+version = "0.0.0"
+
+[workspace.dependencies]
+# The subject of the experiment. Exact pins, default features off.
+# `rig-agent` default feature removed: `derive` (rig-derive proc macros).
+# `rig-core` default features removed: `derive`, `rustls`.
+# `rig-core/test-utils` is enabled for one reason: `MockScript`/`MockFrame`,
+# the scripted completion wire that upstream's own host-driven fixture
+# (`tests/fixtures/agent_run_stepper`) uses. No provider client, HTTP client,
+# TLS stack or async runtime is enabled.
+rig-agent = { version = "=0.47.2", default-features = false }
+rig-core = { version = "=0.47.2", default-features = false, features = ["test-utils"] }
+
+futures = { version = "0.3", default-features = false, features = ["std"] }
+rustix = { version = "1", default-features = false, features = ["std", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+
+rig-r1-common = { path = "crates/common" }
+rig-r1-fixture = { path = "crates/fixture" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.dev]
+debug = "line-tables-only"

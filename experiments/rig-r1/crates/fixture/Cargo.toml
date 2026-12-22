@@ -1,0 +1,19 @@
+[package]
+name = "rig-r1-fixture"
+description = "The controlled fixture write, the deterministic stub provider, and their independent counters. Knows nothing about the ledger."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json.workspace = true
+sha2.workspace = true
+
+[[bin]]
+name = "fixture-verify"
+path = "src/bin/fixture-verify.rs"
