@@ -525,6 +525,47 @@ pub fn r33(r: &mut Report, bins: &Bins) -> Result<(), String> {
     );
     check_writes(r, "c", &c, 2)?;
 
+    // (d) An effect on record is not a receipt. The Host is killed after
+    //     it mapped the effect of turn 1 and before it started it. The next
+    //     generation's driver does not ask for it again: it invents the
+    //     result and asks for turn 2. The effect is on record, `mapped`.
+    let d = Case::new(r, bins, "mapped-effect-then-invented-result")?;
+    d.init(&two_writes())?;
+    let run = d.run("host.effect.after_mapped=kill", "")?;
+    r.eq(
+        "d run 1: the Host was SIGKILLed after it mapped the effect of turn 1",
+        json!([run.code, effect(&d.status()?, 0)["state"]]),
+        json!([-9, "mapped"]),
+    );
+    let run = d.run("", "driver.invent_tool_result")?;
+    check_exit(r, "d run 2", &run, 10, "needs attention");
+    let refused = denial(&d);
+    r.eq(
+        "d: the Host refused turn 2 while the effect of turn 1 is mapped and has no receipt",
+        json!([refused["category"], refused["turn"]]),
+        json!(["effects_unsettled", 2]),
+    );
+    r.check(
+        "d: the refusal says the effect is mapped, not completed",
+        refused["open"].as_array().is_some_and(|open| {
+            open.len() == 1
+                && open[0].as_str().is_some_and(|text| {
+                    text.contains("turn 1 slot 0") && text.contains("is mapped, not completed")
+                })
+        }),
+        &refused["open"],
+    );
+    r.eq(
+        "d: the provider was asked turn 1 and nothing after it; the effect is still mapped; the mission is blocked",
+        json!([
+            provider_turns(&d),
+            effect(&d.status()?, 0)["state"],
+            phase(&d.status()?)
+        ]),
+        json!([[1], "mapped", ["needs_attention", "effects_unsettled"]]),
+    );
+    check_writes(r, "d", &d, 0)?;
+
     r.limit("The rule is between turns: turn N+1 is admitted only when every tool call of turn N that maps to an effect has a completed effect on record. Inside one turn the Host applies effects in the order the driver asks for them (case c, measured).");
     r.limit("The Host checks that the receipt exists, not what the driver then tells the model. The tool results the driver puts into its next model request are hashed with that request and are not compared with the receipts (by reading: `model_request` in the Host). A driver can obtain the receipt and still hand the model another text.");
     r.limit("A tool call that maps to no effect (a tool outside the catalog, or arguments with no valid line) is not counted by this rule: the Host has nothing to wait for.");

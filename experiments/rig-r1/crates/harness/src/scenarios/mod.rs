@@ -256,7 +256,7 @@ pub fn all() -> Vec<Experiment> {
         Experiment {
             id: "r33",
             title: "Revision 3: the next turn is refused until every tool call of the turn before has a receipt (N-03)",
-            method: "A fault-build driver does not ask the Host for an effect and hands the model a result of its own, at turn 1 and at turn 2. The Host must refuse the following model request. A third case measures the limit inside one turn.",
+            method: "A fault-build driver does not ask the Host for an effect and hands the model a result of its own, at turn 1 and at turn 2. The Host must refuse the following model request. A third case measures the limit inside one turn. A fourth does the same after a Host kill left the effect on record as mapped: an effect on record is not a receipt.",
             mandatory: false,
             run: round3::r33,
         },
