@@ -1351,8 +1351,14 @@ fn latest_repair_state(snapshot: &switchyard_core::MissionSnapshot) -> Option<&s
         .map(|command| command.state.as_str())
 }
 
-/// The state of the approval the plan wait follows: the latest
-/// `approve_plan` of the mission.
+/// The state of the approval the plan wait follows. This reads the latest
+/// `approve_plan` of the mission, not the command this process admitted.
+/// Where the wait runs they are the same command: a confined mission admits
+/// one approval, a second is refused and leaves no command, and an approval
+/// sent again is the stored one (the core test
+/// `confined_mission_has_one_approval_for_the_plan_wait_to_read`). The
+/// refusal recorded for a mission with no frozen inputs is an `approve_plan`
+/// command too, and its admission returns an error before any wait.
 #[cfg(all(
     feature = "pi-contract",
     feature = "linux-execution",
