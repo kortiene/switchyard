@@ -965,7 +965,16 @@ mod os {
                 }
             }
             // A restarted or finished intent is never launched again.
-            let quiescence = self.prove_effect(&effect)?;
+            //
+            // The proof follows the rule of the reconcile. A writer that an
+            // earlier host released and that never reported entry has an
+            // empty leaf also while that host's supervisor has still to
+            // start its launcher, and this request can arrive in that time.
+            // So the stored supervisor has to be gone before the empty leaf
+            // is stored as proven. Until it is, the answer is the same
+            // `execution_uncertain` over an unproven `supervisor_alive`, and
+            // it comes after the wait of up to five seconds.
+            let quiescence = self.prove_unsupervised_writer(&effect)?;
             let proven = quiescence
                 .get("proven")
                 .and_then(serde_json::Value::as_bool)
@@ -1299,7 +1308,8 @@ mod os {
         }
 
         /// The proof the reconcile stores for a writer row this host does not
-        /// supervise.
+        /// supervise. The replay of a request (`replay_linux`) stores the
+        /// same proof for the row it finds.
         ///
         /// A writer that an earlier host released and that never reported
         /// entry has an empty leaf also while that host's supervisor has

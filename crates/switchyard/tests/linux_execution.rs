@@ -909,6 +909,106 @@ fn reconcile_stores_no_empty_leaf_before_the_supervisor_of_a_released_writer_is_
 }
 
 #[test]
+fn replay_stores_no_empty_leaf_before_the_supervisor_of_a_released_writer_is_gone() {
+    // The same request sent again to the next host does not store an empty
+    // leaf as proof while the supervisor of that writer is still there. It
+    // is the reconcile's case above on another caller: here the next host's
+    // first act on the row is the replay, and no reconcile has run.
+    //
+    // The host is killed at its `released` barrier and the test holds the
+    // supervisor's stdin open across the kill, as above. It sends the
+    // request again, then writes the GO and closes the stdin. Nothing here
+    // is ordered by a sleep. The one sleep, at the end, is a second look at
+    // a leaf that is already proved.
+    let mut world = World::new();
+    let (host, mission) = implementing(&mut world);
+    drop(host);
+    let mut worker = spawn_crash(&world, &mission, "released");
+    wait_marker(&mut worker, "AT-released");
+    let (operation, supervisor, started, leaf) = released_writer(&world.db());
+    let mut stdin = fs::OpenOptions::new()
+        .write(true)
+        .open(format!("/proc/{supervisor}/fd/0"))
+        .unwrap();
+    worker.kill().unwrap();
+    worker.wait().unwrap();
+
+    let mut host = Host::open(&world.db()).unwrap();
+    enable(&mut host);
+    // The request the dead host was executing. Its deadline is part of the
+    // payload hash, so it is the stored one.
+    let replay = LinuxExecutionRequest {
+        binding: binding(&host, &mission),
+        tool_task_id: "task-130".into(),
+        effect_key: "crash-write".into(),
+        capability_scope: LINUX_WRITE_SCOPE.into(),
+        deadline_ms: stored_deadline(&world.db(), &operation),
+        operation: LinuxOperation::WriteFile {
+            path: "crash.txt".into(),
+            content: "once".into(),
+        },
+    };
+    let send_again = |host: &mut Host| {
+        let error = host.execute_linux_operation(&replay).unwrap_err();
+        assert_eq!(error.category(), "execution_uncertain");
+        stored_proof(&world.db(), &operation)
+    };
+    let first = send_again(&mut host);
+    assert!(
+        matches!(process_state(supervisor, &started), Some(state) if !matches!(state, 'Z' | 'X')),
+        "the held supervisor ended before the replay returned"
+    );
+    let entered_by_then = pids_peak(&leaf);
+
+    // The supervisor goes on from where it was held: it starts its launcher
+    // and puts it in the leaf, finds its host gone, and ends.
+    stdin.write_all(b"GO\n").unwrap();
+    drop(stdin);
+    wait_until("the supervisor has ended", || {
+        matches!(process_state(supervisor, &started), None | Some('Z' | 'X'))
+    });
+    assert_eq!(
+        (entered_by_then, pids_peak(&leaf) > 0),
+        (0, true),
+        "the held supervisor did not start its launcher after the replay"
+    );
+    assert_eq!(
+        (first["proven"].as_bool(), first["reason"].as_str()),
+        (Some(false), Some("supervisor_alive")),
+        "the replay stored an empty leaf as proof, and the supervisor of that \
+         leaf then put its launcher in it: {first}"
+    );
+    let row = effect_row(&world.db(), &operation);
+    assert!(row.contains("|uncertain|"), "{row}");
+    assert_eq!(
+        host.snapshot(&mission).unwrap().phase,
+        Phase::NeedsAttention
+    );
+
+    // With the supervisor gone the same request kills what it left in the
+    // leaf and proves it, and nothing enters afterwards.
+    let second = send_again(&mut host);
+    assert_eq!(
+        (second["proven"].as_bool(), second["populated"].as_i64()),
+        (Some(true), Some(0)),
+        "{second}"
+    );
+    let file = tree(&host, &mission).join("crash.txt");
+    let (entered, written) = (pids_peak(&leaf), fs::read(&file).ok());
+    assert!(
+        matches!(written.as_deref(), None | Some(b"once")),
+        "{written:?}"
+    );
+    assert_eq!(fs::read_to_string(leaf.join("cgroup.procs")).unwrap(), "");
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(fs::read_to_string(leaf.join("cgroup.procs")).unwrap(), "");
+    assert_eq!((pids_peak(&leaf), fs::read(&file).ok()), (entered, written));
+    let row = effect_row(&world.db(), &operation);
+    assert!(row.contains("|uncertain|"), "{row}");
+    world.assert_origin();
+}
+
+#[test]
 fn host_sigkill_stops_detached_descendants_and_keeps_uncertainty() {
     let mut world = World::new();
     let (host, mission) = implementing(&mut world);
