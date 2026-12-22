@@ -9,8 +9,8 @@ FakeRuntime remains the product and CLI default. `Host::open` is unchanged,
 and there is no new Cargo feature. Pi is never selected implicitly. The CLI
 flag `--runtime confined-pi` is the explicit opt-in: it calls
 `Host::open_confined_pi` with the credential-free `s3-acceptance` fixture (the
-composed scenario). A model endpoint is set only by `--model-endpoint` on that
-same command; omitting the flag keeps egress denied
+composed scenario), or with the `product` fixture when `--model-endpoint` is
+given. A model endpoint is set only by that flag; omitting it keeps egress denied
 ([s3-model-endpoint-wiring.md](s3-model-endpoint-wiring.md)). Linux confinement
 prerequisites (`SWITCHYARD_PI_RUNTIME`, `SWITCHYARD_BWRAP`,
 `SWITCHYARD_CGROUP_ROOT`, `SWITCHYARD_PI_NODE`, `SWITCHYARD_BRIDGE_LAUNCHER`,
@@ -21,11 +21,24 @@ credentials, live models, TLS, and production budgets stay out of scope.
 full M1.
 
 `mission command --kind approve_plan` is the command that runs the composed
-scenario. It waits until the runtime is idle and reports `composedScenario`
-as `complete` or `pending`. That field is not an error: the approval is
-already committed. Other commands do not wait for the fixture's effects.
+scenario. It waits until the run completes or fails, a frozen budget runs out,
+the operator stops it, or a poll of the runtime or the ledger fails. It reports
+`composedScenario`: `complete`, `failed`, `needs_attention`, `cancelled`, or
+`pending` when the host stopped waiting without seeing the run end. That field
+is not an error: the approval is already committed. `cancelled` means the cancel
+was confirmed. A stop whose cancel is not confirmed, or one that arrives before
+the approval is admitted, is an error with no `composedScenario`.
 
-The CLI cannot itself move a confined attempt to `awaiting_plan_approval`.
+`authorize_bounded_repair` and `request_changes` wait as well, and can also
+report `rejected` when Pi refused the repair, or `repair_after_settle` when it
+was superseded. A repair dispatched to a bridge that has already stopped is
+instead a `repair_after_settle` error, and stays pending. Other commands do not
+wait. There is also no wait with `--persist-only`, or when workspace
+reconciliation failed (`workspaceError`, exit 3).
+
+With the default plan source, the CLI cannot itself move a confined attempt to
+`awaiting_plan_approval`. A mission created with `--plan-source operator` gets
+there with `mission plan --file`; the rest of this section is about the default.
 `plan_completed` is a runtime observation, and `admit` rejects it from an
 operator. A confined host also refuses fake notifications as mission facts.
 The `s3-acceptance` fixture does not plan; it is the implementation script
