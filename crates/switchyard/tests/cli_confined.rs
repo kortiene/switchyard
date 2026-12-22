@@ -2534,6 +2534,19 @@ fn endpoint_address(endpoint: &str) -> &str {
         .expect("a stub endpoint")
 }
 
+/// What a confined command is handed and may open (#218): the files and
+/// directories its settings name, the directory of the mission's ledger and
+/// repository, and `/tmp`, where the host makes the directory of the model
+/// proxy whatever the temporary directory is (`create_proxy_dir` in the
+/// core). The planted tree stays closed.
+fn allow_confined(observers: &mut locality::Observers, product: &ProductMission) {
+    for key in CONFINED_ENV {
+        observers.allow(Path::new(&require_env(key)));
+    }
+    observers.allow(product.db.parent().unwrap());
+    observers.allow(Path::new("/tmp"));
+}
+
 /// `mission command --kind cancel` in a process of its own, with the
 /// forwarder gone (#218).
 ///
@@ -2544,9 +2557,15 @@ fn endpoint_address(endpoint: &str) -> &str {
 /// proof and confirms.
 ///
 /// It is observed from outside (`support/locality.rs`). The host looks up no
-/// name and makes no network connection, nothing opens the key file, and
-/// nothing connects to the endpoint. The bridge's own record agrees: its
-/// splice was granted no connection and made none.
+/// name, makes no network connection and sends no datagram. It opens nothing
+/// outside what a confined command is handed ([`allow_confined`]) and the
+/// system trees. Nothing opens a planted credential file, and nothing
+/// connects to the agent socket or to the endpoint. The bridge's own record
+/// agrees: its splice was granted no connection and made none.
+///
+/// The record is of the host process. The bridge, the supervisor and `git`
+/// start with a cleared environment and are not in it: for them the watch on
+/// the planted files and the two listeners are the observers.
 #[test]
 fn cli_cancel_with_the_forwarder_gone_is_local() {
     for key in CONFINED_ENV {
@@ -2620,6 +2639,7 @@ fn cli_cancel_with_the_forwarder_gone_is_local() {
     let watched = tempfile::tempdir().unwrap();
     let mut observers = locality::Observers::start(watched.path(), Some(port));
     assert_eq!(observers.endpoint(), endpoint);
+    allow_confined(&mut observers, &product);
 
     let mut cancel = command("cancel", revision);
     observers.attach(&mut cancel);
@@ -2653,9 +2673,11 @@ fn cli_cancel_with_the_forwarder_gone_is_local() {
 /// is the one that cancels, so its connection to the model is still open.
 ///
 /// The library saw that connection being made, which shows that it is in the
-/// host. From the signal on the host makes no other one. It looks up no name
-/// in the whole invocation, nothing opens the key file, and the model is not
-/// asked again.
+/// host. From the signal on the host makes no other one, sends no datagram
+/// and opens nothing outside what a confined command is handed
+/// ([`allow_confined`]) and the system trees. In the whole invocation it
+/// looks up no name and nothing opens a planted credential file or connects
+/// to the agent socket. The model is not asked again.
 #[test]
 fn cli_ctrl_c_mid_turn_cancels_locally() {
     for key in CONFINED_ENV {
@@ -2666,6 +2688,7 @@ fn cli_ctrl_c_mid_turn_cancels_locally() {
     let db_arg = product.db.to_str().unwrap();
     let watched = tempfile::tempdir().unwrap();
     let mut observers = locality::Observers::start(watched.path(), None);
+    allow_confined(&mut observers, &product);
     let (code, status, error) = run(&[
         "mission",
         "status",
@@ -2715,11 +2738,12 @@ fn cli_ctrl_c_mid_turn_cancels_locally() {
     let host = child.running("Ctrl-C");
     assert_eq!(catches_sigint(host), Some(true));
     let asked = stub.requests().len();
-    let before = observers.connections();
+    let before = observers.mark();
     let splice = format!("connect {}", endpoint_address(&stub.endpoint));
     assert!(
-        before.contains(&splice),
-        "the library did not see the host connect to the model: {before:?}"
+        before.connections().contains(&splice),
+        "the library did not see the host connect to the model: {:?}",
+        before.connections()
     );
 
     let status = Command::new("kill")

@@ -1,13 +1,26 @@
 //! A cancel is local (#218): it reaches `cancelled` with no name lookup, no
-//! network connection and no open of a model key file.
+//! network connection, no datagram and no open of a credential file.
 //!
 //! These tests run the real `switchyard` command against a real ledger on
-//! any Linux host. The runtime is the default `FakeRuntime`, so they cover
-//! what every cancel shares: the argument checks, the admission, the stop
-//! dispatch and `confirm_cancelled`. The stop path of the confined runtime
-//! needs the confined host and is observed the same way in `cli_confined`
+//! any Linux host, and assert on the record of what it opened and where it
+//! connected (`support/locality.rs`). The ledger and the repository are in
+//! the state directory of the planted home, so the rule a cancel is held to
+//! is: nothing in that home but its state directory, nothing planted, and
+//! nothing else outside the system trees. The temporary directory is not
+//! allowed either.
+//!
+//! The runtime is the default `FakeRuntime`, so they cover what every
+//! cancel shares: the argument checks, the admission, the stop dispatch and
+//! `confirm_cancelled`. They do not cover the stop path of the confined
+//! runtime: opening a bridge to deliver the abort, stopping it and proving
+//! its cgroup empty. That path needs the confined host. It is observed the
+//! same way in `cli_confined`
 //! (`cli_cancel_with_the_forwarder_gone_is_local` and
-//! `cli_ctrl_c_mid_turn_cancels_locally`).
+//! `cli_ctrl_c_mid_turn_cancels_locally`), which runs on x86_64 only.
+//!
+//! What the observers cannot see is listed in `support/locality.rs`. In
+//! short: the record is of calls made through the C library by the host
+//! process, and the planted tree is watched for every process.
 
 #![cfg(target_os = "linux")]
 
@@ -72,9 +85,9 @@ fn switchyard(observers: Option<&Observers>, args: &[&str]) -> (i32, Value, Valu
     (output.status.code().unwrap_or(1), stdout, stderr)
 }
 
-/// A mission on the default runtime, created unobserved. `admit` is a
-/// command admitted with the create and not sent, so the cancel finds work
-/// that was never delivered.
+/// A mission on the default runtime, created unobserved in a directory of
+/// its own under `state`. `admit` is a command admitted with the create and
+/// not sent, so the cancel finds work that was never delivered.
 struct Mission {
     _tmp: tempfile::TempDir,
     db: String,
@@ -82,8 +95,8 @@ struct Mission {
     revision: String,
 }
 
-fn mission(admit: Option<&str>) -> Mission {
-    let tmp = tempfile::tempdir().unwrap();
+fn mission(state: &Path, admit: Option<&str>) -> Mission {
+    let tmp = tempfile::tempdir_in(state).unwrap();
     let repo = tmp.path().join("repo");
     let db = tmp.path().join("mission.sqlite");
     init_repo(&repo);
@@ -180,7 +193,7 @@ fn a_cancel_reaches_cancelled_with_no_lookup_no_connection_and_no_key_file() {
     let mut observers = Observers::start(watched.path(), None);
     // A draft, and a mission whose planning was admitted and never sent.
     for admit in [None, Some("start_planning")] {
-        let mission = mission(admit);
+        let mission = mission(observers.state_dir(), admit);
         cancel_to_cancelled(&mission, &observers);
         assert_eq!(phase(&mission), "cancelled");
     }
@@ -194,7 +207,7 @@ fn a_cancel_reaches_cancelled_with_no_lookup_no_connection_and_no_key_file() {
 fn a_cancel_that_names_a_host_is_refused_without_a_lookup() {
     let watched = tempfile::tempdir().unwrap();
     let mut observers = Observers::start(watched.path(), None);
-    let mission = mission(None);
+    let mission = mission(observers.state_dir(), None);
     for endpoint in [
         "http://switchyard-cancel.invalid:8000/v1",
         "http://localhost:8000/v1",
@@ -239,7 +252,7 @@ fn a_cancel_that_names_a_host_is_refused_without_a_lookup() {
 fn a_cancel_that_names_a_loopback_literal_reads_it_without_a_lookup() {
     let watched = tempfile::tempdir().unwrap();
     let mut observers = Observers::start(watched.path(), Some(0));
-    let mission = mission(None);
+    let mission = mission(observers.state_dir(), None);
     let endpoint = observers.endpoint();
     let (code, stdout, error) = switchyard(
         Some(&observers),
