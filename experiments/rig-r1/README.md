@@ -81,8 +81,9 @@ cargo clippy --all-targets --locked -- -D warnings
 | `<id>/<case>/faults/` | the markers that prove a fault point was reached |
 
 A check that fails makes its experiment `FAIL` and the run exit non-zero.
-Nothing is retried. The experiment tests need no network and no privileges;
-each takes one to three seconds.
+Nothing is retried. The experiment tests need no network and no privileges.
+Each takes under four seconds except e10, which takes about six because one
+of its cases waits longer than the Host waits for a driver to close.
 
 By hand, without the harness:
 
