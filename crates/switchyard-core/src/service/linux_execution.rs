@@ -3289,7 +3289,8 @@ mod os {
     /// that empty leaf. It now waits for the supervisor, as the stop path
     /// does for a writer: while the supervisor is there the row is
     /// quarantined with an unproven leaf, and once it is gone the row
-    /// settles.
+    /// settles. The mission stays in `needs_attention`: settling the row
+    /// does not undo that.
     #[cfg(all(test, feature = "pi-contract"))]
     #[test]
     fn pi_linux_reconcile_waits_for_the_supervisor_of_a_verifier_that_never_entered() {
@@ -4443,14 +4444,31 @@ with open(result, "w") as file:
     ///
     /// The leaf of a verifier that was released and never reported entry can
     /// be empty because nothing is in it yet: its supervisor starts the
-    /// launcher only after it reads GO. This is the rule `rekill_writer_leaf`
-    /// has for a writer. What is in the leaf is killed first, and that is no
-    /// proof. The stored supervisor then has to be gone, and the proof is
-    /// made after that: the launcher dies with its supervisor and does not
-    /// enter the leaf by itself (`helper::join`). The supervisor is not
-    /// signalled. One that is still there leaves the leaf unproven, with the
-    /// reason `supervisor_alive`. A row migrated from a ledger older than v8
-    /// names no supervisor, and its empty leaf is the proof, as before.
+    /// launcher only after it reads GO. The order is the one
+    /// `rekill_writer_leaf` has for a writer. What is in the leaf is killed
+    /// first, and that is no proof. The stored supervisor then has to be
+    /// gone, and the proof is made after that: the supervisor is what places
+    /// the launcher in the leaf, and the launcher dies with it
+    /// (`helper::join`), so nothing enters the leaf once the supervisor is
+    /// gone. The supervisor is not signalled.
+    ///
+    /// The two proofs here are `prove_effect`, which writes `cgroup.kill`
+    /// only when the leaf reads populated. `rekill_writer_leaf` writes it
+    /// every time. The result is the same: a kill written to a leaf that
+    /// reads empty ends nothing, and nothing enters afterwards.
+    ///
+    /// The wait for the supervisor is up to five seconds, and it is a wait
+    /// the reconcile did not have. Each reconcile pass blocks that long
+    /// while the supervisor is there, and `mission recover` reconciles
+    /// twice. A supervisor that is still there leaves the leaf unproven,
+    /// with the reason `supervisor_alive`, and the row is quarantined. The
+    /// row settles as `not_applied` on a later pass, once the supervisor is
+    /// gone. The mission does not come back with it: the quarantine puts it
+    /// in `needs_attention` with `execution_uncertain`, and on a confined
+    /// ledger the way out of that is cancel and a successor.
+    ///
+    /// A row migrated from a ledger older than v8 names no supervisor, and
+    /// its empty leaf is the proof, as before.
     fn prove_verifier_leaf(
         host: &Host,
         effect: &crate::persistence::linux_execution::LinuxEffectRecord,
