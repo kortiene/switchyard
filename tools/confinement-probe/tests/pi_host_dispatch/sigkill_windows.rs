@@ -90,7 +90,25 @@ fn effect_leaves(world: &World) -> Vec<PathBuf> {
 /// - with no write in the marker the shell never reached its next command,
 ///   so the heartbeat loop left no file;
 /// - no process is in a proved leaf, and neither file changes while the
-///   workspace is watched. A removed leaf holds no process.
+///   workspace is watched. A leaf that was removed holds no process. A leaf
+///   whose `cgroup.procs` cannot be read for another reason is not known to
+///   be empty, and that fails.
+///
+/// An admitted empty marker is printed with the state it was admitted in, so
+/// that every occurrence leaves that state in the log of the run.
+///
+/// What this does not see:
+///
+/// - two launches that were both cut before their write leave the same empty
+///   marker as one, and a cut launch followed by a complete one leaves the
+///   one write. Each needs a second launch, which the callers refuse before
+///   they come here: one effect row with the identity it had, and work that
+///   was not sent again;
+/// - a process that writes neither file and is in no leaf the mission
+///   stored;
+/// - a process that enters a stored leaf after the first look, leaves it
+///   before the second and writes nothing;
+/// - a write later than the watch. Both callers read the marker again later.
 fn marker_after_proof(workspace: &Path, leaves: &[PathBuf], label: &str) -> Option<String> {
     let read = || {
         (
@@ -101,11 +119,20 @@ fn marker_after_proof(workspace: &Path, leaves: &[PathBuf], label: &str) -> Opti
     let pids = || -> Vec<String> {
         leaves
             .iter()
-            .filter_map(|leaf| fs::read_to_string(leaf.join("cgroup.procs")).ok())
-            .flat_map(|text| {
-                text.split_whitespace()
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
+            .flat_map(|leaf| {
+                let procs = leaf.join("cgroup.procs");
+                match fs::read_to_string(&procs) {
+                    Ok(text) => text
+                        .split_whitespace()
+                        .map(str::to_string)
+                        .collect::<Vec<_>>(),
+                    // The leaf was removed, and a removed leaf holds nothing.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                    Err(error) => panic!(
+                        "{label}: {} cannot be read, so its leaf is not known to be empty: {error}",
+                        procs.display()
+                    ),
+                }
             })
             .collect()
     };
@@ -139,6 +166,12 @@ fn marker_after_proof(workspace: &Path, leaves: &[PathBuf], label: &str) -> Opti
         "{label}: something ran after the proof: it left {found}, and {PROVED_WATCH:?} later {}",
         describe(&watched, &in_leaf)
     );
+    if matches!(proved.0.as_deref(), Some([])) {
+        eprintln!(
+            "{label}: admitted an empty process marker, a start cut before its first write: \
+             {found}, the same {PROVED_WATCH:?} later, leaves {leaves:?}"
+        );
+    }
     proved
         .0
         .map(|bytes| String::from_utf8(bytes).expect("nothing or the one write"))
@@ -367,9 +400,22 @@ fn released_start_is_unsettled_turn(stage: &str, entered: bool) {
     let proof = &recovered["piHost"]["lifecycle"]["recovered"];
     assert_eq!(proof["proven"], true, "{stage}: {proof}");
     assert_eq!(proof["generation"], crash.dead_generation, "{stage}");
-    // The reconcile killed and proved the leaf, so nothing can write the
-    // marker from here on. GO was never written at `released`.
-    let settled_marker = marker_after_proof(&world.workspace, &effect_leaves(world), stage);
+    // The proof stored by now is the reconcile's, not a cancel's. The
+    // reconcile kills and proves the leaf as it finds it and does not wait
+    // for the dead host's supervisor, so it can store `populated 0` while
+    // that supervisor is still about to start the workload. #256 and #257
+    // describe that gap for two other callers. The watch is made here all
+    // the same. It is what tells an empty marker left by a start that was
+    // cut before the proof from one read while a start is under way after
+    // it, and only the first is admitted. So a failure of the watch here,
+    // "a process is in a proved leaf" or "something ran after the proof",
+    // is that gap in the product and not a defect of this test. GO was
+    // never written at `released`.
+    let settled_marker = marker_after_proof(
+        &world.workspace,
+        &effect_leaves(world),
+        &format!("{stage}, the reconcile's proof"),
+    );
     if stage == "released" {
         assert_eq!(settled_marker, None, "{stage}: the workload ran without GO");
     }
@@ -604,9 +650,11 @@ fn first_cancel_settles(fixture: &str, method: &str, stage: &str) {
         "{label}"
     );
 
-    // Whatever the writer did, it did once and before the proof.
-    let process = marker_after_proof(&world.workspace, &effect_leaves(world), &label);
+    // Whatever the writer did, it did once and before the proof. The output
+    // is read first, at the proof: the helper then watches the workspace for
+    // a while, and the re-read below covers that time for the output too.
     let output = output_text(world);
+    let process = marker_after_proof(&world.workspace, &effect_leaves(world), &label);
     if stage == "released" {
         assert_eq!(process, None, "{label}: the workload ran without GO");
     }
