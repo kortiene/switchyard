@@ -567,20 +567,36 @@ pub fn r21(r: &mut Report, bins: &Bins) -> Result<(), String> {
         json!(["needs_attention", "foreign_checkpoint"]),
     );
     r.eq("b: nothing was written", c.writes()?, 0u64);
-    // State retained: with its own checkpoint back and an operator's
-    // decision to resume (a fault-build switch stands in for it), the
-    // mission goes on.
+    // State retained. The default build has no way back: the refusal
+    // blocked the mission, and putting its own checkpoint back does not
+    // release it.
     std::fs::write(c.checkpoint_path(), own).map_err(|error| error.to_string())?;
+    let run = c.run("", "")?;
+    check_exit(
+        r,
+        "b: with its own checkpoint back, the default build stays blocked",
+        &run,
+        10,
+        "needs attention",
+    );
+    r.eq(
+        "b: the mission is still blocked for the reason of the refusal, and nothing was written",
+        json!([phase(&c.status()?), c.writes()?]),
+        json!([["needs_attention", "foreign_checkpoint"], 0]),
+    );
+    // Fault build only: `host.resume_when_blocked` stands in for an
+    // operator's decision to resume. No default build has it.
     let run = c.run("host.resume_when_blocked", "")?;
     check_exit(
         r,
-        "b: with its own checkpoint back and an operator resume",
+        "b: with its own checkpoint back and the fault build's test-only forced resume",
         &run,
         0,
         "completed",
     );
     check_writes(r, "b: victim", &c, 2)?;
 
+    r.limit("The refusal blocks the mission for good in the default build: with its own checkpoint back the victim stays blocked (measured in b). The run that then completes uses `host.resume_when_blocked`, a switch that exists only in the fault build and stands in for an operator command the stand-in does not have. It shows the refusal damaged nothing; it does not show a resume path.");
     r.limit("The state id is a random value the Host makes at init and gives the driver at open. It binds a checkpoint to one state directory. It is not a secret and not a signature: someone who can write the driver's storage and read the Host's ledger can write a checkpoint that carries the right state id. Such a file is still refused unless its digest is the one the Host recorded.");
     Ok(())
 }

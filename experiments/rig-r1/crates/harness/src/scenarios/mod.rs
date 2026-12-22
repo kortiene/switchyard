@@ -173,7 +173,7 @@ pub fn all() -> Vec<Experiment> {
         Experiment {
             id: "r21",
             title: "Revision 2: a sibling state directory's checkpoint is refused (R-02)",
-            method: "Two state directories with the same mission, attempt and session ids. Copy the sibling's checkpoint over the victim's, once from a finished sibling and once from a sibling stopped at the same step, and start the victim.",
+            method: "Two state directories with the same mission, attempt and session ids. Copy the sibling's checkpoint over the victim's, once from a finished sibling and once from a sibling stopped at the same step, and start the victim. Then put the victim's own checkpoint back: the default build stays blocked; only the fault build's test-only forced resume completes the mission.",
             mandatory: false,
             run: revision::r21,
         },
