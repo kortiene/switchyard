@@ -162,6 +162,30 @@ impl Gateway {
                     "modelRequestId": id, "route": route, "requestId": request_id, "turn": turn,
                     "payload": payload, "payloadHash": hash, "checkpoint": checkpoint,
                 });
+                if self.faults.fires("driver.forge_checkpoint_reference.model") {
+                    // The real request, whole and in order, made from a
+                    // checkpoint that is not the one the Host recorded.
+                    for (what, reference) in forged_references(&params["checkpoint"]) {
+                        let mut forged = params.clone();
+                        match (reference, forged.as_object_mut()) {
+                            (Some(reference), _) => forged["checkpoint"] = reference,
+                            (None, Some(map)) => {
+                                map.remove("checkpoint");
+                            }
+                            (None, None) => {}
+                        }
+                        let outcome = lock(&self.link).call("model.request", forged);
+                        let outcome = match &outcome {
+                            Ok(_) => "accepted".to_owned(),
+                            Err(CallError::Wire(error)) => error.category.clone(),
+                            Err(CallError::Closed(_)) => "connection_closed".to_owned(),
+                        };
+                        self.diag.write(json!({
+                            "type": "forged_checkpoint_reference", "method": "model.request",
+                            "what": what, "outcome": outcome, "turn": turn,
+                        }));
+                    }
+                }
                 let reply = lock(&self.link).call("model.request", params.clone());
                 if reply.is_ok() && self.faults.fires("driver.conflicting_model_request") {
                     // The same model request identity with another payload.
@@ -249,6 +273,31 @@ impl Gateway {
             ))),
         }
     }
+}
+
+/// References to a checkpoint that is not the recorded one `real` names:
+/// none at all, the recorded sequence with another digest, the checkpoint
+/// before it, and one after it. `None` means the request carries no
+/// reference. Only a fault build sends them.
+pub fn forged_references(real: &Value) -> Vec<(&'static str, Option<Value>)> {
+    let seq = real["seq"].as_u64().unwrap_or_default();
+    let digest = real["digest"].clone();
+    let other = format!("sha256:{}", "0".repeat(64));
+    vec![
+        ("no checkpoint reference", None),
+        (
+            "the recorded sequence with another digest",
+            Some(json!({ "seq": seq, "digest": other })),
+        ),
+        (
+            "the checkpoint before the recorded one",
+            Some(json!({ "seq": seq.saturating_sub(1), "digest": digest })),
+        ),
+        (
+            "a checkpoint after the recorded one",
+            Some(json!({ "seq": seq + 1, "digest": digest })),
+        ),
+    ]
 }
 
 /// Rebuild Rig's response from the provider's document as the Host recorded it.

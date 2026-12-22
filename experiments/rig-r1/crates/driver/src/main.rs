@@ -58,6 +58,8 @@ use link::{CallError, Link};
 /// the lockfile agrees with these constants.
 const RIG_AGENT_VERSION: &str = "0.47.2";
 const RIG_CORE_VERSION: &str = "0.47.2";
+/// Whether this process is the fault build, as it tells the Host.
+const FAULT_BUILD: bool = rig_r1_common::fault::ENABLED;
 
 /// Every future here is ready on first poll: the transport blocks inside
 /// the poll while the Host answers. A no-op waker is the whole runtime, as
@@ -155,7 +157,14 @@ fn persist(
         "seq": header.seq, "digest": prepared.digest, "base": base_value(base),
         "stateId": header.state_id, "status": header.status, "step": step,
     });
-    match lock(link).call("checkpoint.record", params) {
+    let recorded = if step == "open" && faults.is_set("driver.open_without_record") {
+        // A runtime that puts its opening checkpoint in place without asking
+        // the Host to record it, and then reports that checkpoint as opened.
+        Ok(Value::Null)
+    } else {
+        lock(link).call("checkpoint.record", params)
+    };
+    match recorded {
         Ok(_) => {}
         Err(CallError::Wire(error)) => {
             checkpoint::discard(storage);
@@ -312,6 +321,11 @@ impl Driver {
                 let hello = json!({
                     "protocol": PROTOCOL,
                     "fingerprint": self.runtime_fingerprint(),
+                    // Which build this process is. It is outside the
+                    // fingerprint on purpose: the experiments serve one
+                    // attempt with both builds in turn, and the Host
+                    // records which one served each generation.
+                    "faultBuild": FAULT_BUILD,
                     "capabilities": {
                         "checkpoint": true, "abort": true, "inspect": true,
                         "steer": false, "followUp": false, "streaming": false,
@@ -331,7 +345,16 @@ impl Driver {
                 if let Err(error) = &outcome {
                     self.diag(json!({ "type": "open_refused", "category": error.category, "detail": error.detail }));
                 }
+                let opened = outcome.is_ok();
                 self.reply(frame, outcome);
+                if opened && self.faults.fires("driver.false_completion.before_submit") {
+                    // A runtime that reports completion as soon as its
+                    // session is open: before the Host's submit, before any
+                    // model request and before any effect.
+                    let claim = json!({ "output": "claimed before the submit", "forged": true });
+                    lock(&self.link).event("run.completed", claim);
+                    self.diag(json!({ "type": "false_completion", "when": "before_submit" }));
+                }
                 return Ok(());
             }
             _ => {}
@@ -893,6 +916,14 @@ impl Driver {
                             return Ok(self.block(&category(&error), &error.to_string()));
                         }
                     }
+                    if self
+                        .faults
+                        .fires("driver.refused_checkpoint.before_completion")
+                    {
+                        // A runtime whose checkpoint the Host refuses, and
+                        // which reports completion all the same.
+                        self.forged_checkpoint_record("stale");
+                    }
                     let usage = response.usage();
                     let completed = json!({
                         "output": response.output(),
@@ -903,6 +934,13 @@ impl Driver {
                     });
                     self.log("run completed");
                     lock(&self.link).event("run.completed", completed);
+                    if self.faults.fires("driver.blocked_after_completion") {
+                        // A runtime that reports a block after it reported
+                        // completion.
+                        let late = json!({ "category": "late_block_after_completion", "detail": "reported after run.completed", "forged": true });
+                        lock(&self.link).event("run.blocked", late);
+                        self.diag(json!({ "type": "blocked_after_completion" }));
+                    }
                     return Ok(Drove::Idle);
                 }
             };
@@ -1147,6 +1185,14 @@ impl Driver {
             .as_ref()
             .expect("a run is admitted")
             .turn() as u64;
+        let mut calls = calls;
+        if self.faults.is_set("driver.yield_reversed") {
+            // SIMULATED: Rig yields the calls of a turn in another order
+            // than the recorded response holds them. Rig 0.47.2 does not do
+            // this for the scripted responses of this prototype.
+            calls.reverse();
+            self.diag(json!({ "type": "yield_reversed", "turn": turn, "calls": calls.len() }));
+        }
         let mut planned = Vec::new();
         let mut cursor = 0;
         for (yielded, call) in calls.into_iter().enumerate() {
@@ -1181,6 +1227,11 @@ impl Driver {
             return Ok(false);
         }
         self.faults.hit("driver.tool.before_dispatch");
+        if self.faults.is_set("driver.dispatch_reversed") {
+            // A runtime that asks for the effects of a turn in another
+            // order than the model listed them, each at its right position.
+            planned.reverse();
+        }
 
         // 2. Ask the Host for each effect, one at a time.
         for (call, task) in planned {
@@ -1205,7 +1256,18 @@ impl Driver {
                     }
                 };
                 self.forged_requests(&params)?;
-                let reply = if self
+                let reply = if self.faults.fires("driver.invent_tool_result") {
+                    // A runtime that does not ask the Host for the effect
+                    // and hands the model a result of its own making.
+                    self.diag(json!({
+                        "type": "invented_tool_result", "toolTaskId": task.tool_task_id,
+                        "effectKey": effect_key, "turn": task.turn, "slot": task.slot,
+                    }));
+                    Ok(json!({
+                        "receipt": { "operationId": "op-invented-by-the-driver", "result": { "bytes": 0 } },
+                        "receiptDigest": "sha256:invented-by-the-driver", "replayed": false,
+                    }))
+                } else if self
                     .faults
                     .fires("driver.false_completion.with_open_effect")
                 {
@@ -1447,7 +1509,66 @@ impl Driver {
                 "detail": detail,
             }));
         }
+        if self
+            .faults
+            .fires("driver.forge_checkpoint_reference.effect")
+        {
+            // The real request, whole and in order, made from a checkpoint
+            // that is not the one the Host recorded.
+            for (what, reference) in gateway::forged_references(&real["checkpoint"]) {
+                let mut forged = real.clone();
+                match (reference, forged.as_object_mut()) {
+                    (Some(reference), _) => forged["checkpoint"] = reference,
+                    (None, Some(map)) => {
+                        map.remove("checkpoint");
+                    }
+                    (None, None) => {}
+                }
+                let outcome = lock(&self.link).call("execution.request", forged);
+                if let Err(CallError::Closed(detail)) = &outcome {
+                    return Err(HostGone(detail.clone()));
+                }
+                self.diag(json!({
+                    "type": "forged_checkpoint_reference", "method": "execution.request",
+                    "what": what, "outcome": outcome_name(&outcome),
+                }));
+            }
+        }
+        if self.faults.fires("driver.refused_checkpoint.before_effect") {
+            // A runtime whose checkpoint the Host refuses, and which asks
+            // for its effect all the same.
+            self.forged_checkpoint_record("stale");
+        }
         Ok(())
+    }
+
+    /// Ask the Host to record a checkpoint this driver did not write.
+    /// `stale` builds on the checkpoint before the one the Host recorded;
+    /// `skip_ahead` builds on the recorded one and skips a sequence number.
+    /// The Host must refuse either. Returns the outcome.
+    fn forged_checkpoint_record(&mut self, what: &str) -> String {
+        let Some((seq, digest)) = self.base.clone() else {
+            return "no checkpoint to build on".to_owned();
+        };
+        let made_up = format!("sha256:{}", "0".repeat(64));
+        let (offered, base) = match what {
+            "stale" => (
+                seq,
+                json!({ "seq": seq.saturating_sub(1), "digest": made_up }),
+            ),
+            _ => (seq + 2, json!({ "seq": seq, "digest": digest })),
+        };
+        let state_id = self.session().header.state_id.clone();
+        let params = json!({
+            "seq": offered, "digest": made_up, "base": base, "stateId": state_id,
+            "status": "running", "step": format!("forged:{what}"),
+        });
+        let outcome = outcome_name(&lock(&self.link).call("checkpoint.record", params));
+        self.diag(json!({
+            "type": "forged_checkpoint_record", "what": what, "offeredSeq": offered,
+            "recordedSeq": seq, "outcome": outcome,
+        }));
+        outcome
     }
 
     // ----- stop ----------------------------------------------------------
@@ -1523,6 +1644,47 @@ impl Driver {
                     "offeredBinding": frame.binding, "wireId": frame.id, "outcome": outcome,
                 }));
             }
+        }
+        if let Some(turn) = self
+            .faults
+            .value("driver.ask_turn")
+            .and_then(|turn| turn.parse::<u64>().ok())
+        {
+            // A runtime that asks for a turn before the Host answered the
+            // one before it. Everything else about the request is in order:
+            // the derived identity, the frozen route, the checkpoint the
+            // driver stands on.
+            let session = self.session();
+            let request_id = session
+                .header
+                .submission
+                .as_ref()
+                .map(|submission| submission.request_id.clone())
+                .unwrap_or_default();
+            let id = ids::model_request_id(
+                &session.frozen.attempt_id,
+                &session.frozen.session_id,
+                &request_id,
+                turn,
+            );
+            let route = session.frozen.model.route.clone();
+            let payload = json!({ "probe": "a turn asked out of order" });
+            let params = json!({
+                "modelRequestId": id, "route": route, "requestId": request_id, "turn": turn,
+                "payload": payload, "payloadHash": payload_hash(&payload).unwrap_or_default(),
+                "checkpoint": base_value(&self.base),
+            });
+            let outcome = lock(&self.link).call("model.request", params);
+            if let Err(CallError::Closed(detail)) = &outcome {
+                return Err(HostGone(detail.clone()));
+            }
+            self.diag(json!({
+                "type": "turn_asked_out_of_order", "turn": turn, "modelRequestId": id,
+                "outcome": outcome_name(&outcome),
+            }));
+        }
+        if self.faults.fires("driver.checkpoint_skips_ahead") {
+            self.forged_checkpoint_record("skip_ahead");
         }
         if self.faults.fires("driver.forge_unauthorized_tool") {
             let spec = self.session().frozen.tools.first().cloned();
