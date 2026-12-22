@@ -92,9 +92,12 @@ pub struct ConfinedPiSession {
     refusal_exhausts: bool,
 }
 
-/// Wall and the model-splice allowance rule for one bridge open.
+/// Wall, CPU rlimit, and the model-splice allowance rule for one bridge open.
 pub(crate) struct OpenLimits {
     pub wall: Duration,
+    /// Soft and hard `prlimit --cpu` seconds. Direct opens keep the legacy
+    /// 10s bound. A host open raises this above the frozen CPU budget.
+    pub cpu_rlimit_seconds: u64,
     pub model_egress: ModelEgress,
 }
 
@@ -170,6 +173,7 @@ impl ConfinedPiSession {
             cfg!(test),
             OpenLimits {
                 wall: BRIDGE_WALL,
+                cpu_rlimit_seconds: crate::budget::LEGACY_BRIDGE_CPU_RLIMIT_SECONDS,
                 model_egress: ModelEgress::Conformance,
             },
         )
@@ -350,6 +354,7 @@ impl ConfinedPiSession {
             proxy.as_ref().map(|proxy| proxy.directory()),
             &installed,
             fixture,
+            limits.cpu_rlimit_seconds,
         )?;
         let leaf = retention::allocate(&control, &cgroup_root, &binding)?;
         let mut record = json!({"version":1,"identity":identity(&binding),"generation":binding.generation,

@@ -70,6 +70,9 @@ pub fn prepare(root: &Path, policy: &Path, probe: bool) -> io::Result<BridgeSand
     let database = state.join("session.sqlite");
     let status_root = root.join("supervisor");
     fs::create_dir(&status_root)?; // not mounted: child cannot forge PID evidence
+    // Test-only launcher: no mission freeze, so keep the pre-budget 10s
+    // per-process CPU bound. The product path raises this above a frozen
+    // `bridgeCpuSeconds`.
     let mut args: Vec<String> = [
         "/usr/bin/prlimit",
         "--cpu=10:10",

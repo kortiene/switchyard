@@ -229,6 +229,15 @@ impl Host {
         // 0. The session subtracts what earlier generations recorded.
         let granted = self.open_budgets(mission_id)?;
         let wall = granted.bridge_wall.unwrap_or(BRIDGE_WALL);
+        // Same stored freeze the host later measures. Cancel and pause skip
+        // `open_budgets`, but the launch backstop still follows that freeze
+        // so a reopened bridge is not capped at the legacy 10s rlimit.
+        let cpu_rlimit_seconds = crate::budget::bridge_cpu_rlimit_seconds(
+            self.frozen_budgets(mission_id)
+                .ok()
+                .flatten()
+                .and_then(|budgets| budgets.bridge_cpu),
+        );
         let model_egress = if self.confined_mut()?.conformance_egress() {
             ModelEgress::Conformance
         } else {
@@ -247,7 +256,11 @@ impl Host {
             initialized,
             Some(&digest),
             test_fixtures,
-            OpenLimits { wall, model_egress },
+            OpenLimits {
+                wall,
+                cpu_rlimit_seconds,
+                model_egress,
+            },
         );
         let session = match opened {
             Ok(session) => session,
