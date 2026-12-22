@@ -1524,7 +1524,9 @@ mod os {
         /// the leaf still holds the output it reads. So the leaf is killed
         /// first, and that kill is no proof: the proof is made after the
         /// supervisor is gone. The supervisor is not signalled. One that is
-        /// still there leaves the row unproven.
+        /// still there leaves the row unproven. The release stores the
+        /// supervisor with the marker, so only a row migrated from a ledger
+        /// older than v8 names none. Its empty leaf is the proof, as before.
         ///
         /// Only the confined stop path calls this, and that path is
         /// `pi-contract`.
@@ -1571,10 +1573,10 @@ mod os {
                 ino,
                 boot_id: boot.to_string(),
             };
-            if effect.released_at.is_some() && effect.entered_at.is_none() {
-                let (Some(pid), Some(start)) = (effect.launcher_pid, &effect.launcher_start) else {
-                    return unproven("supervisor_unknown");
-                };
+            if effect.released_at.is_some()
+                && effect.entered_at.is_none()
+                && let (Some(pid), Some(start)) = (effect.launcher_pid, &effect.launcher_start)
+            {
                 cgroup::rekill_and_prove(&identity, Duration::from_secs(5))?;
                 if !supervisor_gone(pid, start, Duration::from_secs(5)) {
                     return unproven("supervisor_alive");
@@ -3204,6 +3206,31 @@ mod os {
         let _ = supervisor.kill();
         supervisor.wait().unwrap();
         assert!(!blocked);
+        let effect = host.store.linux_effect(&id).unwrap().unwrap();
+        assert_eq!(effect.state, "uncertain");
+        assert!(effect.receipt_json.is_none());
+    }
+
+    /// A row migrated from a ledger older than v8 is marked released and names
+    /// no supervisor. There is nothing to wait for, and the empty leaf is the
+    /// proof, or its mission could never be cancelled.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_cancel_settles_over_a_migrated_row_that_names_no_supervisor() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, mission, id, leaf) = reopened_over_a_writer(dir.path(), "released start");
+        rusqlite::Connection::open(dir.path().join("mission.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE linux_execution_effects SET launcher_pid=NULL, launcher_start=NULL",
+                [],
+            )
+            .unwrap();
+        admit_as_operator(&mut host, &mission, crate::CommandBody::Cancel);
+        host.stop_confined_linux_writers(&mission).unwrap();
+        host.reconcile_execution(&mission).unwrap();
+        assert!(leaf.path.join("cgroup.kill").exists());
+        assert!(!host.cancel_blocked(&mission).unwrap());
         let effect = host.store.linux_effect(&id).unwrap().unwrap();
         assert_eq!(effect.state, "uncertain");
         assert!(effect.receipt_json.is_none());
