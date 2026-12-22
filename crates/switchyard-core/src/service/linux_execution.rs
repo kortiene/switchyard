@@ -3779,6 +3779,71 @@ mod os {
         }
     }
 
+    /// While the reconcile waits for the supervisor, that supervisor can put
+    /// its launcher in the leaf and end. The proof the reconcile made on the
+    /// empty leaf before the wait is then stale. So it proves again once the
+    /// supervisor is gone, and that proof kills what the supervisor left.
+    ///
+    /// The supervisor of a dead host does leave its launcher running: it can
+    /// end at its entry announcement, before it stops what it started.
+    ///
+    /// One sleep puts the supervisor's end after the reconcile's first look
+    /// at the leaf. On a machine so slow that the look comes later, the test
+    /// still passes, and then shows nothing about the second proof. A wait
+    /// shorter than that sleep fails it.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_reconcile_proves_again_after_the_supervisor_it_waited_for_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, mission, id, leaf) = reopened_over_a_writer(dir.path(), "released start");
+        let mut supervisor = Command::new("sleep").arg("60").spawn().unwrap();
+        let start = start_time(supervisor.id()).unwrap();
+        rusqlite::Connection::open(dir.path().join("mission.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE linux_execution_effects SET launcher_pid=?1, launcher_start=?2",
+                rusqlite::params![supervisor.id(), start],
+            )
+            .unwrap();
+        assert!(!leaf.path.join("cgroup.kill").exists());
+        let returned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (path, over) = (leaf.path.clone(), returned.clone());
+        // The supervisor fills the leaf and ends. The leaf empties when it is
+        // killed, as a cgroup does.
+        let leaf_and_supervisor = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            fs::write(path.join("cgroup.events"), "populated 1\n").unwrap();
+            supervisor.kill().unwrap();
+            supervisor.wait().unwrap();
+            while !path.join("cgroup.kill").exists() {
+                if over.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            fs::write(path.join("cgroup.events"), "populated 0\n").unwrap();
+        });
+
+        host.reconcile_execution(&mission).unwrap();
+        returned.store(true, std::sync::atomic::Ordering::SeqCst);
+        leaf_and_supervisor.join().unwrap();
+
+        let effect = host.store.linux_effect(&id).unwrap().unwrap();
+        assert_eq!(effect.state, "uncertain");
+        let proof: Value =
+            serde_json::from_str(effect.quiescence_json.as_deref().unwrap()).unwrap();
+        assert_eq!(proof["proven"], true, "{proof}");
+        assert_eq!(proof["populated"], 0, "{proof}");
+        assert_eq!(
+            (
+                leaf.path.join("cgroup.kill").exists(),
+                fs::read_to_string(leaf.path.join("cgroup.events")).unwrap()
+            ),
+            (true, "populated 0\n".to_string()),
+            "the stored proof is the one made before the supervisor filled the leaf: {proof}"
+        );
+    }
+
     /// One `process.cancel` of `start_id` as the agent sends it, and the id
     /// of that cancel. `key` is the effect key: the same key is the same
     /// request, whose stored outcome is returned again.
