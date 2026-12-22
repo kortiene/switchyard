@@ -2,7 +2,8 @@
 
 Refs #153, #97, #94. This is a non-default confinement policy for the
 credential-free Pi bridge. FakeRuntime remains the product and CLI default.
-Pi is not enabled. Provider credentials, live model calls, #151 cgroup-leaf
+The confined Pi runtime is selected only by the explicit `--runtime confined-pi`
+opt-in. Provider credentials, live model calls, #151 cgroup-leaf
 cleanup, and composed S3 acceptance stay out of scope.
 
 ## Boundary
@@ -50,7 +51,22 @@ named in the request. Reads and writes on the splice time out. A finished
 splice drops its host sockets before it returns its concurrency permit, and
 the accept thread joins that worker. Only in-flight splices stay registered.
 Closing the session shuts both remaining ends down and joins those threads,
-which run in the host rather than in the bridge cgroup. An accept error,
+which run in the host rather than in the bridge cgroup.
+
+Each read or write on a splice has a 300-second timeout, and at most 8 splices
+run at once. The splice counts a connection only after the pinned dial
+succeeds, and refuses connections past its allowance. A mission open is granted
+the frozen per-mission cap (`maxModelRequests`, 40 by default) minus every
+connection earlier generations recorded, saturating at 0. It is granted 0 when
+the attempt froze no cap, when an earlier count is unknown, after an earlier
+refusal at the mission cap, and when the open sends no work (a stop or release,
+or a mission in `needs_attention` or a terminal phase). A conformance open with
+no mission ledger keeps 40 connections per generation. When the splice refuses a
+connection past a work-bearing mission allowance, the host records
+`detect_uncertainty` with reason `runtime_budget_exhausted` and does not admit
+`request_verification`.
+
+An accept error,
 including a full descriptor table, retries until the proxy stops.
 
 An environment allowlist or an in-process HTTP wrapper is not this boundary.

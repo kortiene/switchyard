@@ -777,7 +777,8 @@ fn abandon_execution_is_audited_idempotently_and_keeps_the_block() {
     assert!(help.status.success());
     let help = String::from_utf8(help.stdout).unwrap();
     assert!(help.contains("needs_attention"));
-    assert!(help.contains("prevent cancellation from completing"));
+    assert!(help.contains("still block cancel"));
+    assert!(help.contains("freshly proved empty"));
     assert!(help.contains("#125"));
     let (code, replay, err) = run(&args);
     assert_eq!(code, 0, "{err}");

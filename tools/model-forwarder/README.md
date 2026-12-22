@@ -92,8 +92,8 @@ upstream `1xx` is a local 502. The client socket uses TCP keepalive (idle
 probe in `CLOSE_WAIT`. A later full close sends no packet, and how soon that
 dead peer is noticed is bounded by the closed peer's `tcp_fin_timeout`,
 about 64 s. When upstream is silent, the forwarder closes it within about
-64 s of the client close. A sub-second close is #229's reset on cancel,
-which is pending Sekou and is not claimed here. Only `Content-Type`,
+64 s of the client close. A sub-second close requires TCP reset-on-cancel in
+the host splice, a deferred follow-up after #229, and is not claimed here. Only `Content-Type`,
 `Accept`, and `User-Agent` are copied from the
 client; `Host` and `Authorization` are replaced. Caps are 256 KiB per
 request (413), 1 MiB per response (502 or a cut logged `response_cap`), and

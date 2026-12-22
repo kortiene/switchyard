@@ -87,18 +87,21 @@ passes `ConfinedPiConfig.runtime`; see [the relocatable install](s3-pi-runtime-i
 
 The bridge gets its own cgroup: 256 MiB memory, no swap, 64 tasks and
 `cpu.max = 50000 100000`. Existing workspace execution limits are unchanged.
-The reviewed rlimits retain a 10-second CPU budget, 16 MiB per-file limit and
-128 descriptors; Node's heap cap is 128 MiB and temp space is 8 MiB.
+The launch rlimits keep a 10-second per-process CPU limit, 16 MiB per-file limit and
+128 descriptors. The 10-second CPU limit predates the frozen `bridgeCpuSeconds` budget (120s) and currently overrides it for a CPU-busy bridge; see `docs/rust-first/README.md`. Node's heap cap is 128 MiB and temp space is 8 MiB.
 A Rust watchdog kills the recorded cgroup after 60 seconds of wall time.
 This deliberately bounded credential-free session is not a long-running
 production agent budget. Requests retain the existing protocol timeout,
 frame limits, bounded diagnostics and typed effect outcomes.
 
-`stop()` reaps the direct child, kills the recorded leaf, requires empty
-membership, and persists termination evidence. A later `stop()` returns that
-evidence and does not kill or rewrite it, so `Drop` cannot replace a proven
-stop with an uncertain one. `Drop` attempts the same cleanup; a failure leaves
-recovery blocking. Pi abort settlement is distinct from this bridge proof, and
+`stop()` reaps the direct child, drops the model proxy (persisting the final
+`modelEgress` counts), runs `cgroup::rekill_and_prove` on the recorded leaf,
+requires empty membership, and writes termination evidence to `current.json`.
+A later `stop()` calls `reprove()`, which runs a fresh `rekill_and_prove` and
+rewrites `phase` and `termination` in `current.json`. A stored `proven` flag is
+never reused, and `uncertain` counts as unproven. `Drop` calls `stop()`. A
+later proof that cannot see the leaf can therefore replace an earlier `stopped`
+record with `uncertain`, which leaves recovery blocking. Pi abort settlement is distinct from this bridge proof, and
 neither proves workspace effect success or mission completion. No lifecycle
 method is accepted from the public call facade.
 

@@ -28,7 +28,7 @@ The crash probe uses a **passive Pi entry**, not Rust's outbox or a coding tool.
 
 `audit:package` emits JSON evidence. `gate` emits the same evidence and exits
 **1**: package inspection alone can never approve S2. The separate CI job is
-named `pi-package-audit`; it is not the planned `pi-bridge-contract` check and
+named `pi-package-audit`; it is not the `pi-bridge-contract` check and
 cannot unblock S3-S8. No acceptance checkbox is satisfied by its green result.
 
 The lockfile fixes the package and every dependency by integrity. Install scripts

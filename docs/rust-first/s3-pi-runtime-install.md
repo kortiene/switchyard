@@ -15,7 +15,11 @@ given. A model endpoint is set only by that flag; omitting it keeps egress denie
 prerequisites (`SWITCHYARD_PI_RUNTIME`, `SWITCHYARD_BWRAP`,
 `SWITCHYARD_CGROUP_ROOT`, `SWITCHYARD_PI_NODE`, `SWITCHYARD_BRIDGE_LAUNCHER`,
 `SWITCHYARD_BRIDGE_POLICY`, and `SWITCHYARD_EXECUTION_HELPER`) are required;
-a missing one fails closed and does not fall back to FakeRuntime. Provider
+a missing one fails closed and does not fall back to FakeRuntime. Tests may
+also set `SWITCHYARD_CONFINED_FIXTURE` to an allowlisted fixture (`answer`,
+`file-write`, `process-fast`, `process-hold`, `process-cancel`, `tools`, or
+`s3-acceptance`). Operator runs do not need it. An unknown value, or any value
+together with `--model-endpoint`, is refused. Provider
 credentials, live models, TLS, and production budgets stay out of scope.
 `test/bridge-child.ts` remains the conformance entry. This is not S4–S8 or
 full M1.

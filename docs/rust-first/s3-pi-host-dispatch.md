@@ -52,6 +52,8 @@ and `process.cancel`. Any other method is rejected before either Linux mapper
 runs. Each effect's deadline is half of the 60-second bridge wall
 (`BRIDGE_WALL` / policy `wallSeconds`, and the Linux ledger's 60-second
 ceiling), so one tool can settle inside the wall instead of racing the watchdog.
+The effect deadline stays 30 seconds when a frozen `bridgeWallSeconds` (1200 by
+default) lengthens the bridge watchdog of a mission open.
 
 Read-only `mission status` exposes `piHost` (generation, lifecycle, observation
 and observation timestamp) beside `linuxExecutionEffects`. These are last-saved
@@ -174,8 +176,9 @@ the `pi_host_dispatch` suite. It stays credential-free and non-default.
 leaves without deleting current recovery identities.
 
 The 60-second bridge wall deadline, 256 MiB and 64-task limits are conformance
-budgets. Production budgets belong to S4. Forwarded effects use half of that
-wall. A stopped session cannot be replaced within the same owner generation; a
+budgets. A mission open whose freeze has `bridgeWallSeconds` uses that
+generation wall (1200 seconds by default). Forwarded effects still use half of
+the 60-second conformance wall, so each effect deadline stays 30 seconds. A stopped session cannot be replaced within the same owner generation; a
 later Host reopen uses a new generation.
 A finished mission (terminal phase, superseded attempt, or a binding that no
 longer matches) gets a proven `stop()` and is removed from the live session
