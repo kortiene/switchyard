@@ -592,7 +592,7 @@ mod os {
                     }
                     crate::persistence::linux_execution::ExecutionKind::Writer => {}
                 }
-                if let Ok(quiescence) = self.prove_effect(&effect) {
+                if let Ok(quiescence) = self.prove_unsupervised_writer(&effect) {
                     self.store
                         .save_linux_quiescence(&view.operation_id, &quiescence)?;
                     if self.runtime.linux_ledger().supervises_live_effects
@@ -1296,6 +1296,40 @@ mod os {
                 return self.prove_effect(start);
             }
             Ok(proof)
+        }
+
+        /// The proof the reconcile stores for a writer row this host does not
+        /// supervise.
+        ///
+        /// A writer that an earlier host released and that never reported
+        /// entry has an empty leaf also while that host's supervisor has
+        /// still to start its launcher. That needs no stalled supervisor:
+        /// the supervisor of a host that died after it wrote GO is inside
+        /// the start of its launcher for some milliseconds. The reconcile of
+        /// the next host used to read the leaf in that time and store
+        /// `populated 0` as proven, and the launcher entered the leaf after
+        /// that. The rule is the one `rekill_writer_leaf` has on the mission
+        /// stop path and `prove_cancelled_start` has for a `process.cancel`,
+        /// and this calls the second: what is in the leaf is killed, the
+        /// stored supervisor has to be gone, and the proof is made after
+        /// that.
+        ///
+        /// The wait for the supervisor is the same five seconds, and the
+        /// reconcile did not have it. A supervisor whose host died ends by
+        /// itself, so the reconcile ordinarily waits for that end and stores
+        /// a proof that holds. One that is still there after the wait
+        /// leaves the stored proof unproven, with the reason
+        /// `supervisor_alive`. The row is quarantined and blocks as it did
+        /// before. Every reconcile proves an unsettled row again, so every
+        /// reconcile waits again for as long as that supervisor lives.
+        ///
+        /// An entered row, a row that was never released and a row that
+        /// names no supervisor are proved as they were.
+        fn prove_unsupervised_writer(
+            &self,
+            effect: &crate::persistence::linux_execution::LinuxEffectRecord,
+        ) -> Result<serde_json::Value> {
+            self.prove_cancelled_start(effect)
         }
 
         fn complete_start_cancelled(
@@ -3617,6 +3651,131 @@ mod os {
                 Phase::NeedsAttention,
                 "{case}"
             );
+        }
+    }
+
+    /// The reconcile used to store `populated 0` as proven for a writer that
+    /// an earlier host released and that never reported entry, at once and
+    /// whatever its supervisor was doing. The leaf is empty also while that
+    /// supervisor has still to start its launcher, and the launcher entered
+    /// the leaf after the stored proof. The stored proof is now unproven
+    /// until the supervisor is gone. The row is quarantined and blocks either
+    /// way, as it did.
+    ///
+    /// The stop path made the same proof under #252, and the reconcile that
+    /// follows it in `dispatch_confined_stops` then stored the early one over
+    /// it. The last part runs those two calls.
+    ///
+    /// This does not fix the length of the wait: the stand-in supervisor
+    /// outlives any. `linux_execution.rs` in the CLI tests runs the same
+    /// reconcile over the real supervisor and a real leaf.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_reconcile_stores_no_proof_while_the_supervisor_of_a_released_writer_is_there() {
+        let stored = |host: &Host, id: &str| -> Value {
+            let effect = host.store.linux_effect(id).unwrap().unwrap();
+            assert_eq!(effect.state, "uncertain");
+            assert!(effect.receipt_json.is_none());
+            serde_json::from_str(effect.quiescence_json.as_deref().unwrap()).unwrap()
+        };
+        for case in ["released start", "released write"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut host, mission, id, _) = reopened_over_a_writer(dir.path(), case);
+            // Stands in for a supervisor that has not started its launcher.
+            let mut supervisor = Command::new("sleep").arg("60").spawn().unwrap();
+            let start = start_time(supervisor.id()).unwrap();
+            rusqlite::Connection::open(dir.path().join("mission.sqlite"))
+                .unwrap()
+                .execute(
+                    "UPDATE linux_execution_effects SET launcher_pid=?1, launcher_start=?2",
+                    rusqlite::params![supervisor.id(), start],
+                )
+                .unwrap();
+
+            host.reconcile_execution(&mission).unwrap();
+            let proof = stored(&host, &id);
+            assert_eq!(proof["proven"], false, "{case}: {proof}");
+            assert_eq!(proof["reason"], "supervisor_alive", "{case}: {proof}");
+            assert_eq!(
+                host.snapshot(&mission).unwrap().phase,
+                Phase::NeedsAttention,
+                "{case}"
+            );
+            assert!(host.store.ops_blocked(&mission).unwrap(), "{case}");
+
+            if case == "released start" {
+                admit_as_operator(&mut host, &mission, crate::CommandBody::Cancel);
+                host.stop_confined_linux_writers(&mission).unwrap();
+                host.reconcile_execution(&mission).unwrap();
+                assert!(host.cancel_blocked(&mission).unwrap());
+                let proof = stored(&host, &id);
+                assert_eq!(proof["proven"], false, "after a cancel: {proof}");
+                assert_eq!(
+                    proof["reason"], "supervisor_alive",
+                    "after a cancel: {proof}"
+                );
+            }
+
+            supervisor.kill().unwrap();
+            supervisor.wait().unwrap();
+            host.reconcile_execution(&mission).unwrap();
+            let proof = stored(&host, &id);
+            assert_eq!(proof["proven"], true, "{case}: {proof}");
+            assert_eq!(proof["populated"], 0, "{case}: {proof}");
+        }
+    }
+
+    /// The reconcile waits for nothing where no supervisor can still start
+    /// the writer, and stores the proof it stored before: the supervisor the
+    /// row names has ended, the row names none (a ledger older than v8), or
+    /// the writer had entered, so its launcher was in the leaf that is
+    /// killed.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_reconcile_proves_at_once_where_no_supervisor_can_start_the_writer() {
+        for case in [
+            "its supervisor has ended",
+            "it names no supervisor",
+            "it had entered",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let reached = if case == "it had entered" {
+                "entered start"
+            } else {
+                "released start"
+            };
+            // The fixture's row names a supervisor that no process is.
+            let (mut host, mission, id, _) = reopened_over_a_writer(dir.path(), reached);
+            let ledger = rusqlite::Connection::open(dir.path().join("mission.sqlite")).unwrap();
+            let mut supervisor = Command::new("sleep").arg("60").spawn().unwrap();
+            if case == "it names no supervisor" {
+                ledger
+                    .execute(
+                        "UPDATE linux_execution_effects SET launcher_pid=NULL, launcher_start=NULL",
+                        [],
+                    )
+                    .unwrap();
+            } else if case == "it had entered" {
+                ledger
+                    .execute(
+                        "UPDATE linux_execution_effects SET launcher_pid=?1, launcher_start=?2",
+                        rusqlite::params![supervisor.id(), start_time(supervisor.id()).unwrap()],
+                    )
+                    .unwrap();
+            }
+            let began = std::time::Instant::now();
+            host.reconcile_execution(&mission).unwrap();
+            let took = began.elapsed();
+            supervisor.kill().unwrap();
+            supervisor.wait().unwrap();
+            assert!(took < Duration::from_secs(4), "{case}: {took:?}");
+            let effect = host.store.linux_effect(&id).unwrap().unwrap();
+            assert_eq!(effect.state, "uncertain", "{case}");
+            assert!(effect.receipt_json.is_none(), "{case}");
+            let proof: Value =
+                serde_json::from_str(effect.quiescence_json.as_deref().unwrap()).unwrap();
+            assert_eq!(proof["proven"], true, "{case}: {proof}");
+            assert_eq!(proof["populated"], 0, "{case}: {proof}");
         }
     }
 
