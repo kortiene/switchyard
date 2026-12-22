@@ -5,6 +5,7 @@ mod control;
 mod core;
 mod crash;
 mod extra;
+mod revision;
 
 use std::path::Path;
 use std::time::Instant;
@@ -152,6 +153,90 @@ pub fn all() -> Vec<Experiment> {
             method: "Read Cargo.lock: rig-agent and rig-core resolve to exactly 0.47.2, and the Host stand-in's dependency closure contains no Rig crate.",
             mandatory: false,
             run: extra::x18,
+        },
+        Experiment {
+            id: "r19",
+            title: "Revision 2: tool-task identity from durable position only (R-01, R-19)",
+            method: "One model turn returns three calls with a provider id, no id and the same id again. Derive every identity by hand from session, request, turn and slot and compare; restart with one call answered, and with the response not yet stored; change the session id.",
+            mandatory: false,
+            run: revision::r19,
+        },
+        Experiment {
+            id: "r20",
+            title: "Revision 2: a stale checkpoint is refused (R-01)",
+            method: "For unique, repeated and missing provider call ids: save an early checkpoint, let both effects complete, put the early checkpoint back and start again. The Host must refuse it as stale_checkpoint and replay nothing. Then switch the Host's checkpoint judgement off and measure the identity layer alone.",
+            mandatory: false,
+            run: revision::r20,
+        },
+        Experiment {
+            id: "r21",
+            title: "Revision 2: a sibling state directory's checkpoint is refused (R-02)",
+            method: "Two state directories with the same mission, attempt and session ids. Copy the sibling's checkpoint over the victim's, once from a finished sibling and once from a sibling stopped at the same step, and start the victim.",
+            mandatory: false,
+            run: revision::r21,
+        },
+        Experiment {
+            id: "r22",
+            title: "Revision 2: crash windows of the checkpoint protocol (R-15)",
+            method: "SIGKILL the driver or the Host at five points between writing a checkpoint, recording it at the Host and putting it in place, at two different saves; restart and count writes, replays and refusals. Plant leftovers of killed atomic writes.",
+            mandatory: false,
+            run: revision::r22,
+        },
+        Experiment {
+            id: "r23",
+            title: "Revision 2: a completion the Host's record does not support is refused (R-02, N10)",
+            method: "The driver reports run.completed in the current generation (a) before any model turn, (b) after the model asked for a tool and before any effect, (c) while an effect it asked for is still open.",
+            mandatory: false,
+            run: revision::r23,
+        },
+        Experiment {
+            id: "r24",
+            title: "Revision 2: forged effect requests for a tool in the catalog (R-03)",
+            method: "Send effect requests for the catalog tool that the model did not ask for: two injected before any model turn, six beside the real request (no position, a made-up id, a slot or turn that is not on record, other arguments, another request id).",
+            mandatory: false,
+            run: revision::r24,
+        },
+        Experiment {
+            id: "r25",
+            title: "Revision 2: a wrong payload hash and a conflicting model request (R-05: N11, N12)",
+            method: "(a) The driver states the real effect request with a payload hash that is not its payload's. (b) The driver re-uses a model request id with another payload.",
+            mandatory: false,
+            run: revision::r25,
+        },
+        Experiment {
+            id: "r26",
+            title: "Revision 2: an uncertain model attempt counts against the budget (R-05: N6)",
+            method: "Limit of three model requests for a three-turn mission, re-send allowed by policy. Kill the Host after the first request reached the provider; restart and count requests at the provider against the limit.",
+            mandatory: false,
+            run: revision::r26,
+        },
+        Experiment {
+            id: "r27",
+            title: "Revision 2: a lost, altered or removed ledger tail (R-04)",
+            method: "After a write with no receipt: alter one byte of the last ledger record, remove it, cut it in half, remove the head record. Also: a torn append, a kill between a record and its head record, and a well-formed record of an unknown type.",
+            mandatory: false,
+            run: revision::r27,
+        },
+        Experiment {
+            id: "r28",
+            title: "Revision 2: a write racing the stop (R-09)",
+            method: "Hold an effect past the executor's last cancel check, cancel, let the stop time out, then let the write happen. Follow the order of the ledger records up to quiescence.",
+            mandatory: false,
+            run: revision::r28,
+        },
+        Experiment {
+            id: "r29",
+            title: "Revision 2: the default build cannot be armed by environment (R-07, R-14)",
+            method: "Run the default binaries with the fault variables and a canary variable set; compare with the fault build; capture the environment block of the process the Host starts as driver; look for the fault variable names in the binaries.",
+            mandatory: false,
+            run: revision::r29,
+        },
+        Experiment {
+            id: "r30",
+            title: "Revision 2: two effect slots in one tool task (R-06, contract row D2)",
+            method: "A catalog tool with two effect slots. One call: two effects with one tool-task id and two operation ids. Kill the driver between the slots, and the Host inside the second slot; restart.",
+            mandatory: false,
+            run: revision::r30,
         },
     ]
 }

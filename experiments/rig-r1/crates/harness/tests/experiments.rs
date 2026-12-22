@@ -114,6 +114,66 @@ fn x18_extra_pins_and_dependency_boundary() {
     run("x18");
 }
 
+#[test]
+fn r19_identity_from_durable_position_only() {
+    run("r19");
+}
+
+#[test]
+fn r20_a_stale_checkpoint_is_refused() {
+    run("r20");
+}
+
+#[test]
+fn r21_a_sibling_checkpoint_is_refused() {
+    run("r21");
+}
+
+#[test]
+fn r22_crash_windows_of_the_checkpoint_protocol() {
+    run("r22");
+}
+
+#[test]
+fn r23_an_unsupported_completion_is_refused() {
+    run("r23");
+}
+
+#[test]
+fn r24_forged_requests_for_a_catalog_tool() {
+    run("r24");
+}
+
+#[test]
+fn r25_wrong_payload_hash_and_conflicting_model_request() {
+    run("r25");
+}
+
+#[test]
+fn r26_an_uncertain_attempt_counts_against_the_budget() {
+    run("r26");
+}
+
+#[test]
+fn r27_a_lost_altered_or_removed_ledger_tail() {
+    run("r27");
+}
+
+#[test]
+fn r28_a_write_racing_the_stop() {
+    run("r28");
+}
+
+#[test]
+fn r29_the_default_build_cannot_be_armed_by_environment() {
+    run("r29");
+}
+
+#[test]
+fn r30_two_effect_slots_in_one_tool_task() {
+    run("r30");
+}
+
 // ----- the harness itself --------------------------------------------------
 
 fn passes(report: &mut Report, _: &Bins) -> Result<(), String> {
