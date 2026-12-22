@@ -755,6 +755,19 @@ fn assert_live_hold_stopped(host: &Host, world: &World, expected: &LiveStop) {
     world.origin();
 }
 
+/// A second write end of the supervisor's control pipe. While it is open, the
+/// host's death does not reach the supervisor, which would then kill the leaf.
+///
+/// Stopping the supervisor before the host dies is not enough: it leads a
+/// process group of its own (#249), and the kernel sends SIGHUP and SIGCONT to
+/// a group that the death orphans while a member is stopped.
+fn hold_control(supervisor: u32) -> fs::File {
+    OpenOptions::new()
+        .write(true)
+        .open(format!("/proc/{supervisor}/fd/0"))
+        .unwrap()
+}
+
 fn signal_process(pid: u32, flag: &str) {
     let status = Command::new("kill")
         .args([flag, &pid.to_string()])
@@ -976,9 +989,10 @@ fn host_live_process_hold_stop_stops_descendants_once_after_host_kill() {
         assert!(info["populated"].as_u64().unwrap() > 0);
         assert!(cgroup_populated(&cgroup) > 0);
         heartbeat_advances(&world.workspace.join("process.heartbeat"));
-        // Freeze the helper so host death does not reap the sandbox. The
-        // detached heartbeat is not that helper, so it keeps running.
-        signal_process(supervisor, "-STOP");
+        // Hold the helper's control pipe over the host's death, then freeze
+        // the helper, so that death does not reap the sandbox. The detached
+        // heartbeat is not that helper, so it keeps running.
+        let _control = hold_control(supervisor);
         assert!(cgroup_populated(&cgroup) > 0);
         heartbeat_advances(&world.workspace.join("process.heartbeat"));
         let child = crash.child.as_mut().unwrap();
@@ -986,6 +1000,7 @@ fn host_live_process_hold_stop_stops_descendants_once_after_host_kill() {
         let status = child.wait().unwrap();
         assert_eq!(status.signal(), Some(9));
         crash.child = None;
+        signal_process(supervisor, "-STOP");
         assert!(
             cgroup_populated(&cgroup) > 0,
             "host death stopped the writer before recovery"
@@ -1453,11 +1468,12 @@ fn host_kill_without_a_stop_does_not_dispatch_the_pending_continue() {
     let supervisor = u32::try_from(info["supervisor"].as_u64().unwrap()).unwrap();
     crash.cgroup = Some(cgroup.clone());
     crash.supervisor = Some(supervisor);
-    signal_process(supervisor, "-STOP");
+    let _control = hold_control(supervisor);
     let child = crash.child.as_mut().unwrap();
     child.kill().unwrap();
     assert_eq!(child.wait().unwrap().signal(), Some(9));
     crash.child = None;
+    signal_process(supervisor, "-STOP");
     assert!(cgroup_populated(&cgroup) > 0);
     let receipts_before = world.receipts();
     let mut host = world.reopen();

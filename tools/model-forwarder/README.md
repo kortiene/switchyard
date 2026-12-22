@@ -42,8 +42,9 @@ and it is never logged or written anywhere else.
    restart keeps the 40-request count, including after an upstream IP
    change. The drill is its own mission id and its own log. Both still
    count toward the operator's $10 ceiling.
-4. Point the confined host at `http://127.0.0.1:<port>/v1/chat/completions`
-   with no key in the URL.
+4. Point the confined host at `--model-endpoint http://127.0.0.1:<port>/v1`,
+   with no key in the URL. Switchyard refuses any other path; the client adds
+   `/chat/completions`.
 
 `--path` is required and has no default. The example path is
 `/v1/chat/completions`, which is what #227's pi-ai openai-completions

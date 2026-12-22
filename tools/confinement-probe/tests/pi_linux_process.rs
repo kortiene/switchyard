@@ -203,15 +203,17 @@ fn fresh_status_after_host_restart_leaves_live_process_in_cgroup() {
     assert_heartbeat_advances(&heartbeat);
     assert_cgroup_populated(&cgroup);
     // Host death closes the supervisor's control pipe, and that supervisor
-    // would then write cgroup.kill. Stop it first so the workload stays in
-    // the leaf across the restart. Status must not finish that kill.
-    signal(supervisor, "-STOP");
+    // would then write cgroup.kill. Hold that pipe over the death, then stop
+    // the supervisor, so the workload stays in the leaf across the restart.
+    // Status must not finish that kill.
+    let _control = hold_control(supervisor);
     assert_heartbeat_advances(&heartbeat);
     let namespace = probe::namespace_from_status(&sandbox.status_root).unwrap();
     let members = probe::namespace_members(&namespace).unwrap();
     assert!(!members.is_empty());
     live.worker.kill().unwrap();
     live.worker.wait().unwrap();
+    signal(supervisor, "-STOP");
     probe::require_quiescent(&namespace, &members).unwrap();
     assert_cgroup_populated(&cgroup);
     assert_heartbeat_advances(&heartbeat);
@@ -277,6 +279,19 @@ impl Drop for LiveOrphan {
         let _ = self.worker.kill();
         let _ = self.worker.wait();
     }
+}
+
+/// A second write end of the supervisor's control pipe. While it is open, the
+/// host's death does not reach the supervisor, which would then kill the leaf.
+///
+/// Stopping the supervisor before the host dies is not enough: it leads a
+/// process group of its own (#249), and the kernel sends SIGHUP and SIGCONT to
+/// a group that the death orphans while a member is stopped.
+fn hold_control(supervisor: u32) -> fs::File {
+    fs::OpenOptions::new()
+        .write(true)
+        .open(format!("/proc/{supervisor}/fd/0"))
+        .unwrap()
 }
 
 fn signal(pid: u32, flag: &str) {

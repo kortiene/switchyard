@@ -8,6 +8,7 @@ mod storage;
 
 use std::fs;
 use std::io::Write;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -743,7 +744,15 @@ impl Drop for LaunchSupervisor {
     }
 }
 
+/// Start the launcher on a thread that stays until the session stops, in a
+/// process group of its own.
+///
+/// A Ctrl-C at a terminal goes to the whole foreground group. It is for the
+/// host alone, which ends the bridge through [`ConfinedPiSession::stop`]. The
+/// group is set before the exec. Parent death does not go by group: the
+/// launcher asks for that signal, and it follows this thread.
 fn spawn_supervised(mut command: Command) -> Result<(Child, LaunchSupervisor)> {
+    command.process_group(0);
     let (started, ready) = channel();
     let (shutdown, stop) = channel();
     let thread = std::thread::Builder::new()
@@ -954,3 +963,308 @@ fn start_time(pid: u32) -> Result<String> {
 
 #[cfg(test)]
 mod tests;
+
+/// A process group standing in for the foreground group of a terminal, for
+/// the tests of what a Ctrl-C typed there reaches.
+///
+/// The test runs itself again as the host of that group. The host has SIGINT
+/// blocked, not ignored: it stays in the group, the signal is delivered to it
+/// and stays pending where the test can read it, and it lives on, as the CLI
+/// does with its handler. A child inherits a blocked signal and would not
+/// inherit a handler, so the stand-in children undo it with [`DEFAULT_SIGINT`].
+#[cfg(test)]
+pub(crate) mod foreground_group {
+    use std::fs;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::process::CommandExt;
+    use std::path::Path;
+    use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::sync::mpsc::{Receiver, channel};
+    use std::time::{Duration, Instant};
+
+    use rustix::process::{Pid, Signal, getpgid, getpgrp, kill_process_group};
+
+    const DIRECTORY: &str = "SW_FOREGROUND_GROUP_DIR";
+    const PATIENCE: Duration = Duration::from_secs(20);
+    /// Bit n-1 is signal n, and SIGINT is 2.
+    const SIGINT: u64 = 0b10;
+
+    /// The first lines of a stand-in child, in Python: a SIGINT ends it, as
+    /// it ends the helper and Bubblewrap. This crate has no unsafe code, so
+    /// it can neither install a handler in the host nor change a mask.
+    pub(crate) const DEFAULT_SIGINT: &str = "import os, signal, sys, time
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.pthread_sigmask(signal.SIG_SETMASK, [])
+";
+
+    /// The directory the test handed over, when this process is the host.
+    pub(crate) fn host_directory() -> Option<std::path::PathBuf> {
+        std::env::var_os(DIRECTORY).map(Into::into)
+    }
+
+    /// Tell the test something. libtest may have an unfinished line on
+    /// stdout, so the message starts its own.
+    pub(crate) fn say(message: &str) {
+        println!("\n@{message}");
+        std::io::stdout().flush().unwrap();
+    }
+
+    /// Wait for the test to say that the signal was sent, and check that this
+    /// host got it.
+    pub(crate) fn await_interrupt() {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).unwrap();
+        assert_eq!(line, "SENT\n");
+        let pending = mask("self", "ShdPnd") | mask("self", "SigPnd");
+        assert_ne!(pending & SIGINT, 0, "the host did not get the SIGINT");
+    }
+
+    /// Stay until the test kills this host, or is gone itself.
+    pub(crate) fn await_kill() {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).unwrap();
+        panic!("the test did not kill its host: {line:?}");
+    }
+
+    fn mask(pid: &str, field: &str) -> u64 {
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        let value = status
+            .lines()
+            .find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))
+            .unwrap();
+        u64::from_str_radix(value.trim(), 16).unwrap()
+    }
+
+    /// SIGINT would end `child` if it got one. Without this the tests would
+    /// pass for a child that only inherited a blocked or ignored signal.
+    pub(crate) fn assert_interruptible(child: u32) {
+        for field in ["SigBlk", "SigIgn", "SigCgt"] {
+            let set = mask(&child.to_string(), field);
+            assert_eq!(set & SIGINT, 0, "{field} of the child holds SIGINT");
+        }
+    }
+
+    /// Parent, process group and start time of a process that has not ended.
+    /// A zombie has ended.
+    fn stat(pid: i32) -> Option<(i32, i32, String)> {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (_, fields) = stat.rsplit_once(") ")?;
+        let fields: Vec<_> = fields.split_whitespace().collect();
+        if matches!(fields[0], "Z" | "X") {
+            return None;
+        }
+        Some((
+            fields[1].parse().ok()?,
+            fields[2].parse().ok()?,
+            fields[19].to_owned(),
+        ))
+    }
+
+    /// One process, by pid and start time.
+    pub(crate) struct Process(i32, String);
+
+    impl Process {
+        pub(crate) fn running(pid: i32) -> Self {
+            Self(pid, stat(pid).expect("the process is running").2)
+        }
+
+        pub(crate) fn assert_ends(&self) {
+            let deadline = Instant::now() + PATIENCE;
+            while stat(self.0).is_some_and(|(_, _, start)| start == self.1) {
+                assert!(
+                    Instant::now() < deadline,
+                    "process {} outlived its host",
+                    self.0
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    pub(crate) struct Group {
+        host: Child,
+        input: ChildStdin,
+        lines: Receiver<String>,
+    }
+
+    impl Group {
+        /// Run `test`, named by its full path, again as the host of a process
+        /// group of its own.
+        pub(crate) fn start(test: &str, directory: &Path) -> Self {
+            let (_, test) = test.split_once("::").unwrap();
+            let mut host = Command::new("/usr/bin/env")
+                .args(["--default-signal=INT", "--block-signal=INT"])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(DIRECTORY, directory)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let input = host.stdin.take().unwrap();
+            let output = host.stdout.take().unwrap();
+            let (sender, lines) = channel();
+            std::thread::spawn(move || {
+                for line in BufReader::new(output).lines().map_while(Result::ok) {
+                    if let Some(message) = line.strip_prefix('@')
+                        && sender.send(message.to_owned()).is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            Self { host, input, lines }
+        }
+
+        pub(crate) fn heard(&self) -> String {
+            self.lines
+                .recv_timeout(PATIENCE)
+                .expect("the host of the group failed or said nothing")
+        }
+
+        fn leader(&self) -> Pid {
+            Pid::from_child(&self.host)
+        }
+
+        /// The Ctrl-C: SIGINT to every process of the group and to no other.
+        /// The group has to be the one this test made, with nothing in it but
+        /// its host and what that host started.
+        pub(crate) fn interrupt(&mut self) {
+            let leader = self.leader();
+            assert_eq!(getpgid(Some(leader)).unwrap(), leader);
+            assert_ne!(getpgrp(), leader);
+            let leader = leader.as_raw_nonzero().get();
+            for entry in fs::read_dir("/proc").unwrap().flatten() {
+                let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
+                    continue;
+                };
+                if stat(pid).is_none_or(|(_, group, _)| group != leader) {
+                    continue;
+                }
+                let mut ancestor = pid;
+                while ancestor != leader {
+                    ancestor = stat(ancestor).map_or(0, |(parent, _, _)| parent);
+                    assert!(ancestor > 1, "process {pid} is not of this test");
+                }
+            }
+            kill_process_group(self.leader(), Signal::INT).unwrap();
+            self.input.write_all(b"SENT\n").unwrap();
+        }
+
+        /// SIGKILL to the host alone.
+        pub(crate) fn kill_host(&mut self) {
+            self.host.kill().unwrap();
+            self.host.wait().unwrap();
+        }
+
+        pub(crate) fn assert_host_passed(mut self) {
+            assert!(self.host.wait().unwrap().success(), "the host failed");
+        }
+    }
+
+    impl Drop for Group {
+        fn drop(&mut self) {
+            let _ = self.host.kill();
+            let _ = self.host.wait();
+        }
+    }
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use super::foreground_group::{self, Group, Process};
+    use super::*;
+    use std::io::{BufRead, BufReader};
+
+    /// A stand-in for the outer process of the bridge. Like the launcher it
+    /// asks for SIGKILL when the thread that started it ends, and nothing
+    /// else ends it: it answers each line, and it outlives its stdin.
+    fn stand_in() -> Command {
+        let mut command = Command::new("/usr/bin/setpriv");
+        command
+            .args(["--pdeathsig", "KILL", "/usr/bin/python3", "-I", "-c"])
+            .arg(format!(
+                "{}for line in sys.stdin: print(line, end='', flush=True)\ntime.sleep(600)",
+                foreground_group::DEFAULT_SIGINT
+            ))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        command
+    }
+
+    fn assert_answers(child: &mut Child, output: &mut impl BufRead, line: &str) {
+        // A bridge the signal has ended closed the pipe, or closes it unanswered.
+        let sent = writeln!(child.stdin.as_mut().unwrap(), "{line}");
+        let mut answer = String::new();
+        let _ = output.read_line(&mut answer);
+        assert!(
+            sent.is_ok() && answer.trim_end() == line,
+            "the bridge was ended by something other than the stop path: {:?}",
+            child.wait()
+        );
+    }
+
+    /// A Ctrl-C at a terminal is sent to its whole foreground group. The
+    /// bridge has to be there for the stop path to end. It used to be in the
+    /// host's group and died of the signal.
+    #[test]
+    fn confined_pi_terminal_interrupt_leaves_the_bridge_to_the_stop_path() {
+        let Some(_) = foreground_group::host_directory() else {
+            let directory = tempfile::tempdir().unwrap();
+            let mut group = Group::start(
+                concat!(
+                    module_path!(),
+                    "::confined_pi_terminal_interrupt_leaves_the_bridge_to_the_stop_path"
+                ),
+                directory.path(),
+            );
+            assert_eq!(group.heard(), "HELD");
+            group.interrupt();
+            group.assert_host_passed();
+            return;
+        };
+        let (mut child, mut supervisor) = spawn_supervised(stand_in()).unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        assert_answers(&mut child, &mut output, "before");
+        foreground_group::assert_interruptible(child.id());
+        foreground_group::say("HELD");
+        foreground_group::await_interrupt();
+        assert_answers(&mut child, &mut output, "after");
+        // As `ConfinedPiSession::stop` ends it.
+        child.kill().unwrap();
+        child.wait().unwrap();
+        supervisor.shutdown().unwrap();
+    }
+
+    /// A bridge outside the host's group still ends with its host.
+    #[test]
+    fn confined_pi_host_sigkill_ends_a_bridge_the_terminal_does_not_reach() {
+        let Some(_) = foreground_group::host_directory() else {
+            let directory = tempfile::tempdir().unwrap();
+            let mut group = Group::start(
+                concat!(
+                    module_path!(),
+                    "::confined_pi_host_sigkill_ends_a_bridge_the_terminal_does_not_reach"
+                ),
+                directory.path(),
+            );
+            let bridge = Process::running(group.heard().parse().unwrap());
+            group.kill_host();
+            bridge.assert_ends();
+            return;
+        };
+        let (mut child, _supervisor) = spawn_supervised(stand_in()).unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        // It answers, so its parent-death signal is set.
+        assert_answers(&mut child, &mut output, "up");
+        assert_eq!(
+            rustix::process::getpgid(Some(rustix::process::Pid::from_child(&child))).unwrap(),
+            rustix::process::Pid::from_child(&child),
+            "the bridge does not lead a process group of its own"
+        );
+        foreground_group::say(&child.id().to_string());
+        foreground_group::await_kill();
+    }
+}
