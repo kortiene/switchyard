@@ -335,6 +335,7 @@ fn confined_pi_mismatched_runtime_digest_is_refused_before_recovery() {
         false,
         super::OpenLimits {
             wall: super::BRIDGE_WALL,
+            cpu_rlimit_seconds: crate::budget::LEGACY_BRIDGE_CPU_RLIMIT_SECONDS,
             model_egress: super::ModelEgress::Conformance,
         },
     ) {

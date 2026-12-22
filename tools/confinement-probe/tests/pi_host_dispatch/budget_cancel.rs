@@ -1,6 +1,8 @@
 //! SIGINT and SIGKILL on the confined path. Both settle through the existing
 //! `stop` proof (`rekill_and_prove`, then reconcile and `ops_blocked`).
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -1562,4 +1564,181 @@ fn nix_signal(pid: u32, name: &str) {
         .status()
         .unwrap();
     assert!(status.success());
+}
+
+/// Burn CPU on a Node worker so the main thread can still answer the host.
+/// The product launch path, including `prlimit --cpu`, stays in place.
+fn cpu_spin_world(budgets: &[(&str, u64)]) -> (World, Host) {
+    World::frozen_with(
+        "answer",
+        |root, config| {
+            fs::write(
+                root.join("cpu-spin.cjs"),
+                "'use strict';\n\
+                 const { Worker } = require('node:worker_threads');\n\
+                 new Worker('while (true) { Math.imul(1, 1); }', { eval: true });\n",
+            )
+            .unwrap();
+            let original = config.launcher.clone();
+            let wrapper = root.join("cpu-spin-launcher");
+            for path in [root, &original] {
+                assert!(!path.to_str().unwrap().contains('\''));
+            }
+            fs::write(
+                &wrapper,
+                format!(
+                    r#"#!/bin/bash
+set -euo pipefail
+args=()
+previous=''
+for arg in "$@"; do
+  if [[ "$arg" == --unshare-user ]]; then
+    args+=(--ro-bind '{root}/cpu-spin.cjs' /cpu-spin.cjs)
+  fi
+  # `/guard.cjs` is also a bind destination. Only the Node `--require` pair
+  # is the preload list.
+  if [[ "$previous" == --require && "$arg" == /guard.cjs ]]; then
+    args+=(/guard.cjs --require /cpu-spin.cjs)
+  else
+    args+=("$arg")
+  fi
+  previous="$arg"
+done
+exec '{launcher}' "${{args[@]}}"
+"#,
+                    root = root.display(),
+                    launcher = original.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+            config.launcher = wrapper;
+        },
+        budgets,
+    )
+}
+
+fn bridge_cpu_usage(host: &Host, mission: &str) -> Duration {
+    let stat = fs::read_to_string(bridge_leaf(host, mission).join("cpu.stat")).unwrap();
+    for line in stat.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some("usage_usec") {
+            let usec: u64 = parts.next().unwrap().parse().unwrap();
+            return Duration::from_micros(usec);
+        }
+    }
+    panic!("cpu.stat has no usage_usec:\n{stat}");
+}
+
+fn bridge_cpu_rlimit_seconds(host: &Host, mission: &str) -> u64 {
+    let leaf = bridge_leaf(host, mission);
+    let pids = fs::read_to_string(leaf.join("cgroup.procs")).unwrap();
+    for pid in pids.split_whitespace() {
+        let limits = fs::read_to_string(format!("/proc/{pid}/limits")).unwrap_or_default();
+        for line in limits.lines() {
+            if line.starts_with("Max cpu time") {
+                let soft = line.split_whitespace().nth(3).unwrap();
+                if soft != "unlimited" {
+                    return soft.parse().unwrap();
+                }
+            }
+        }
+    }
+    panic!("no CPU rlimit on bridge leaf {}", leaf.display());
+}
+
+fn wait_for_bridge_cpu(
+    host: &mut Host,
+    mission: &str,
+    minimum: Duration,
+    timeout: Duration,
+) -> Duration {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let poll = host.poll_runtime(mission);
+        let usage = bridge_cpu_usage(host, mission);
+        if usage > minimum {
+            return usage;
+        }
+        if let Err(error) = poll {
+            panic!(
+                "bridge stopped before {minimum:?} of CPU ({usage:?}): {error}; {}",
+                host.snapshot(mission).unwrap().to_json()
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "bridge CPU stayed at {usage:?}, need more than {minimum:?}: {}",
+            host.snapshot(mission).unwrap().to_json()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A busy bridge that has used more than the leftover 10s rlimit, but is
+/// still under the frozen cap, keeps running. The host launch rlimit sits
+/// above that freeze, so the kernel does not end the process first.
+#[test]
+fn a_bridge_past_ten_cpu_seconds_keeps_running_under_the_frozen_cap() {
+    let frozen = 30;
+    let (world, mut host) = cpu_spin_world(&[("bridgeCpuSeconds", frozen)]);
+    idle_bridge(&mut host, &world.mission);
+    assert_eq!(
+        bridge_cpu_rlimit_seconds(&host, &world.mission),
+        frozen + switchyard_core::BRIDGE_CPU_RLIMIT_GRACE_SECONDS
+    );
+    let usage = wait_for_bridge_cpu(
+        &mut host,
+        &world.mission,
+        Duration::from_secs(11),
+        Duration::from_secs(90),
+    );
+    assert!(usage > Duration::from_secs(10), "{usage:?}");
+    assert!(usage < Duration::from_secs(frozen), "{usage:?}");
+    let live = host.snapshot(&world.mission).unwrap();
+    assert_eq!(live.phase, Phase::Implementing, "{}", live.to_json());
+    assert!(live.attention_reason.is_none(), "{}", live.to_json());
+    admit(&mut host, &world.mission, CommandBody::Cancel);
+    host.dispatch_pending(&world.mission).unwrap();
+    assert_eq!(
+        host.snapshot(&world.mission).unwrap().phase,
+        Phase::Cancelled
+    );
+}
+
+/// Passing the frozen CPU cap records `runtime_budget_exhausted`. The
+/// launch rlimit is above that cap, so the host check is what ends the run.
+#[test]
+fn a_bridge_past_the_frozen_cpu_cap_records_runtime_budget_exhausted() {
+    let frozen = 12;
+    let (world, mut host) = cpu_spin_world(&[("bridgeCpuSeconds", frozen)]);
+    idle_bridge(&mut host, &world.mission);
+    assert_eq!(
+        bridge_cpu_rlimit_seconds(&host, &world.mission),
+        frozen + switchyard_core::BRIDGE_CPU_RLIMIT_GRACE_SECONDS
+    );
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let _ = host.poll_runtime(&world.mission);
+        let snap = host.snapshot(&world.mission).unwrap();
+        if snap.phase == Phase::NeedsAttention {
+            assert_eq!(
+                snap.attention_reason.as_deref(),
+                Some("runtime_budget_exhausted"),
+                "{}",
+                snap.to_json()
+            );
+            assert_eq!(
+                snap.to_json()["attentionReason"],
+                "runtime_budget_exhausted"
+            );
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "frozen CPU cap did not exhaust: {}",
+            snap.to_json()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

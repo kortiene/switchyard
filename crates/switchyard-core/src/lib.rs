@@ -46,9 +46,10 @@ mod workspace;
 pub use workspace::WorkspaceView;
 
 pub use budget::{
-    ATTEMPT_WALL_COUNTS_VERIFIER, ATTEMPT_WALL_SECONDS, BRIDGE_CPU_SECONDS, BRIDGE_WALL_SECONDS,
-    DEFAULT_MAX_PLAN_REVISIONS, DEFAULT_MAX_REPAIRS, EgressHistory, FrozenBudgets,
-    MAX_MODEL_REQUESTS, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, attempt_wall_charge,
+    ATTEMPT_WALL_COUNTS_VERIFIER, ATTEMPT_WALL_SECONDS, BRIDGE_CPU_RLIMIT_GRACE_SECONDS,
+    BRIDGE_CPU_SECONDS, BRIDGE_WALL_SECONDS, DEFAULT_MAX_PLAN_REVISIONS, DEFAULT_MAX_REPAIRS,
+    EgressHistory, FrozenBudgets, LEGACY_BRIDGE_CPU_RLIMIT_SECONDS, MAX_MODEL_REQUESTS,
+    MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, attempt_wall_charge, bridge_cpu_rlimit_seconds,
     clear_operator_stop, model_connection_allowance, model_egress_exhausted, opens_without_work,
     operator_stop_requested, request_operator_stop,
 };

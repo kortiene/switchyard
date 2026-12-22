@@ -440,6 +440,7 @@ pub(super) fn argv(
     proxy_dir: Option<&Path>,
     installed: &Value,
     fixture: &str,
+    cpu_rlimit_seconds: u64,
 ) -> Result<Vec<String>> {
     // Re-hash at launch and bind the canonical paths from this second look.
     let install = inspect_runtime(&config.runtime)?;
@@ -448,9 +449,12 @@ pub(super) fn argv(
             "runtime root changed between validation and launch",
         ));
     }
+    // Soft and hard limits match. The host budget check has to win, so this
+    // value sits above a frozen `bridgeCpuSeconds` when one exists.
+    let cpu = format!("--cpu={cpu_rlimit_seconds}:{cpu_rlimit_seconds}");
     let mut args: Vec<String> = [
         "/usr/bin/prlimit",
-        "--cpu=10:10",
+        cpu.as_str(),
         "--fsize=16777216:16777216",
         "--nofile=128:128",
         "--",

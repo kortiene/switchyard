@@ -45,6 +45,36 @@ pub const MAX_REQUEST_BYTES: u64 = 256 * 1024;
 pub const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 pub const BRIDGE_CPU_SECONDS: u64 = 120;
 
+/// Launch `prlimit --cpu` used when the freeze has no `bridgeCpuSeconds`.
+///
+/// Pre-#218 ledgers keep this bound. Direct session opens have no freeze
+/// and keep it too.
+pub const LEGACY_BRIDGE_CPU_RLIMIT_SECONDS: u64 = 10;
+
+/// CPU seconds the launch rlimit sits above a frozen `bridgeCpuSeconds`.
+///
+/// The host records `runtime_budget_exhausted` from cgroup `cpu.stat` once
+/// usage passes the freeze. The rlimit is a per-process backstop against a
+/// runaway bridge, and it sits above that freeze so the host records the
+/// typed budget outcome before the kernel ends a busy process. Ten CPU
+/// seconds is well above the host poll interval.
+pub const BRIDGE_CPU_RLIMIT_GRACE_SECONDS: u64 = 10;
+
+/// Per-process CPU rlimit for one confined bridge launch.
+///
+/// A missing freeze keeps [`LEGACY_BRIDGE_CPU_RLIMIT_SECONDS`]. A present
+/// freeze raises the rlimit to that many seconds plus
+/// [`BRIDGE_CPU_RLIMIT_GRACE_SECONDS`], so a successor that raises
+/// `bridgeCpuSeconds` is not capped by the old fixed 10s bound.
+pub fn bridge_cpu_rlimit_seconds(frozen: Option<Duration>) -> u64 {
+    match frozen {
+        Some(cap) => cap
+            .as_secs()
+            .saturating_add(BRIDGE_CPU_RLIMIT_GRACE_SECONDS),
+        None => LEGACY_BRIDGE_CPU_RLIMIT_SECONDS,
+    }
+}
+
 /// What the 45-minute attempt wall counts. This is the only switch.
 ///
 /// Confirmed by the owner for #218: "yes, #218's 45-min attempt wall counts
@@ -644,6 +674,48 @@ mod tests {
         assert_eq!(MAX_REQUEST_BYTES, 256 * 1024);
         assert_eq!(MAX_RESPONSE_BYTES, 1024 * 1024);
         assert_eq!(BRIDGE_CPU_SECONDS, 120);
+        assert_eq!(LEGACY_BRIDGE_CPU_RLIMIT_SECONDS, 10);
+        assert_eq!(BRIDGE_CPU_RLIMIT_GRACE_SECONDS, 10);
+    }
+
+    #[test]
+    fn bridge_cpu_rlimit_stays_above_the_frozen_budget() {
+        assert_eq!(bridge_cpu_rlimit_seconds(None), 10);
+        assert_eq!(
+            bridge_cpu_rlimit_seconds(Some(Duration::from_secs(BRIDGE_CPU_SECONDS))),
+            BRIDGE_CPU_SECONDS + BRIDGE_CPU_RLIMIT_GRACE_SECONDS
+        );
+        // A successor that raises the freeze is not capped by the old 10s bound.
+        assert_eq!(
+            bridge_cpu_rlimit_seconds(Some(Duration::from_secs(300))),
+            300 + BRIDGE_CPU_RLIMIT_GRACE_SECONDS
+        );
+        assert!(
+            bridge_cpu_rlimit_seconds(Some(Duration::from_secs(12)))
+                > LEGACY_BRIDGE_CPU_RLIMIT_SECONDS
+        );
+        assert!(
+            bridge_cpu_rlimit_seconds(Some(Duration::from_secs(BRIDGE_CPU_SECONDS)))
+                > BRIDGE_CPU_SECONDS
+        );
+    }
+
+    /// The product launch path must not keep the leftover `--cpu=10:10`.
+    /// The Linux execution helper is a different sandbox and keeps its own
+    /// 10s bound.
+    #[test]
+    fn confined_bridge_launch_takes_the_cpu_rlimit_from_the_open() {
+        let policy = include_str!("execution/confined_pi/policy.rs");
+        assert!(
+            !policy.contains("--cpu=10:10"),
+            "product bridge launch still hardcodes the 10s CPU rlimit"
+        );
+        assert!(policy.contains("cpu_rlimit_seconds"));
+        let helper = include_str!("linux_execution/helper.rs");
+        assert!(
+            helper.contains("--cpu=10:10"),
+            "linux execution helper CPU rlimit should stay on its own path"
+        );
     }
 
     /// Source text, on purpose. The property is that the stop path never
