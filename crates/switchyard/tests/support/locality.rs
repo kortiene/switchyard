@@ -23,14 +23,17 @@
 //! - That the record is there and whole: every assertion above is that
 //!   something is absent, and a record that was never written is empty too.
 //!   So the library writes a `loaded` line when it enters a process, with
-//!   the number [`Observers::attach`] gave the command, and an `ended` line
-//!   when the process exits, with the number of lines the process wrote.
+//!   the number [`Observers::attach`] gave the command and the arguments of
+//!   the process, and an `ended` line when the process exits, with the
+//!   number of lines the process wrote.
 //!   The test fails when nothing was attached, when an attached command has
 //!   no `loaded` line, when it has no `ended` line, when the log holds fewer
 //!   lines of a process than its `ended` line states, and when the log no
 //!   longer begins with what was read from it earlier. A test also says how
-//!   many commands it observed ([`Observers::commands`]) and which file a
-//!   command had to open ([`Observers::assert_opened`]).
+//!   many commands it observed ([`Observers::commands`]), which file a
+//!   command had to open ([`Observers::assert_opened`]) and which command
+//!   the record is of ([`Observers::assert_ran`]): another command on the
+//!   same ledger has the count and the open as well.
 //! - The planted tree: stand-ins for the credential files a cancel could be
 //!   tempted to read ([`Planted`]), under a home directory of their own and
 //!   beside it. Their paths reach the command through the environment. An
@@ -54,9 +57,13 @@
 //!   zones) and every open of a crate that calls the kernel directly, as
 //!   `rustix` does by default.
 //! - A statically linked child, which loads no preloaded library.
-//! - A descendant started with a cleared environment. The host starts the
-//!   bridge launcher, `git` and its version checks of `node`, `bwrap` and
-//!   `prlimit` that way, so none of them is in the record.
+//! - A descendant started with a cleared environment, or without the
+//!   variable that names the record. The host starts the bridge launcher,
+//!   `git` and its version checks of `node`, `bwrap` and `prlimit` with a
+//!   cleared environment, so none of them is in the record. The library
+//!   reads that variable once in a process and keeps it, so a process that
+//!   takes the variable out of its own environment is still recorded; what
+//!   it starts afterwards is not.
 //!
 //! For those three the inotify watch still reports an open of a planted file
 //! or directory, and the two listeners still count. An open of any other
@@ -92,6 +99,9 @@
 //!   there and a record that is cut. A command that rewrote its record with
 //!   as many lines as it had written is not found out, and neither is one
 //!   that removed only the lines of a child it started.
+//! - The record is judged when the test reads it, which is when the observed
+//!   command has exited. What a descendant that the command left running
+//!   does after that is not judged, whether or not it is in the record.
 //!
 //! What the observers need of the machine is checked when they start
 //! ([`preconditions`]), and a missing one is named: `cc`, a loopback
@@ -200,6 +210,7 @@ const PROBE_REVERSE_ENV: &str = "SWITCHYARD_TEST_PROBE_REVERSE";
 const PROBE_UNIX_ENV: &str = "SWITCHYARD_TEST_PROBE_UNIX";
 const PROBE_UNIX_SEND_ENV: &str = "SWITCHYARD_TEST_PROBE_UNIX_SEND";
 const PROBE_CUT_ENV: &str = "SWITCHYARD_TEST_PROBE_CUT";
+const PROBE_UNNAMED_ENV: &str = "SWITCHYARD_TEST_PROBE_UNNAMED";
 
 /// Reserved by RFC 2606: no resolver has an answer for it.
 const PROBE_NAME: &str = "switchyard-observer-probe.invalid";
@@ -259,9 +270,59 @@ static void *next(const char *name) {
     return dlsym(RTLD_NEXT, name);
 }
 
+/* The arguments of this process after the program's name, as the kernel
+   holds them when the library is loaded, each after a space. A byte that is
+   not printable ASCII, a space and `%` are written as `%XX`, and an empty
+   argument as a lone `%`, so one argument is one word. Returns 0 when they
+   could not be read whole into `out`. */
+static int arguments(char *out, size_t size) {
+    char raw[2048];
+    int fd = real_open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return 0;
+    }
+    size_t length = 0;
+    while (length < sizeof(raw)) {
+        ssize_t got = read(fd, raw + length, sizeof(raw) - length);
+        if (got <= 0) {
+            break;
+        }
+        length += (size_t)got;
+    }
+    close(fd);
+    if (length == 0 || length == sizeof(raw) || raw[length - 1] != '\0') {
+        return 0;
+    }
+    size_t from = strlen(raw) + 1;
+    size_t at = 0;
+    while (from < length) {
+        if (at + 3 >= size) {
+            return 0;
+        }
+        out[at++] = ' ';
+        if (raw[from] == '\0') {
+            out[at++] = '%';
+        }
+        for (; raw[from] != '\0'; from++) {
+            unsigned char byte = (unsigned char)raw[from];
+            if (at + 4 >= size) {
+                return 0;
+            }
+            if (byte <= ' ' || byte >= 0x7f || byte == '%') {
+                at += (size_t)snprintf(out + at, 4, "%%%02X", byte);
+            } else {
+                out[at++] = (char)byte;
+            }
+        }
+        from++;
+    }
+    out[at] = '\0';
+    return 1;
+}
+
 /* Found once, when the library is loaded. A call that comes earlier finds its
-   own. The `loaded` line says that the library is in this process, and which
-   attached command the process belongs to. */
+   own. The `loaded` line says that the library is in this process, which
+   attached command the process belongs to, and what its arguments are. */
 __attribute__((constructor)) static void resolve(void) {
     real_open = (open_fn)next("open");
     real_open64 = (open_fn)next("open64");
@@ -282,9 +343,12 @@ __attribute__((constructor)) static void resolve(void) {
     real_sendmsg = (ssize_t (*)(int, const struct msghdr *, int))next("sendmsg");
     real_sendmmsg = (int (*)(int, struct mmsghdr *, unsigned int, int))next("sendmmsg");
     const char *id = getenv("SWITCHYARD_TEST_LOCALITY_ID");
-    char text[NAME_MAX + 64];
-    snprintf(text, sizeof(text), "%s %s", id == NULL || id[0] == '\0' ? "-" : id,
-             program_invocation_short_name);
+    char words[3 * 2048 + 16];
+    char text[NAME_MAX + 64 + sizeof(words)];
+    int read_whole = arguments(words, sizeof(words));
+    snprintf(text, sizeof(text), "%s %s %s%s", id == NULL || id[0] == '\0' ? "-" : id,
+             program_invocation_short_name, read_whole ? "argv" : "argv-unread",
+             read_whole ? words : "");
     record("loaded", text);
 }
 
@@ -297,9 +361,24 @@ __attribute__((destructor)) static void finish(void) {
     record("ended", text);
 }
 
+/* Where the record goes: read from the environment once, at the first line,
+   and kept. A process that takes the variable out of its environment later
+   is still recorded. 0: not read yet, 1: known, -1: there is none. */
+static char log_path[PATH_MAX];
+static int log_known;
+
 static void record(const char *call, const char *detail) {
-    const char *path = getenv("SWITCHYARD_TEST_LOCALITY_LOG");
-    if (path == NULL || inside) {
+    if (log_known == 0) {
+        const char *named = getenv("SWITCHYARD_TEST_LOCALITY_LOG");
+        if (named == NULL || strlen(named) >= sizeof(log_path)) {
+            log_known = -1;
+        } else {
+            strcpy(log_path, named);
+            log_known = 1;
+        }
+    }
+    const char *path = log_path;
+    if (log_known < 0 || inside) {
         return;
     }
     int saved = errno;
@@ -1008,6 +1087,22 @@ fn record_faults(attached: &[u32], seen: &[Call]) -> Vec<String> {
     faults
 }
 
+/// One argument as the library writes it in a `loaded` line: a byte that is
+/// not printable ASCII, a space and `%` as `%XX`, and an empty argument as a
+/// lone `%`.
+fn word(argument: &[u8]) -> String {
+    if argument.is_empty() {
+        return "%".to_owned();
+    }
+    argument
+        .iter()
+        .map(|byte| match byte {
+            b'%' | 0..=b' ' | 0x7f.. => format!("%{byte:02X}"),
+            _ => char::from(*byte).to_string(),
+        })
+        .collect()
+}
+
 /// What the observers need of the directory they are given, checked before
 /// anything is built in it. Each failure names its cause: left alone, the
 /// same conditions fail later with a loader symptom or an `unwrap`.
@@ -1432,6 +1527,9 @@ struct Probe {
     /// After everything else, open this path, cut the log back to the
     /// length it had before, and go on to open `/dev/null` a few times.
     cut: Option<PathBuf>,
+    /// Open this path while the variable that names the record is out of
+    /// the probe's environment, and put the variable back.
+    unnamed: Option<PathBuf>,
 }
 
 /// Where the record stood when a cancel began: what came before is the work
@@ -1568,6 +1666,7 @@ impl Observers {
             (PROBE_UNIX_SEND_ENV, &probe.unix_send),
             (PROBE_REOPEN_ENV, &probe.reopen),
             (PROBE_CUT_ENV, &probe.cut),
+            (PROBE_UNNAMED_ENV, &probe.unnamed),
         ] {
             if let Some(path) = path {
                 command.env(name, path);
@@ -1667,6 +1766,38 @@ impl Observers {
             "the record of command {id} (process {pid:?}) has no open of {}: the observers' \
              library was not in it, or the record was cut\n{record}",
             path.display()
+        );
+    }
+
+    /// The command attached last is `command`: the library found the
+    /// arguments of `command` in the process it entered. The count of
+    /// commands and the open of a ledger do not show that, because another
+    /// command on the same ledger has both. To be called once the command
+    /// has started.
+    pub fn assert_ran(&self, command: &Command) {
+        let seen = self.calls.seen();
+        let record = self.report(&seen, 0, &[]);
+        let id = *self
+            .calls
+            .attached()
+            .last()
+            .expect("no command was attached");
+        let numbered = format!("{id} ");
+        let wanted: String = std::iter::once("argv".to_owned())
+            .chain(command.get_args().map(|argument| word(argument.as_bytes())))
+            .collect::<Vec<_>>()
+            .join(" ");
+        // After the number: the program's short name, then the arguments.
+        let found = seen
+            .iter()
+            .find(|call| call.name == "loaded" && call.detail.starts_with(&numbered))
+            .and_then(|call| call.detail[numbered.len()..].split_once(' '))
+            .map(|(_, arguments)| arguments.to_owned());
+        assert!(
+            found.as_deref() == Some(wanted.as_str()),
+            "command {id} is not the command the test meant to observe: its record has \
+             `{}` and the test ran `{wanted}`\n{record}",
+            found.as_deref().unwrap_or("no `loaded` line")
         );
     }
 
@@ -1930,6 +2061,15 @@ fn probe() {
     if let Some(path) = std::env::var_os(PROBE_UNIX_SEND_ENV) {
         let socket = UnixDatagram::unbound().unwrap();
         socket.send_to(b"probe", path).unwrap();
+    }
+    if let Some(path) = std::env::var_os(PROBE_UNNAMED_ENV) {
+        let log = std::env::var_os(LOG_ENV).unwrap();
+        // SAFETY: the probe is the one test of its process and runs on one
+        // thread (`--test-threads=1`), so nothing else reads the environment.
+        unsafe { std::env::remove_var(LOG_ENV) };
+        let _ = std::fs::read(path);
+        // SAFETY: as above.
+        unsafe { std::env::set_var(LOG_ENV, log) };
     }
     if let Some(path) = std::env::var_os(PROBE_CUT_ENV) {
         let log = std::env::var_os(LOG_ENV).unwrap();
@@ -2283,6 +2423,49 @@ fn a_unix_socket_reached_before_the_cancel_is_not_held_against_it() {
     });
     let mark = observers.mark();
     observers.assert_silent_since("nothing", &mark);
+}
+
+/// A process that takes the variable naming the record out of its
+/// environment, opens a file and puts the variable back is still recorded:
+/// the library read the variable when it entered the process.
+#[test]
+#[should_panic(expected = "opened a path outside the directories a cancel needs")]
+fn an_open_made_with_the_record_unnamed_is_reported() {
+    let (_dir, mut observers) = started(None);
+    observers.run_probe(&Probe {
+        unnamed: Some(PathBuf::from(
+            "/var/lib/switchyard-observer-probe/credential",
+        )),
+        ..Probe::default()
+    });
+    observers.assert_silent("the probe");
+}
+
+/// The record names the arguments of the command it is of, whatever bytes
+/// they hold.
+#[test]
+fn the_arguments_of_an_observed_command_are_in_its_record() {
+    let (_dir, observers) = started(None);
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "exit 0", "two words", "", "100%", "line\nbreak"]);
+    observers.attach(&mut command);
+    assert!(command.status().unwrap().success());
+    observers.assert_ran(&command);
+}
+
+/// A record of another command is not the record of the command the test
+/// meant to observe, though it is there and whole.
+#[test]
+#[should_panic(expected = "is not the command the test meant to observe")]
+fn a_record_of_another_command_is_reported() {
+    let (_dir, observers) = started(None);
+    let mut status = Command::new("/bin/sh");
+    status.args(["-c", "exit 0", "status"]);
+    observers.attach(&mut status);
+    assert!(status.status().unwrap().success());
+    let mut cancel = Command::new("/bin/sh");
+    cancel.args(["-c", "exit 0", "cancel"]);
+    observers.assert_ran(&cancel);
 }
 
 /// Observers that were attached to nothing have an empty record, and it

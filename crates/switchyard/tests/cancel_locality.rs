@@ -21,14 +21,19 @@
 //! Every assertion on the record is that something is absent from it. So
 //! each test also holds the record to be there: it says how many commands it
 //! observed, the observers require each of them in the record from the
-//! library's start in the process to the process's exit, and a command that
-//! reaches the ledger must have the open of that ledger in its record. A
-//! command that ran unobserved, or a record that was cut, fails the test.
+//! library's start in the process to the process's exit, a command that
+//! reaches the ledger must have the open of that ledger in its record, and
+//! the record of each observed command must name the arguments the test ran
+//! it with. A command that ran unobserved, a record of another command, or a
+//! record that was cut, fails the test.
 //!
 //! What the observers cannot see is listed in `support/locality.rs`. In
 //! short: the record is of calls made through the C library, by the host
 //! process and by any descendant that inherits its environment, and the
-//! planted tree is watched for every process.
+//! planted tree is watched for every process. The record is judged when the
+//! command has exited: what a descendant it left running does later is not
+//! judged. And a descendant started without the variable that names the
+//! record is not in it.
 
 #![cfg(target_os = "linux")]
 
@@ -88,6 +93,10 @@ fn switchyard(observers: Option<&Observers>, args: &[&str]) -> (i32, Value, Valu
         observers.attach(&mut command);
     }
     let output = command.output().unwrap();
+    if let Some(observers) = observers {
+        // The record is of this command and of no other.
+        observers.assert_ran(&command);
+    }
     let stdout = serde_json::from_slice::<Value>(&output.stdout).unwrap_or(Value::Null);
     let stderr = serde_json::from_slice::<Value>(&output.stderr).unwrap_or(Value::Null);
     (output.status.code().unwrap_or(1), stdout, stderr)
