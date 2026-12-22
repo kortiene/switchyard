@@ -1520,8 +1520,11 @@ mod os {
         /// it reads GO. So that supervisor has to be gone first. The launcher
         /// is then in the leaf or it never runs, since it dies with its
         /// supervisor and does not enter the leaf by itself (`helper::join`).
-        /// The supervisor ends when its host does, so this waits for it and
-        /// signals nothing. One that is still there leaves the row unproven.
+        /// A supervisor whose host died ends by itself, unless something in
+        /// the leaf still holds the output it reads. So the leaf is killed
+        /// first, and that kill is no proof: the proof is made after the
+        /// supervisor is gone. The supervisor is not signalled. One that is
+        /// still there leaves the row unproven.
         ///
         /// Only the confined stop path calls this, and that path is
         /// `pi-contract`.
@@ -1572,6 +1575,7 @@ mod os {
                 let (Some(pid), Some(start)) = (effect.launcher_pid, &effect.launcher_start) else {
                     return unproven("supervisor_unknown");
                 };
+                cgroup::rekill_and_prove(&identity, Duration::from_secs(5))?;
                 if !supervisor_gone(pid, start, Duration::from_secs(5)) {
                     return unproven("supervisor_alive");
                 }
@@ -3166,6 +3170,40 @@ mod os {
         host.reconcile_execution(&mission).unwrap();
         end.join().unwrap();
         assert!(!host.cancel_blocked(&mission).unwrap());
+        let effect = host.store.linux_effect(&id).unwrap().unwrap();
+        assert_eq!(effect.state, "uncertain");
+        assert!(effect.receipt_json.is_none());
+    }
+
+    /// A supervisor can be left waiting for the output of something in the
+    /// leaf after its launcher is dead. Only the kill of the leaf ends it, so
+    /// the pass that waits for the supervisor makes that kill first.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_first_cancel_ends_a_supervisor_that_waits_for_its_leaf() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, mission, id, leaf) = reopened_over_a_writer(dir.path(), "released start");
+        assert!(!leaf.path.join("cgroup.kill").exists());
+        let mut supervisor = Command::new("sh")
+            .args(["-c", "while [ ! -e \"$0\" ]; do sleep 0.01; done"])
+            .arg(leaf.path.join("cgroup.kill"))
+            .spawn()
+            .unwrap();
+        let start = start_time(supervisor.id()).unwrap();
+        rusqlite::Connection::open(dir.path().join("mission.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE linux_execution_effects SET launcher_pid=?1, launcher_start=?2",
+                rusqlite::params![supervisor.id(), start],
+            )
+            .unwrap();
+        admit_as_operator(&mut host, &mission, crate::CommandBody::Cancel);
+        host.stop_confined_linux_writers(&mission).unwrap();
+        host.reconcile_execution(&mission).unwrap();
+        let blocked = host.cancel_blocked(&mission).unwrap();
+        let _ = supervisor.kill();
+        supervisor.wait().unwrap();
+        assert!(!blocked);
         let effect = host.store.linux_effect(&id).unwrap().unwrap();
         assert_eq!(effect.state, "uncertain");
         assert!(effect.receipt_json.is_none());
