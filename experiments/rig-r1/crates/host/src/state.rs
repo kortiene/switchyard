@@ -129,6 +129,13 @@ pub struct State {
     pub abort: Option<Abort>,
     pub quiescence: Value,
     pub open_blocks: Vec<Value>,
+    /// Operator cancels the Host found and did not record as a command,
+    /// each with the phase that made it refuse.
+    pub cancel_refusals: Vec<Value>,
+    /// Which build served each generation: `{generation, hostFaultBuild,
+    /// driverFaultBuild}`. The Host's flag is its own; the driver's is what
+    /// the driver said in its hello.
+    pub builds: Vec<Value>,
 }
 
 fn text(body: &Value, key: &str) -> String {
@@ -161,10 +168,21 @@ impl State {
             "completion_refused" => self.completion_refusals.push(body.clone()),
             "generation_started" => {
                 self.generation = body["generation"].as_u64().unwrap_or_default();
+                self.builds.push(json!({
+                    "generation": self.generation,
+                    "hostFaultBuild": body["faultBuild"],
+                    "driverFaultBuild": Value::Null,
+                }));
             }
             "runtime_frozen" => self.runtime_fingerprint = body["fingerprint"].clone(),
             "open_blocked" => self.open_blocks.push(body.clone()),
-            "session_opened" => self.session_initialized = true,
+            "cancel_refused" => self.cancel_refusals.push(body.clone()),
+            "session_opened" => {
+                self.session_initialized = true;
+                if let Some(build) = self.builds.last_mut() {
+                    build["driverFaultBuild"] = body["driverFaultBuild"].clone();
+                }
+            }
             "phase" => {
                 self.phase = text(body, "phase");
                 self.phase_reason = text(body, "reason");
@@ -374,7 +392,7 @@ impl State {
         let effects = |state: &str| -> u64 {
             self.effects.iter().filter(|e| e.state == state).count() as u64
         };
-        json!({
+        let mut summary = json!({
             "phase": self.phase,
             "phaseReason": self.phase_reason,
             "generation": self.generation,
@@ -438,6 +456,11 @@ impl State {
             "observations": self.observations,
             "abort": self.abort,
             "quiescence": self.quiescence,
-        })
+        });
+        // Set outside the literal above, which is as deep as `json!` goes
+        // without a raised recursion limit.
+        summary["cancelRefusals"] = json!(self.cancel_refusals);
+        summary["builds"] = json!(self.builds);
+        summary
     }
 }

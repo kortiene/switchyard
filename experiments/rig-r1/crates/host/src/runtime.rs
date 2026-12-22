@@ -241,6 +241,25 @@ struct InFlight {
     waiters: Vec<Frame>,
 }
 
+/// One effect a recorded tool call maps to.
+struct CalledEffect {
+    slot: usize,
+    tool: String,
+    effect_key: String,
+    operation_id: String,
+}
+
+impl CalledEffect {
+    /// `the tool call at turn T slot S (`tool`) has no effect `key``: the
+    /// start of the sentence that says what is missing for it.
+    fn describe(&self, turn: u64) -> String {
+        format!(
+            "the tool call at turn {turn} slot {} (`{}`) has no effect `{}`",
+            self.slot, self.tool, self.effect_key
+        )
+    }
+}
+
 /// One host process: the ledger owner of one generation.
 pub struct Host {
     dir: PathBuf,
@@ -352,7 +371,12 @@ impl Host {
         self.binding.generation = generation;
         self.append(
             "generation_started",
-            json!({ "generation": generation, "hostPid": std::process::id() }),
+            json!({
+                "generation": generation, "hostPid": std::process::id(),
+                // Which build this Host process is. A fault build can be
+                // armed; the record says so whether or not it was.
+                "faultBuild": rig_r1_common::fault::ENABLED,
+            }),
         )?;
         // Records this Host acted on are gone from the ledger. Whether an
         // effect that looks `mapped` was started, or one that looks
@@ -421,24 +445,35 @@ impl Host {
         // A stop recorded before an effect was dispatched withdraws it: it is
         // provably not started, so `not_applied` is a fact.
         if self.state().stopping() {
-            let mapped: Vec<String> = self
-                .state()
-                .effects
-                .iter()
-                .filter(|e| e.state == "mapped")
-                .map(|e| e.operation_id.clone())
-                .collect();
-            for operation_id in mapped {
-                self.append(
-                    "effect_not_applied",
-                    json!({ "operationId": operation_id, "reason": "withdrawn: a stop was recorded before dispatch" }),
-                )?;
-            }
+            self.withdraw_mapped()?;
         }
         if self.state().in_doubt() && !self.state().terminal() {
             self.set_phase("needs_attention", "ledger_tail_lost")?;
         } else if self.state().has_uncertain_effect() && !self.state().terminal() {
             self.set_phase("needs_attention", "execution_uncertain")?;
+        }
+        Ok(())
+    }
+
+    /// Withdraw every effect that is mapped and not dispatched. Dispatch
+    /// records `effect_applying` first, so an effect still `mapped` was
+    /// never handed to the executor: `not_applied` is a fact, not a guess.
+    /// Called wherever a stop is found on record or is recorded, because
+    /// from that record on no effect is started and a `mapped` one would
+    /// stay open for ever.
+    fn withdraw_mapped(&mut self) -> Result<(), HostError> {
+        let mapped: Vec<String> = self
+            .state()
+            .effects
+            .iter()
+            .filter(|e| e.state == "mapped")
+            .map(|e| e.operation_id.clone())
+            .collect();
+        for operation_id in mapped {
+            self.append(
+                "effect_not_applied",
+                json!({ "operationId": operation_id, "reason": "withdrawn: a stop was recorded before dispatch" }),
+            )?;
         }
         Ok(())
     }
@@ -806,6 +841,47 @@ impl Host {
                 ),
             )));
         }
+        // A turn is asked with the results of the turn before it. The Host
+        // admits it only when every tool call of that turn that maps to an
+        // effect has its receipt on record. A runtime that hands the model
+        // a result the Host never produced cannot go on to the next turn.
+        if turn > 1 {
+            let calls = self
+                .answered_calls(&request_id, turn - 1)
+                .unwrap_or_default();
+            let open: Vec<String> = self
+                .called_effects(&request_id, turn - 1, &calls)
+                .into_iter()
+                .filter_map(|called| {
+                    match self.state().effect(&called.operation_id) {
+                        Some(effect) if effect.state == "completed" => None,
+                        Some(effect) => Some(format!(
+                            "effect `{}` of the tool call at turn {} slot {} (`{}`) is {}, not completed",
+                            called.effect_key,
+                            turn - 1,
+                            called.slot,
+                            called.tool,
+                            effect.state
+                        )),
+                        None => Some(format!("{} on record", called.describe(turn - 1))),
+                    }
+                })
+                .collect();
+            if !open.is_empty() {
+                self.append(
+                    "model_denied",
+                    json!({ "category": "effects_unsettled", "modelRequestId": id, "turn": turn, "open": open, "generation": generation }),
+                )?;
+                return Ok(Err(WireError::rejected(
+                    "effects_unsettled",
+                    format!(
+                        "turn {turn} is asked before every tool call of turn {} has a receipt on record: {}",
+                        turn - 1,
+                        open.join("; ")
+                    ),
+                )));
+            }
+        }
         if let Some(error) = self.checkpoint_reference(&params, "model.request")? {
             return Ok(Err(error));
         }
@@ -995,6 +1071,39 @@ impl Host {
             .rev()
             .find(|attempt| attempt.state == "answered")
             .map(|attempt| tool_calls(&attempt.response))
+    }
+
+    /// The effects the tool calls of one recorded answer map to, in
+    /// response order. A call to a tool outside the frozen catalog maps to
+    /// none, and so does an effect slot whose argument is not a valid line:
+    /// the Host would refuse to execute either.
+    fn called_effects(&self, request_id: &str, turn: u64, calls: &[Value]) -> Vec<CalledEffect> {
+        let mut called = Vec::new();
+        for (slot, call) in calls.iter().enumerate() {
+            let name = call["name"].as_str().unwrap_or_default();
+            let Some(spec) = self.frozen.tool(name) else {
+                continue;
+            };
+            let tool_task_id =
+                ids::tool_task_id(&self.frozen.session_id, request_id, turn, slot as u64);
+            for (effect_key, argument) in spec.effects() {
+                if valid_line(&call["arguments"], &argument).is_none() {
+                    continue;
+                }
+                called.push(CalledEffect {
+                    slot,
+                    tool: name.to_owned(),
+                    operation_id: ids::operation_id(
+                        &self.frozen.attempt_id,
+                        &self.frozen.session_id,
+                        &tool_task_id,
+                        &effect_key,
+                    ),
+                    effect_key,
+                });
+            }
+        }
+        called
     }
 
     /// A request that depends on a checkpoint names it. It must be the one
@@ -1480,8 +1589,22 @@ impl Host {
                 // The report is the driver's claim. The mission completes
                 // only if the Host's own record shows the same thing.
                 let gaps = self.completion_gaps();
-                if self.state().stopping() {
-                    // A stop wins over a late completion report.
+                if self.state().stopping() || self.state().terminal() {
+                    // A stop wins over a late completion report, and a
+                    // mission that is over is not completed a second time.
+                } else if self.state().phase == "needs_attention" {
+                    // A blocked mission stays blocked whatever the driver
+                    // reports afterwards: the report cannot answer the
+                    // reason the Host blocked it for. The refusal is
+                    // recorded; the phase and its reason are not touched.
+                    let reason = self.state().phase_reason.clone();
+                    self.append(
+                        "completion_refused",
+                        json!({
+                            "gaps": [format!("the mission is blocked ({reason}); a driver report does not release it")],
+                            "blocked": reason, "generation": generation,
+                        }),
+                    )?;
                 } else if !gaps.is_empty() {
                     self.append(
                         "completion_refused",
@@ -1497,8 +1620,12 @@ impl Host {
                 body["kind"] = json!("run_blocked");
                 body["generation"] = json!(generation);
                 self.append("observation", body)?;
-                // A mission that is already blocked keeps its first reason.
-                if !self.state().stopping() && self.state().phase != "needs_attention" {
+                // A mission that is already blocked keeps its first reason,
+                // and one that is over stays over.
+                if !self.state().stopping()
+                    && !self.state().terminal()
+                    && self.state().phase != "needs_attention"
+                {
                     let reason = params["category"]
                         .as_str()
                         .unwrap_or("run_blocked")
@@ -1525,7 +1652,11 @@ impl Host {
     /// true. Empty means: the submit is acknowledged, every model turn of
     /// the submitted request is answered in order, the last one asks for no
     /// tool, every effect has a receipt, and every recorded tool call that
-    /// maps to an effect has that effect completed.
+    /// maps to an effect has that effect completed. These are checks of
+    /// what is on record and of nothing else: the output the driver reports
+    /// is recorded as its claim and is not compared with the last recorded
+    /// answer, and the tool results the driver puts into its next model
+    /// request are hashed with the rest of that request, not inspected.
     fn completion_gaps(&self) -> Vec<String> {
         let state = self.state();
         let mut gaps = Vec::new();
@@ -1574,28 +1705,9 @@ impl Host {
                     calls.len()
                 ));
             }
-            for (slot, call) in calls.iter().enumerate() {
-                let name = call["name"].as_str().unwrap_or_default();
-                let Some(spec) = self.frozen.tool(name) else {
-                    continue;
-                };
-                let tool_task_id =
-                    ids::tool_task_id(&self.frozen.session_id, &request_id, turn, slot as u64);
-                for (effect_key, argument) in spec.effects() {
-                    if valid_line(&call["arguments"], &argument).is_none() {
-                        continue;
-                    }
-                    let operation_id = ids::operation_id(
-                        &self.frozen.attempt_id,
-                        &self.frozen.session_id,
-                        &tool_task_id,
-                        &effect_key,
-                    );
-                    if state.effect(&operation_id).is_none() {
-                        gaps.push(format!(
-                            "the tool call at turn {turn} slot {slot} (`{name}`) has no effect `{effect_key}` on record"
-                        ));
-                    }
+            for called in self.called_effects(&request_id, turn, &calls) {
+                if state.effect(&called.operation_id).is_none() {
+                    gaps.push(format!("{} on record", called.describe(turn)));
                 }
             }
         }
@@ -1620,6 +1732,12 @@ impl Host {
         if self.state().command(&command_id).is_some() {
             return Ok(());
         }
+        // A blocked mission is not cancelled, and neither is one that is
+        // over: the request is answered with a recorded refusal when this
+        // run ends (`refuse_unrecorded_cancel`).
+        if self.state().phase == "needs_attention" || self.state().terminal() {
+            return Ok(());
+        }
         let payload = json!({ "type": "cancel", "actor": request["actor"] });
         let hash = payload_hash(&payload).unwrap_or_default();
         self.append(
@@ -1629,10 +1747,48 @@ impl Host {
         // Admission closes with this record: from here no model request and
         // no effect is admitted.
         self.set_phase("cancelling", "operator_cancel")?;
+        // An effect a previous generation mapped and never dispatched would
+        // now never be started and never be settled. It is withdrawn here,
+        // with the stop, so the cancel can reach quiescence in this run.
+        self.withdraw_mapped()?;
         for flight in self.in_flight.values() {
             flight.cancel.store(true, Ordering::SeqCst);
         }
         self.send_abort(&command_id)
+    }
+
+    /// At the end of a run: an operator cancel is waiting in the control
+    /// directory, was never recorded as a command, and the mission is
+    /// blocked or over, so no later run will record it either. The Host
+    /// says so in the ledger instead of leaving the request unanswered.
+    /// A mission that is still live keeps the request for its next run.
+    fn refuse_unrecorded_cancel(&mut self) -> Result<(), HostError> {
+        let Some(command_id) = pending_cancel(&self.dir) else {
+            return Ok(());
+        };
+        let state = self.state();
+        let blocked = state.phase == "needs_attention";
+        let known = state.command(&command_id).is_some()
+            || state
+                .cancel_refusals
+                .iter()
+                .any(|refusal| refusal["commandId"] == command_id.as_str());
+        if known || !(blocked || state.terminal()) {
+            return Ok(());
+        }
+        let (phase, reason) = (state.phase.clone(), state.phase_reason.clone());
+        self.append(
+            "cancel_refused",
+            json!({
+                "commandId": command_id, "phase": phase, "phaseReason": reason,
+                "detail": cancel_refusal(&phase),
+                "generation": self.binding.generation,
+            }),
+        )?;
+        self.log(&format!(
+            "cancel {command_id} refused: the mission is {phase} ({reason})"
+        ));
+        Ok(())
     }
 
     fn send_abort(&mut self, command_id: &str) -> Result<(), HostError> {
@@ -1785,6 +1941,7 @@ impl Host {
             Err(error) => return self.block_open(&error.category, &error.detail).map(Some),
         };
         let fingerprint = hello["fingerprint"].clone();
+        let driver_fault_build = hello["faultBuild"].clone();
         if self.state().runtime_fingerprint.is_null() {
             self.append(
                 "runtime_frozen",
@@ -1839,7 +1996,13 @@ impl Host {
                 let pid = self.child.as_ref().map(Child::id);
                 self.append(
                     "session_opened",
-                    json!({ "generation": self.binding.generation, "driverPid": pid, "created": opened["created"], "checkpoint": opened["checkpoint"] }),
+                    json!({
+                        "generation": self.binding.generation, "driverPid": pid,
+                        "created": opened["created"], "checkpoint": opened["checkpoint"],
+                        // The driver's own statement of its build. It is a
+                        // claim: the Host cannot check it.
+                        "driverFaultBuild": driver_fault_build,
+                    }),
                 )?;
                 Ok(None)
             }
@@ -2146,19 +2309,69 @@ pub fn run(dir: &Path, driver_path: &Path) -> Result<(Exit, Value), HostError> {
         host.close_driver()?;
         exit
     };
+    host.refuse_unrecorded_cancel()?;
     let mut summary = host.state().summary();
     summary["exit"] = json!(exit.name());
     summary["ledger"] = json!({ "records": host.ledger.seq(), "head": host.ledger.head(), "tailFoundOnOpen": host.ledger.found.name() });
     Ok((exit, summary))
 }
 
+/// The command id of the operator cancel waiting in the control directory.
+fn pending_cancel(dir: &Path) -> Option<String> {
+    let bytes = std::fs::read(dir.join("control").join("cancel.json")).ok()?;
+    let request: Value = serde_json::from_slice(&bytes).ok()?;
+    Some(
+        request["commandId"]
+            .as_str()
+            .unwrap_or("c-cancel-1")
+            .to_owned(),
+    )
+}
+
+/// Why a mission in `phase` cannot be cancelled, if it cannot.
+fn cancel_refusal(phase: &str) -> Option<&'static str> {
+    match phase {
+        "needs_attention" => Some(
+            "the mission is blocked; a blocked mission is not resumed and not cancelled by this stand-in",
+        ),
+        "completed" => Some("the mission is completed; there is nothing to cancel"),
+        "cancelled" => Some("the mission is already cancelled"),
+        _ => None,
+    }
+}
+
+/// What `rig-host cancel` did.
+pub enum CancelRequest {
+    /// Written to the control directory. A running Host records it at its
+    /// next poll; otherwise the next run does. `phase` is the phase read
+    /// when the request was written.
+    Requested { phase: String },
+    /// Not written: the mission is blocked or over, so no Host run would
+    /// record it.
+    Refused { phase: String, detail: String },
+}
+
 /// Write an operator cancel into the control directory of `dir`, where the
-/// running host picks it up.
-pub fn request_cancel(dir: &Path, command_id: &str) -> Result<(), HostError> {
+/// running host picks it up. A mission that is blocked or over is not
+/// cancelled: the request is refused here, and nothing is written, because
+/// no Host run would ever record it.
+pub fn request_cancel(dir: &Path, command_id: &str) -> Result<CancelRequest, HostError> {
+    let replayed = crate::ledger::replay(&ledger_dir(dir))?;
+    let phase = replayed.state.phase.clone();
+    // A lost ledger tail blocks the mission at the next run, before any
+    // driver is started: a cancel written now would not be recorded either.
+    let lost = matches!(replayed.tail, Tail::Lost { .. })
+        .then_some("the ledger tail is lost; the next run blocks the mission and starts no driver");
+    if let Some(detail) = cancel_refusal(&phase).or(lost) {
+        return Ok(CancelRequest::Refused {
+            phase,
+            detail: detail.to_owned(),
+        });
+    }
     let body = json!({ "commandId": command_id, "actor": "operator" });
     fsio::write_atomic(
         &dir.join("control").join("cancel.json"),
         body.to_string().as_bytes(),
     )?;
-    Ok(())
+    Ok(CancelRequest::Requested { phase })
 }
