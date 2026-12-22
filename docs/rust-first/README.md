@@ -1,16 +1,8 @@
 # Rust-first Switchyard prototype
 
-Status: direction accepted 2026-10-29. S1 implemented (#105). S2 is GO for the credential-free source-built candidate; see [the acceptance record](s2-contract-gate.md). S3 delivers owned workspaces, confined effects and a non-default [bridge lifecycle](s3-bridge-lifecycle.md). Bounded acceptance of the [composed evidence](s3-composed-acceptance.md) was recorded 2026-11-10 for the credential-free fixture only; FakeRuntime remains the default runtime. The confined Pi runtime is an explicit CLI opt-in (`--runtime confined-pi`), and current stage status is the [delivery-plan status table](delivery-plan.md#current-status). The native Rust agent runtime is the long-term target and is not implemented.
+Status: see the [delivery-plan status table](delivery-plan.md#current-status). S2 is GO for the credential-free source-built candidate ([acceptance record](s2-contract-gate.md)). Bounded composed S3 acceptance was recorded 2026-11-10 for the credential-free fixture only; full S3 acceptance and reboot recovery remain open. FakeRuntime is the default runtime; the confined Pi runtime is an explicit CLI opt-in (`--runtime confined-pi`).
 
-Planning date: 2026-10-28 (America/New_York).
-
-Direction update: 2026-10-29 (America/New_York). Rust is the sole long-term engine. Pi Durable is the proof-of-concept adapter only.
-
-S1 decisions recorded 2026-10-29.
-
-Disposition recorded 2026-10-30. See [#109](https://github.com/kortiene/switchyard/issues/109) for current disposition.
-
-Milestone tracker: [#94 — One Recoverable, Verified Change](https://github.com/kortiene/switchyard/issues/94).
+History: planning 2026-10-28; Rust direction accepted 2026-10-29; S1 decisions 2026-10-29; disposition 2026-10-30 ([#109](https://github.com/kortiene/switchyard/issues/109)). Milestone: [#94](https://github.com/kortiene/switchyard/issues/94).
 
 ## Outcome and user experience
 
@@ -56,7 +48,7 @@ This is Rust-first, not a claim that M1 is already a Node-free or single-executa
 
 ```mermaid
 flowchart TD
-    UI["CLI / local web interface"] --> CORE["Rust mission authority"]
+    UI["CLI / native mission dashboard"] --> CORE["Rust mission authority"]
     CORE --> DOMAIN["Switchyard SQLite"]
     CORE --> BRIDGE["Pi runtime adapter"]
     BRIDGE --> SESSION["Pi session storage"]
@@ -68,13 +60,13 @@ flowchart TD
     CORE --> FORGE["GitHub delivery"]
 ```
 
-Start with one Rust library crate and one executable, using modules before adding more crates. S1 adds `crates/switchyard-core/` and `crates/switchyard/`. `runtime/pi/` contains the published-package audit. `runtime/pi-source/` contains the pinned source candidate from #107 and the [partial bridge probe](s2-bridge-probe.md) (retired 2026-11-13). The Rust client is enabled only by `pi-contract` and does not replace the CLI's fake runtime. S2 is GO for the credential-free source-built candidate; see [the acceptance record](s2-contract-gate.md). `web/` and `tests/acceptance/` remain planned paths, not packages or usable product commands.
+S1 started with one Rust library crate and one executable, using modules before adding more crates. The `switchyard` package now also builds `switchyard-execution-helper` and `switchyard-bridge-launcher`. S1 adds `crates/switchyard-core/` and `crates/switchyard/`. `runtime/pi/` contains the published-package audit. `runtime/pi-source/` contains the pinned source candidate from #107 and the [partial bridge probe](s2-bridge-probe.md) (retired 2026-11-13). The Rust client is enabled only by `pi-contract` and does not replace the CLI's fake runtime. S2 is GO for the credential-free source-built candidate; see [the acceptance record](s2-contract-gate.md). `web/` and `tests/acceptance/` remain planned paths, not packages or usable product commands.
 
 ## Runtime baseline
 
 Pi was inspected at [`e65b3b88c084`](https://github.com/earendil-works/pi/tree/e65b3b88c08412bb8ffbd21fb5dc5756064a6e5a). Its [package manifest](https://github.com/earendil-works/pi/blob/e65b3b88c08412bb8ffbd21fb5dc5756064a6e5a/packages/durable/package.json) reports version 1.4.0 and Node >=22.19.0. The [README](https://github.com/earendil-works/pi/blob/e65b3b88c08412bb8ffbd21fb5dc5756064a6e5a/packages/durable/README.md) identifies the API as experimental.
 
-S2 must establish an exact installable version and lockfile, supported Node version, source/package compatibility, and public API contract tests. A source version string does not prove a registry release is available.
+S2 was to establish an exact installable version and lockfile, supported Node version, source/package compatibility, and public API contract tests. The source-built candidate met this for credential-free work (accepted 2026-11-02). A source version string does not prove a registry release is available.
 
 The [S2 feasibility audit](s2-feasibility.md) found that npm 1.4.0 comes from a
 different source commit and lacks reviewed admission APIs. It records NO-GO
@@ -114,7 +106,7 @@ A runtime restart retains the business Attempt. A new scope, changed policy, or 
 
 ## Normative mission transitions
 
-This table is normative for the proposed M1 implementation. Rust rejects every unlisted state transition. Each accepted transition checks the expected mission revision and atomically records its command/decision, resulting revision, and any outbox entry. Runtime notifications are observations used by Rust to evaluate guards; they cannot set mission state. Steering and inspection may leave state unchanged and still receive durable command receipts.
+This table is normative for the M1 implementation. Rust rejects every unlisted state transition. Each accepted transition checks the expected mission revision and atomically records its command/decision, resulting revision, and any outbox entry. Runtime notifications are observations used by Rust to evaluate guards; they cannot set mission state. Steering and inspection may leave state unchanged and still receive durable command receipts.
 
 | From | Command or reconciled observation | Guard and required effect | To |
 | --- | --- | --- | --- |
@@ -314,7 +306,7 @@ Publishing requires an explicit authorized command. Persist stable delivery iden
 
 ## Scope and deferred work
 
-M1: one operator, one active mission, one repository per mission, one Pi Durable proof-of-concept configuration, one supported confinement backend, CLI plus a local mission page, persistent steering, bounded repairs, independent verification, explicit PR publication.
+M1: one operator, one active mission, one repository per mission, one Pi Durable proof-of-concept configuration, one supported confinement backend, CLI plus a read-only native mission dashboard, persistent steering, bounded repairs, independent verification, explicit PR publication.
 
 Deferred past M1: Absurd/PostgreSQL fleet orchestration; multi-host handoff; remote multi-user access; collaborative file editing; arbitrary project-supplied plugins; multiple forge providers; automatic merge/deploy; CI repair automation; institutional memory; legacy session migration.
 
