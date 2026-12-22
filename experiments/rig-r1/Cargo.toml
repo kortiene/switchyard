@@ -11,6 +11,7 @@ members = [
     "crates/fixture",
     "crates/host",
     "crates/driver",
+    "crates/harness",
 ]
 
 [workspace.package]

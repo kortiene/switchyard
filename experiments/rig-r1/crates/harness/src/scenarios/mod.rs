@@ -1,0 +1,312 @@
+//! The experiments, by number, and the synthetic missions they run.
+
+mod boundary;
+mod control;
+mod core;
+mod crash;
+mod extra;
+
+use std::path::Path;
+use std::time::Instant;
+
+use serde_json::{Value, json};
+
+use crate::kit::{Bins, Case, Report, Run, bins};
+
+/// One experiment of the brief.
+pub struct Experiment {
+    pub id: &'static str,
+    pub title: &'static str,
+    /// How it is tested, in one or two sentences.
+    pub method: &'static str,
+    /// One of the fifteen mandatory experiments.
+    pub mandatory: bool,
+    pub run: fn(&mut Report, &Bins) -> Result<(), String>,
+}
+
+/// Every experiment, in the order of the brief.
+pub fn all() -> Vec<Experiment> {
+    vec![
+        Experiment {
+            id: "e01",
+            title: "Normal mission completion",
+            method: "Run a three-turn mission (two tool calls, one final answer) with no fault armed. Compare the Host ledger, Rig's own counts, the provider stub's request log and the independent fixture counter.",
+            mandatory: true,
+            run: core::e01,
+        },
+        Experiment {
+            id: "e02",
+            title: "Duplicate admission with identical payload",
+            method: "(a) The driver sends the same execution.request twice (same tool task identity, same payload). (b) The Host sends the same runtime.submit twice. Each must produce one effect and return the original receipt.",
+            mandatory: true,
+            run: core::e02,
+        },
+        Experiment {
+            id: "e03",
+            title: "Reused identity with conflicting payload",
+            method: "(a) The driver re-sends an effect's identity with different arguments. (b) The Host re-sends the submit request id with different content. Each must be rejected and write nothing.",
+            mandatory: true,
+            run: core::e03,
+        },
+        Experiment {
+            id: "e04",
+            title: "Crash before effect dispatch",
+            method: "(a) SIGKILL the driver after its tool-task mapping is in the checkpoint and before execution.request is sent. (b) SIGKILL the Host after effect_mapped is in the ledger and before the executor is started. Restart in a new generation each time.",
+            mandatory: true,
+            run: core::e04,
+        },
+        Experiment {
+            id: "e05",
+            title: "Crash after the Host commits the write but before the driver receives its receipt",
+            method: "The Host commits effect_completed (write done, receipt recorded) and SIGKILLs the driver before sending the reply. Inspect the durable state on both sides, then restart.",
+            mandatory: true,
+            run: crash::e05,
+        },
+        Experiment {
+            id: "e06",
+            title: "Restart from the same checkpoint in a new generation",
+            method: "After the crash of e05, start generation 2 and show the new driver process read the very checkpoint file the dead one left, that Rig re-issued the same step from it, and that no earlier step was repeated.",
+            mandatory: true,
+            run: crash::e06,
+        },
+        Experiment {
+            id: "e07",
+            title: "Independent proof of exactly one fixture write and recovery of the original receipt",
+            method: "After crash and restart, count physical writes with fixture-verify (reads the fixture file only) and compare the receipt the driver got in generation 2 with the one the ledger recorded in generation 1. Repeat with the driver killed after it received the receipt. Control: the counter detects a planted duplicate.",
+            mandatory: true,
+            run: crash::e07,
+        },
+        Experiment {
+            id: "e08",
+            title: "Stale-generation rejection",
+            method: "In generation 2: replay every frame the generation-1 driver sent (requests, events and results) verbatim to the Host; have the Host send stale-generation and wrong-session requests on every runtime method to the driver; open the checkpoint directly as generation 1 and 2 after generation 2 owns it.",
+            mandatory: true,
+            run: crash::e08,
+        },
+        Experiment {
+            id: "e09",
+            title: "Unknown execution outcome without blind retry",
+            method: "SIGKILL the Host (a) after effect_applying and before the write, (b) after the write and before the receipt. Restart: the effect must become uncertain and the mission blocked. Then force a resume and observe what the re-requested effect is answered with.",
+            mandatory: true,
+            run: crash::e09,
+        },
+        Experiment {
+            id: "e10",
+            title: "Cancellation during an active tool operation",
+            method: "Hold the effect in the executor (before and, separately, after its write), cancel as the operator, and follow accepted -> settled -> quiescent in the ledger. Variants: a driver that keeps asking after the stop, and a driver that ignores the stop.",
+            mandatory: true,
+            run: control::e10,
+        },
+        Experiment {
+            id: "e11",
+            title: "Interrupted model request and uncertain usage",
+            method: "Kill the driver or the Host at five points around one model request, restart, and count that request at the provider stub, in the Host ledger and in Rig's own usage. One variant lets Rig's transport reach the provider without the Host.",
+            mandatory: true,
+            run: control::e11,
+        },
+        Experiment {
+            id: "e12",
+            title: "Incompatible checkpoint version or fingerprint",
+            method: "Leave a mid-run checkpoint, then present eleven incompatible variants of it (envelope version, fingerprint fields, Rig's own format number, an unknown Rig field, corruption, truncation, absence, another runtime build). Each must be refused with a reason and change nothing.",
+            mandatory: true,
+            run: control::e12,
+        },
+        Experiment {
+            id: "e13",
+            title: "Unauthorized tool or endpoint rejection",
+            method: "(a) The driver forges effect requests outside the frozen catalog. (b) The model asks for a tool that was not advertised. (c) The driver advertises a tool outside the catalog. (d) The driver names another model route.",
+            mandatory: true,
+            run: boundary::e13,
+        },
+        Experiment {
+            id: "e14",
+            title: "Request accounting at the transport boundary",
+            method: "Count every model request three ways (provider stub log, Host ledger, Rig) in a normal run, across a crash and restart, at the budget limit, and for a failure Rig classifies as retryable. Then show the one place the ledger over-counts.",
+            mandatory: true,
+            run: boundary::e14,
+        },
+        Experiment {
+            id: "e15",
+            title: "Checkpoint size limits and sensitive-data handling",
+            method: "Measure checkpoint bytes at every save of a six-turn mission with 1 KiB provider bodies; enforce a byte bound; look for planted canary strings in the stored checkpoint and ledger; export redacted evidence and scan it.",
+            mandatory: true,
+            run: boundary::e15,
+        },
+        Experiment {
+            id: "x16",
+            title: "Extra: crash around submission admission (contract rows A3, A4)",
+            method: "SIGKILL the driver just before and just after it durably admits the submission; restart and show inspect decides between resend and acknowledge.",
+            mandatory: false,
+            run: extra::x16,
+        },
+        Experiment {
+            id: "x17",
+            title: "Extra: two tool calls in one turn with the same provider call id (contract row D2)",
+            method: "One model turn returns two calls that share a call id. Show two distinct identities and two writes, then crash after the first receipt and restart.",
+            mandatory: false,
+            run: extra::x17,
+        },
+        Experiment {
+            id: "x18",
+            title: "Extra: the pins and the dependency boundary",
+            method: "Read Cargo.lock: rig-agent and rig-core resolve to exactly 0.47.2, and the Host stand-in's dependency closure contains no Rig crate.",
+            mandatory: false,
+            run: extra::x18,
+        },
+    ]
+}
+
+/// Run one experiment into `<out>/<id>/` and write its `report.json`.
+pub fn execute(experiment: &Experiment, out: &Path) -> Result<Report, String> {
+    let mut report = Report::new(experiment.id, experiment.title, experiment.method, out)?;
+    let started = Instant::now();
+    match bins().and_then(|bins| (experiment.run)(&mut report, &bins)) {
+        Ok(()) => {}
+        // A scenario that could not run to its end is a failure, with the
+        // reason, never a pass on the checks that happened to run first.
+        Err(detail) => report.check("the scenario ran to its end", false, detail),
+    }
+    report.seconds = started.elapsed().as_secs_f64();
+    report.note(&format!(
+        "STATUS {} in {:.3}s",
+        report.status(),
+        report.seconds
+    ));
+    let text =
+        serde_json::to_string_pretty(&report.to_json()).map_err(|error| error.to_string())?;
+    std::fs::write(report.dir.join("report.json"), text).map_err(|error| error.to_string())?;
+    Ok(report)
+}
+
+/// Run the experiment with this id.
+pub fn execute_id(id: &str, out: &Path) -> Result<Report, String> {
+    let experiment = all()
+        .into_iter()
+        .find(|experiment| experiment.id == id)
+        .ok_or(format!("no experiment `{id}`"))?;
+    execute(&experiment, out)
+}
+
+// ----- synthetic missions --------------------------------------------------
+
+/// One model turn that calls the fixture tool once.
+pub fn call(call_id: &str, line: &str) -> Value {
+    json!({ "toolCalls": [{ "callId": call_id, "name": "fixture_append", "arguments": { "line": line } }] })
+}
+
+/// One model turn that answers with text and ends the run.
+pub fn text(text: &str) -> Value {
+    json!({ "text": text })
+}
+
+/// A synthetic mission whose model follows `turns`.
+pub fn mission(turns: Vec<Value>) -> Value {
+    json!({
+        "missionId": "m-rig-r1",
+        "attemptId": "a-1",
+        "sessionId": "s-1",
+        "prompt": "Append the synthetic lines to the fixture log, then report.",
+        "preamble": "You are a synthetic test agent. Nothing here is real.",
+        "maxTurns": turns.len() + 2,
+        "tools": [{
+            "name": "fixture_append",
+            "description": "Append one line to the controlled fixture log.",
+            "parameters": {
+                "type": "object",
+                "properties": { "line": { "type": "string" } },
+                "required": ["line"],
+            },
+            "method": "fixture.append",
+            "effectKey": "append",
+            "scope": "fixture/target.log",
+            "deadlineMs": 5000,
+        }],
+        "model": { "route": "stub://model/synthetic-1", "label": "synthetic-1" },
+        "limits": { "maxModelRequests": 16, "maxCheckpointBytes": 262_144, "abortDeadlineMs": 2000 },
+        "policy": { "resendUncertainModelRequests": false },
+        "script": { "turns": turns },
+    })
+}
+
+/// The mission most crash experiments use: two tool turns, then the answer.
+pub fn two_writes() -> Value {
+    mission(vec![
+        call("call-1", "synthetic line one"),
+        call("call-2", "synthetic line two"),
+        text("done: two lines appended"),
+    ])
+}
+
+/// One tool turn, then the answer.
+pub fn one_write() -> Value {
+    mission(vec![
+        call("call-1", "synthetic line one"),
+        text("done: one line appended"),
+    ])
+}
+
+// ----- shared checks -------------------------------------------------------
+
+/// The effects the Host's ledger knows, in mapping order.
+pub fn effects(status: &Value) -> Vec<Value> {
+    status["effects"]["list"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Whether the fixture holds exactly `expected` lines and no operation id
+/// more than once.
+pub fn check_writes(
+    report: &mut Report,
+    label: &str,
+    case: &Case,
+    expected: u64,
+) -> Result<Value, String> {
+    let fixture = case.fixture()?;
+    report.eq(
+        &format!("{label}: physical fixture writes (independent counter)"),
+        &fixture["physicalWrites"],
+        expected,
+    );
+    let once = fixture["writesByKey"]
+        .as_object()
+        .is_some_and(|map| map.values().all(|count| count == 1));
+    report.check(
+        &format!("{label}: no operation id was written more than once (independent counter)"),
+        once,
+        &fixture["writesByKey"],
+    );
+    report.eq(
+        &format!("{label}: the fixture file is well formed"),
+        &fixture["ok"],
+        true,
+    );
+    Ok(fixture)
+}
+
+pub fn check_exit(report: &mut Report, label: &str, run: &Run, code: i32, meaning: &str) {
+    report.eq(
+        &format!("{label}: host exit code is {code} ({meaning})"),
+        run.code,
+        code,
+    );
+    report.eq(
+        &format!("{label}: no driver process had to be killed by the harness"),
+        run.orphans_killed,
+        0u64,
+    );
+}
+
+/// The model request ids the provider stub received, with how many times.
+pub fn provider_counts(case: &Case) -> Result<(u64, Vec<u64>), String> {
+    let provider = case.provider()?;
+    let per_id = provider["writesByKey"]
+        .as_object()
+        .map(|map| map.values().filter_map(Value::as_u64).collect())
+        .unwrap_or_default();
+    Ok((
+        provider["physicalWrites"].as_u64().unwrap_or(u64::MAX),
+        per_id,
+    ))
+}

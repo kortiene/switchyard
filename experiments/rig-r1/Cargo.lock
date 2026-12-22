@@ -726,6 +726,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rig-r1-harness"
+version = "0.0.0"
+dependencies = [
+ "rig-r1-common",
+ "serde_json",
+]
+
+[[package]]
 name = "rig-r1-host"
 version = "0.0.0"
 dependencies = [
