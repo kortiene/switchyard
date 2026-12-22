@@ -25,16 +25,26 @@ a cancellation that never settled when an effect was mapped and not started,
 made `rig-host cancel` refuse what no run would record, holds a model turn
 back until the effects of the turn before it have receipts, keeps a driver's
 completion report from releasing a blocked mission, records which build
-served each generation, and turns a head record that cannot be read into a
-recorded block instead of a Host failure. It added eleven experiments, r31
-to r41. k35 among them asserts what was measured as a limit: a ledger that
-loses its last record together with its head record, or is restored from an
-earlier copy, is read as clean and the write is repeated.
+served each generation, and turns a head record whose content cannot be
+parsed or disagrees with the log into a recorded block instead of a Host
+failure. It added eleven experiments, r31 to r41. k35 among them asserts
+what was measured as a limit: a ledger that loses its last record together
+with its head record, or is restored from an earlier copy, is read as clean
+and the write is repeated.
+
+A third independent review read revision 3. No source changed after it:
+the prototype had reached its time limit. This file was corrected where a
+sentence said more than was measured, and what that review found is listed
+as limits under "What this prototype does not show". The first of them: a
+cancel the Host has recorded is lost if the Host dies before its next
+record, and the mission then completes.
 
 Rules were tested by planting faults: take one rule out, run the suite, see
 whether an experiment fails. The evidence lists every planted fault with its
 result, including the ones that still pass. Not every rule has a fault
 planted for it, and a rule with no fault planted is not shown to be tested.
+Of 19 further faults the third reviewer planted in the rules of revision 3,
+7 pass every experiment and every test.
 
 Nothing here claims exactly-once execution: the claims are the ones the
 experiments state, on a stand-in Host.
@@ -203,11 +213,12 @@ Five crates:
   reads no non-public field. That Rig yields in response order, also after a
   restart with some calls answered, is shown by r19 and is not a documented
   guarantee of Rig.
-* **A completion is checked against five things, and no more.**
+* **A completion is checked against six things, and no more.**
   `run.completed` is accepted only when the Host's own record holds an
-  acknowledged submit, the model turns of the submitted request answered in
-  order, a last turn with no tool call, an effect on record for every
-  recorded call of a catalog tool, and no effect that is not completed.
+  acknowledged submit, the model turns of the submitted request (at least
+  one) answered in order, no model request of another request id, a last
+  turn with no tool call, an effect on record for every recorded call of a
+  catalog tool, and no effect that is not completed.
   Otherwise the mission is blocked as `completion_not_corroborated`. A
   mission that is already blocked is not released by the report: it is
   recorded as `completion_refused` and the phase stays (r34). The Host does
@@ -217,7 +228,9 @@ Five crates:
 * **A turn waits for the effects of the turn before it.** The model request
   of turn N+1 is answered only when every tool call the Host recorded for
   turn N has a completed effect. Otherwise it is refused as
-  `effects_unsettled` and the mission is blocked (r33, r37). Inside one turn
+  `effects_unsettled`. The refusal blocks nothing by itself: the driver of
+  this prototype then reports its own block (r33), and a driver that asks
+  again once the receipts exist is answered (r37). Inside one turn
   the Host does not order effects: a driver can ask for slot 1 before slot 0
   and both are applied in the order asked (measured in r33).
 * **A cancel is recorded or refused.** `rig-host cancel` leaves a request
@@ -225,12 +238,15 @@ Five crates:
   completed or cancelled, or whose ledger tail is lost, it writes nothing
   and exits 14. A request left while the mission ran, and found by a start
   that blocks, is recorded as `cancel_refused`. A blocked mission cannot be
-  cancelled; the stand-in has no operator command for that state.
+  cancelled; the stand-in has no operator command for that state. Recorded
+  is not stopped: the Host writes the cancel command and the `cancelling`
+  phase as two records, and a Host that dies between them loses the cancel
+  (see the limits below).
 * **Effect states.** `mapped` (identity and payload durable, provably not
   started) → `applying` → `completed` with a receipt, `not_applied`, or
   `uncertain`. On restart `applying` becomes `uncertain` and is never applied
   again; `mapped` is dispatched under its original identity, or withdrawn as
-  `not_applied` once a stop is recorded (r31).
+  `not_applied` once the `cancelling` phase is on record (r31).
 * **Every frame is fenced.** A request, event or result that does not carry
   the current generation's exact binding is refused before anything about it
   is read: `stale_generation` first, then `binding_mismatch`.
@@ -311,13 +327,16 @@ the last record. On open: a log one valid record past its head is an append
 whose head update did not happen and is kept; bytes after the last newline
 with the head in agreement are a torn append, dropped and recorded as
 `ledger_torn_tail`; a log that ends before its head, a last record that does
-not verify, a missing head, a head that cannot be read, or a head that names
-a record the log does not hold in that place is a lost tail, recorded as
-`ledger_tail_lost` with the damaged bytes set aside in a quarantine file.
+not verify, a missing head, a head whose content does not parse, or a head
+that names a record the log does not hold in that place is a lost tail,
+recorded as `ledger_tail_lost` with the damaged bytes set aside in a
+quarantine file.
 After a lost tail every open effect is `uncertain` and the mission is
 blocked; nothing is applied again. A record of an unknown type is an error,
-not something to skip. This is detection only. The head record is not
-authenticated, and there is no repair.
+not something to skip, and so is a head file that exists and cannot be
+opened (a directory in its place, no read permission): the Host fails with
+exit 3. This is detection only. The head record is not authenticated, and
+there is no repair.
 
 It detects a loss only while the head record survives. The head is written
 right after the record it names. Storage that loses both, or a state
@@ -365,9 +384,9 @@ in `crates/harness/src/scenarios/`. Each starts from a fresh state directory.
 | r28 | A write racing the stop | An effect past its last cancel check when the stop arrives writes once; the Host records its receipt before it records quiescence. |
 | r29 | The default build cannot be armed by environment | The default binaries with the fault variables set; the environment block of the process the Host starts; the variable names looked for in the binaries; the libc functions the driver binary imports (no socket, no process start). |
 | r30 | Two effect slots in one tool task | Contract row D2: one call, two effects, one tool-task id, two operation ids; a driver kill between the slots and a Host kill inside the second. |
-| r31 | A cancel settles with a mapped effect | The Host is killed between `effect_mapped` and `effect_applying`, then a cancel: one start of the default build ends `cancelled` with no write. Also a Host killed between recording the stop and withdrawing the effect. |
-| r32 | `rig-host cancel` refuses what no run would record | Exit 14 and nothing written for a blocked, completed or cancelled mission and for a lost tail; a request that waited while the mission blocked is recorded as refused, once; unknown arguments are exit 2. |
-| r33 | A turn waits for the receipts of the turn before | A driver that invents a tool result instead of asking: the next turn is refused as `effects_unsettled`, the provider never sees it, nothing is written. The same when the effect is on record as mapped but has no receipt (Host killed before it started). Limit measured: two effects of one turn asked in reverse order are applied in that order. |
+| r31 | A cancel settles with a mapped effect | The Host is killed between `effect_mapped` and `effect_applying`, then a cancel: one start of the default build ends `cancelled` with no write. Also a Host killed after it wrote the `cancelling` phase record and before it withdrew the effect. A Host killed one record earlier, between the cancel's command record and that phase record, is not a case here; it loses the cancel. |
+| r32 | `rig-host cancel` refuses what no run would record | Exit 14 and nothing written for a blocked, completed or cancelled mission and for a lost tail; a request that waited while the mission blocked is recorded as refused, once; arguments `rig-host` does not know are exit 2. |
+| r33 | A turn waits for the receipts of the turn before | A driver that invents a tool result instead of asking: the next turn is refused as `effects_unsettled` while the receipt is missing; the driver then stops, so the provider never sees that turn and nothing is written. The same when the effect is on record as mapped but has no receipt (Host killed before it started). Limit measured: two effects of one turn asked in reverse order are applied in that order. |
 | r34 | A driver report does not release a blocked mission | `run.completed` after a refused checkpoint record, and before the submit is acknowledged; `run.blocked` after a completion. |
 | k35 | KNOWN LIMIT, not a guarantee: a rolled-back ledger repeats the write | The last record and the head record set back together, and a state directory restored from an earlier copy: read as clean, the mission completes, the fixture holds two lines under one operation id. The experiment asserts that this happens. |
 | r36 | A request or session not on the recorded checkpoint | Effect and model requests with no checkpoint reference, another digest, an older and a newer sequence; a session opened without recording what it loaded; a record that skips a sequence number. |
@@ -428,8 +447,10 @@ off, so that r20 can measure the identity layer alone.
 Host exit codes: 0 completed, 10 needs attention, 11 cancelled, 12 driver
 lost (run again to recover in a new generation), 13 session could not be
 opened compatibly, 14 cancel refused (`rig-host cancel` only), 3 host
-failure, 2 usage (an unknown argument included). A harness reports a process
-killed by a signal as minus the signal number.
+failure, 2 usage (an unknown argument included). Only `rig-host` refuses
+arguments it does not know; `rig-driver`, `fixture-verify`,
+`rig-experiments` and `rig-wire-probe` ignore them. A harness reports a
+process killed by a signal as minus the signal number.
 
 ## What this prototype does not show
 
@@ -455,11 +476,23 @@ killed by a signal as minus the signal number.
   was in the lost record is repeated (k35). That is not only a matter of
   someone rewriting files: storage that loses the last acknowledged writes,
   a snapshot or a restore does it.
-* Every refusal is a block for good. A mission blocked for an uncertain
+* A cancel the Host has recorded is not always acted on. Measured by the
+  third review, and not fixed: a Host killed between
+  the cancel's command record and the `cancelling` phase record loses the
+  cancel; the next start runs the mission to `completed`, with model
+  requests and writes after the recorded cancel, and the same cancel
+  repeated under the same command id is accepted and ignored. A cancel that
+  reaches the driver in the run's last step, and a second cancel under
+  another command id while the mission is stopping, are never settled: the
+  mission ends `needs_attention(cancellation_timeout)` instead of
+  `completed` or `cancelled`. No experiment covers these three.
+* Every block is for good. A mission blocked for an uncertain
   effect or model request, a stale, foreign, mismatching or damaged
   checkpoint, a lost ledger tail, an uncorroborated completion, unsettled
   effects or an exhausted budget stays blocked and cannot be cancelled. The
-  stand-in has no operator command that settles it. Three causes come from
+  reason it shows is that of its latest block; a later start that blocks
+  again replaces it. The stand-in has no operator command that settles it.
+  Three causes come from
   the model and not from damage: a tool call with an empty argument, a call
   to a tool that was not advertised, and a tool argument that is a number
   with a fraction (the canonical form used for hashing refuses it).
