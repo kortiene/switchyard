@@ -1,6 +1,6 @@
 [package]
 name = "rig-r1-harness"
-description = "The fifteen Rig R1 experiments: each drives the real rig-host and rig-driver processes, kills them at named points, and checks durable state and the independent fixture counter. Links no Rig crate."
+description = "The Rig R1 experiments: each drives the real rig-host and rig-driver processes, kills them at named points, and checks durable state and the independent fixture counter. Links no Rig crate."
 edition.workspace = true
 license.workspace = true
 publish.workspace = true

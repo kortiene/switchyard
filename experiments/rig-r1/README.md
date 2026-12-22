@@ -10,6 +10,14 @@ after a crash without losing or repeating a write? It runs fifteen
 experiments (plus three extras) against two real processes and reports what
 was observed, including where the answer is "no" or "unknown".
 
+Revision 2 followed an independent review of the first version. It changed
+the protocol where the review showed a write could be repeated or a mission
+falsely completed (tool-task identity, checkpoint custody, completion, the
+end of the ledger, the driver's environment) and added twelve experiments,
+r19 to r30, each of which is shown to fail when the rule it tests is taken
+out. Nothing here claims exactly-once execution: the claims are the ones the
+experiments state, on a stand-in Host.
+
 Everything a model or provider does here is SIMULATED: a deterministic
 scripted stub, no network, no endpoint, no key. The one effect is real but
 synthetic: appending a line to a fixture file.
@@ -49,10 +57,24 @@ not what this experiment is about.
 
 ```
 cd experiments/rig-r1
-cargo build --locked                              # builds everything
+cargo build --locked                              # the default build of everything
 cargo test --locked -- --test-threads=1           # unit tests + one test per experiment
 ./run-experiments.sh /some/output/directory       # all experiments, machine-readable results
 ```
+
+There are two builds of `rig-host` and `rig-driver`:
+
+| Build | Command | Where | What it is |
+|---|---|---|---|
+| default | `cargo build --locked` | `<target>/debug/` | No fault point, no fault variable read, no way round the Host's model gateway. The driver is started with an empty environment. |
+| fault | `cargo build --locked -p rig-r1-host -p rig-r1-driver --features rig-r1-host/fault-injection,rig-r1-driver/fault-injection --target-dir <target>/faults` | `<target>/faults/debug/` | The same code with the named fault points and probes compiled in. Used by an experiment only for a run that arms one. |
+
+The tests and `run-experiments.sh` build both (the harness runs the two
+`cargo build --locked` commands itself, into the target directory its own
+executable is in, so `CARGO_TARGET_DIR` is honoured). A run that arms no
+fault uses the default binaries. Both builds report the same runtime
+fingerprint: a mission crashed under the fault build resumes under the
+default build, which is what the experiments do.
 
 One experiment:
 
@@ -80,26 +102,32 @@ cargo clippy --all-targets --locked -- -D warnings
 | `<id>/<case>/state/` | the state directory of one case as the processes left it: ledger, checkpoint, fixture, provider request log, frame trace, diagnostics |
 | `<id>/<case>/faults/` | the markers that prove a fault point was reached |
 
-A check that fails makes its experiment `FAIL` and the run exit non-zero.
+A check that fails makes its experiment `FAIL` and the run exit 1. A
+scenario that panics or cannot be set up is a `FAIL` with a report too, and
+the remaining experiments still run; `results.json` is written either way.
 Nothing is retried. The experiment tests need no network and no privileges.
-Each takes under four seconds except e10, which takes about six because one
-of its cases waits longer than the Host waits for a driver to close.
+The thirty experiments take about eighty seconds together. Most take under
+four seconds; the longest are r22 (about eleven seconds: ten crash windows),
+e10 (about seven: one of its cases waits longer than the Host waits for a
+driver to close), r27 and e11.
 
-By hand, without the harness:
+By hand, without the harness (the fault build, because a fault is armed):
 
 ```
+cargo build --locked -p rig-r1-host -p rig-r1-driver \
+  --features rig-r1-host/fault-injection,rig-r1-driver/fault-injection --target-dir target/faults
 ./target/debug/rig-host init --state /tmp/s --mission missions/base.json
-RIG_R1_HOST_FAULT=host.effect.after_receipt_commit.kill_driver \
-  ./target/debug/rig-host run --state /tmp/s          # exit 12: driver lost
-./target/debug/rig-host run --state /tmp/s            # generation 2, exit 0
-./target/debug/fixture-verify /tmp/s/fixture/target.log
+RIG_R1_FAULT_DIR=/tmp/s-faults RIG_R1_HOST_FAULT=host.effect.after_receipt_commit.kill_driver \
+  ./target/faults/debug/rig-host run --state /tmp/s   # exit 12: driver lost
+./target/debug/rig-host run --state /tmp/s            # generation 2, default build, exit 0
+./target/debug/fixture-verify /tmp/s/fixture/target.log   # exit 1 if a key is written twice
 ```
 
 ## Design
 
 ```
             rig-host  (Host stand-in, links no Rig crate)
-            |  ledger: fsync'd, hash-chained, append-only JSON Lines
+            |  ledger: fsync'd, hash-chained, append-only JSON Lines + head record
             |  model gateway  ->  provider stub (SIMULATED) -> provider/requests.log
             |  executor       ->  fixture/target.log  (the one real effect)
             |
@@ -133,9 +161,30 @@ Five crates:
   `docs/rust-first/runtime-protocol.md`
   (`op-v1:` + SHA-256 of the canonical array of
   `switchyard.exec.v1`, attempt, session, tool task, effect key). The tool
-  task identity is derived from the persisted run position (session,
-  submission, model turn, slot in the turn, call id), because Rig 0.47.2 has
-  no durable task id of its own.
+  task identity is derived from durable position only (`tt-v2:` + SHA-256
+  of the canonical array of `rig-r1.tool-task.v2`, session, request id,
+  model turn, slot in the turn). No value Rig mints is part of it: Rig
+  0.47.2 replaces a missing or repeated provider call id with a random one.
+* **The Host is the judge of an effect request.** It derives the tool-task
+  id itself from the stated position and compares the tool and the arguments
+  with the tool call at that turn and slot of the model response it recorded
+  at its own gateway. A request that matches no recorded call is refused as
+  `unauthorized_effect`; a position already bound to other content is an
+  `operation_conflict`.
+* **How the driver learns the position.** The turn is Rig's public
+  `AgentRun::turn()`. The slot is the index of the call among the tool calls
+  of the response as the driver's transport received it. Rig 0.47.2 has no
+  public accessor for a pending call's index, so the driver matches the
+  calls Rig yields to the open slots in order, by tool and arguments; it
+  reads no non-public field. That Rig yields in response order, also after a
+  restart with some calls answered, is shown by r19 and is not a documented
+  guarantee of Rig.
+* **A completion is corroborated.** `run.completed` is accepted only when
+  the Host's own record holds an acknowledged submit, the model turns of the
+  submitted request answered in order, a last turn with no tool call, an
+  effect on record for every recorded call of a catalog tool, and no effect
+  that is not completed. Otherwise the mission is blocked as
+  `completion_not_corroborated`.
 * **Effect states.** `mapped` (identity and payload durable, provably not
   started) → `applying` → `completed` with a receipt, `not_applied`, or
   `uncertain`. On restart `applying` becomes `uncertain` and is never applied
@@ -149,29 +198,61 @@ Five crates:
   records the answer. An answered request is replayed from the ledger, never
   sent again. An attempt with an intent and no outcome is `uncertain`; whether
   it may be sent again is frozen policy, off by default.
-* **Faults are real.** A fault point is a named place in the real code path.
-  Armed with `kill`, the process writes a marker and delivers `SIGKILL` to
-  itself. Points are armed only through `RIG_R1_HOST_FAULT`,
-  `RIG_R1_DRIVER_FAULT` and `RIG_R1_FAULT_DIR`; with none set, no point does
-  anything.
+* **Faults are real, and not in the default build.** A fault point is a
+  named place in the real code path. Armed with `kill`, the process writes a
+  marker and delivers `SIGKILL` to itself. Points exist only in a build with
+  the Cargo feature `fault-injection`, where they are armed through
+  `RIG_R1_HOST_FAULT`, `RIG_R1_DRIVER_FAULT` and `RIG_R1_FAULT_DIR`. The
+  default build reads none of these and has no point (r29).
+* **The driver starts with a cleared environment.** The Host passes no
+  variable of its own. The fault build passes the two fault variables and
+  nothing else.
 
 ### The checkpoint
 
-`<state>/driver/checkpoint.jsonl`, two lines, replaced atomically (temporary
-file, fsync, rename, fsync of the directory), mode 0600:
+`<state>/driver/checkpoint.jsonl`, two lines, mode 0600:
 
-1. the driver's envelope: schema `rig-r1.checkpoint.v1`, version, a
+1. the driver's envelope: schema `rig-r1.checkpoint.v2`, version, a
    fingerprint (driver build, protocol, exact Rig crate versions, Rig's
    `RUN_FORMAT`, digest of the frozen mission, digest of the tool catalog),
-   the binding, the newest generation that opened it, the admitted
-   submission, the tool-task map, and the size and SHA-256 of line 2;
+   the binding, the state id of the state directory it belongs to, the
+   newest generation that opened it, the admitted submission, the tool-task
+   map keyed by `turn:slot`, the size and SHA-256 of line 2, and a digest of
+   the envelope itself;
 2. Rig's own `serde` serialization of `AgentRun`, byte for byte.
 
-On open the driver checks, in order: envelope schema and version, envelope
-shape, the digest of line 2, the fingerprint, the binding, the generation
-fence, and last lets Rig deserialize its own line (Rig refuses another
-format number and any unknown key). Any failure refuses the whole resume and
-writes nothing.
+The Host keeps custody of which checkpoint is current. Every save is:
+
+1. the driver writes the new checkpoint to `.checkpoint.jsonl.pending` and
+   fsyncs it;
+2. the driver sends `checkpoint.record` with the sequence and digest of the
+   new file, the sequence and digest of the one it builds on, and the state
+   id;
+3. the Host refuses it unless it carries this state directory's id and
+   builds on exactly the checkpoint the Host last recorded; otherwise it
+   appends `checkpoint_anchor` to its ledger and answers;
+4. the driver renames the pending file into place.
+
+Every later `model.request` and `execution.request` names the checkpoint it
+was made from, and the Host refuses one that is not its recorded anchor. So
+the Host has recorded a checkpoint before any effect that depends on it is
+dispatched.
+
+On open the driver settles a pending file against the anchor the Host gives
+it (rolls it forward if it is the recorded one, removes it otherwise), then
+checks, in order: envelope schema and version, envelope shape, the
+envelope's own digest, the digest of line 2, the fingerprint, the binding,
+the generation fence, and last lets Rig deserialize its own line (Rig
+refuses another format number and any unknown key). Its first save is the
+fence, and that is where the Host judges what was loaded. A checkpoint that
+is older than the record is refused as `stale_checkpoint`, one of another
+state directory as `foreign_checkpoint`, one that differs as
+`checkpoint_mismatch`. The mission is then blocked for attention with its
+state retained; nothing is replayed and the file is not changed.
+
+What this costs: a checkpoint restored from a backup used to resume and now
+blocks, and the stand-in has no operator command to accept one. The ten
+process-kill windows of the save itself (r22) all resume.
 
 ### Why a JSON Lines ledger and not SQLite
 
@@ -181,6 +262,19 @@ point is "record N is present, record N+1 is not", and the ledger dump is
 the evidence. It also keeps SQLite and a C build out of an experiment whose
 dependency inventory is a deliverable. It is not Switchyard's ledger and
 proves nothing about it.
+
+Each record carries its own digest and the digest of its predecessor. A
+separately written and fsync'd `head.json` names the sequence and digest of
+the last record. On open: a log one valid record past its head is an append
+whose head update did not happen and is kept; bytes after the last newline
+with the head in agreement are a torn append, dropped and recorded as
+`ledger_torn_tail`; a log that ends before its head, a last record that does
+not verify, or a missing head is a lost tail, recorded as
+`ledger_tail_lost` with the damaged bytes set aside in a quarantine file.
+After a lost tail every open effect is `uncertain` and the mission is
+blocked; nothing is applied again. A record of an unknown type is an error,
+not something to skip. This is detection only. The head record is not
+authenticated, and there is no repair.
 
 ## The experiments
 
@@ -200,13 +294,25 @@ in `crates/harness/src/scenarios/`. Each starts from a fresh state directory.
 | e09 | Unknown outcome, no blind retry | SIGKILL the Host before and after the write. Both become `uncertain`; a forced resume is answered `execution_uncertain`. |
 | e10 | Cancellation during a tool operation | Cancel with the effect held before and after its write; a driver that keeps asking; a driver that ignores the stop; a driver that reports the stop settled while the effect is still open. |
 | e11 | Interrupted model request, uncertain usage | Kill the driver or the Host at five points around one model request; one variant with Rig's transport reaching the provider itself. |
-| e12 | Incompatible checkpoint | Eleven incompatible variants of a real mid-run checkpoint, plus another runtime build. Each refused with a reason; file unchanged. |
+| e12 | Incompatible checkpoint | Fourteen incompatible variants of a real mid-run checkpoint, plus another runtime build. Each refused with a reason; file unchanged. |
 | e13 | Unauthorized tool or endpoint | Forged effect requests, an unadvertised tool called by the model, an extra advertised tool, another model route. |
 | e14 | Request accounting | Provider log, ledger and Rig compared in a normal run, across a restart, at the budget, for a retryable failure; the one over-count shown. |
 | e15 | Checkpoint size and sensitive data | Bytes at every save of a six-turn mission; a byte bound; canary strings looked for in every store; a redacted export scanned. |
 | x16 | Extra: crash around submission admission | Contract rows A3 and A4. |
-| x17 | Extra: two calls with one call id | Contract row D2, and what Rig does with a repeated call id: it replaces the repeat with an id it mints itself, which exists only in Rig's run state. |
+| x17 | Extra: two calls with one call id | Two calls of one turn that share a provider call id get two identities from position alone. Rig replaces the repeat with an id it mints itself; that id is random and part of no identity. (This is two tool tasks, not contract row D2; see r30.) |
 | x18 | Extra: pins and dependency boundary | `Cargo.lock` resolves the pins; the Host's dependency closure has no Rig crate. |
+| r19 | Identity from durable position only | Three calls in one turn (a provider id, none, the same id again). Every identity is derived by hand and compared; restart with one call answered and with the response not yet stored; another session id. |
+| r20 | A stale checkpoint is refused | For unique, repeated and missing provider call ids: put an early checkpoint back after both effects completed. Refused as `stale_checkpoint`, nothing replayed. With the Host's judgement switched off, the identity layer alone still writes nothing twice. |
+| r21 | A sibling's checkpoint is refused | The checkpoint of another state directory with the same mission, attempt and session ids, from a finished sibling and from one stopped at the same step. Refused as `foreign_checkpoint`. |
+| r22 | Crash windows of the checkpoint protocol | SIGKILL the driver or the Host at five points of a save, at two saves. All ten resume with two writes. Leftover temporary files are removed. |
+| r23 | An unsupported completion is refused | `run.completed` in the current generation before any model turn, before any effect, and while an effect is open. |
+| r24 | Forged requests for a catalog tool | Eight effect requests the model did not ask for, each refused as `unauthorized_effect` for its own reason. |
+| r25 | Wrong payload hash, conflicting model request | `payload_hash_mismatch` and `model_request_conflict`. |
+| r26 | An uncertain attempt counts against the budget | The provider receives exactly as many requests as the frozen limit allows when one attempt is uncertain and re-sent. |
+| r27 | A lost, altered or removed ledger tail | The last record altered, removed, cut short; the head record removed; a torn append; a kill between a record and its head; a record of an unknown type. |
+| r28 | A write racing the stop | An effect past its last cancel check when the stop arrives writes once; the Host records its receipt before it records quiescence. |
+| r29 | The default build cannot be armed by environment | The default binaries with the fault variables set; the environment block of the process the Host starts; the variable names looked for in the binaries. |
+| r30 | Two effect slots in one tool task | Contract row D2: one call, two effects, one tool-task id, two operation ids; a driver kill between the slots and a Host kill inside the second. |
 
 ### Fault points
 
@@ -216,16 +322,22 @@ Host (`RIG_R1_HOST_FAULT`): `host.model.after_intent`,
 `host.effect.after_applying`, `host.effect.after_apply`,
 `host.effect.after_receipt_commit`,
 `host.effect.after_receipt_commit.kill_driver`,
-`host.effect.hold_before_apply` and `host.effect.hold_after_apply` (value
-`gate`: wait for the harness), `host.duplicate_submit`,
+`host.effect.hold_before_apply`, `host.effect.hold_at_write` and
+`host.effect.hold_after_apply` (value `gate`: wait for the harness),
+`host.checkpoint.before_record`, `host.checkpoint.after_record`,
+`host.ledger.before_head.<record type>`, `host.duplicate_submit`,
 `host.conflicting_submit`, `host.send_stale_frames`,
-`host.resume_when_blocked`.
+`host.resume_when_blocked`, `host.accept_any_checkpoint`.
 
 Driver (`RIG_R1_DRIVER_FAULT`): `driver.submit.before_admit`,
 `driver.submit.after_admit`, `driver.model.before_send`,
 `driver.model.after_response`, `driver.tool.before_dispatch`,
-`driver.tool.after_receipt`, `driver.duplicate_execution_request`,
-`driver.conflicting_execution_request`, `driver.forge_unauthorized_tool`,
+`driver.tool.after_receipt`, `driver.checkpoint.after_pending`,
+`driver.checkpoint.after_recorded`, `driver.duplicate_execution_request`,
+`driver.conflicting_execution_request`, `driver.conflicting_model_request`,
+`driver.wrong_payload_hash`, `driver.forge_in_catalog`,
+`driver.false_completion.before_effect`,
+`driver.false_completion.with_open_effect`, `driver.forge_unauthorized_tool`,
 `driver.advertise_extra_tool`, `driver.wrong_route=<route>`,
 `driver.inject_frames=<file>`, `driver.late_request_after_abort`,
 `driver.ignore_abort`, `driver.claim_settled_early`,
@@ -234,7 +346,13 @@ Driver (`RIG_R1_DRIVER_FAULT`): `driver.submit.before_admit`,
 
 A point given the value `kill` (or `kill@N` for the Nth time it is reached)
 kills its own process there. The `*.kill_driver` points make the Host kill
-the driver. Any other value is a switch the code at that point reads.
+the driver. Any other value is a switch the code at that point reads. All of
+this is the fault build; the default build has none of it.
+
+`host.resume_when_blocked` stands in for an operator's decision to resume a
+blocked mission. It does not clear an uncertain effect or a lost ledger
+tail. `host.accept_any_checkpoint` switches the Host's checkpoint judgement
+off, so that r20 can measure the identity layer alone.
 
 Host exit codes: 0 completed, 10 needs attention, 11 cancelled, 12 driver
 lost (run again to recover in a new generation), 13 session could not be
@@ -245,7 +363,21 @@ killed by a signal as minus the signal number.
 
 * It is not the confined product path. No process is confined, no network
   namespace or filesystem scope exists, and a driver could open a socket or a
-  file itself. The boundary tested is the Host's request handler.
+  file itself. The boundary tested is the Host's request handler. A cleared
+  environment is not confinement.
+* Rig's provider clients are compiled into the driver even with every
+  feature off (see DEPENDENCIES.md in the evidence). The experiments show
+  the driver is given no variable and no key; they do not show that code is
+  unreachable.
+* Neither the ledger, its head record nor the checkpoint is authenticated.
+  The rules catch loss, staleness, a copy from elsewhere and a single-file
+  edit. Someone who can rewrite the ledger and its head together is not
+  caught.
+* A mission blocked for a stale, foreign or mismatching checkpoint, for a
+  lost ledger tail or for an uncorroborated completion stays blocked. The
+  stand-in has no operator command that settles it.
+* Nested tool tasks are not built. Two calls of one turn with the same tool
+  and the same arguments are told apart by order alone and are not run.
 * The ledger is not Switchyard's SQLite ledger; durability was tested against
   `SIGKILL` of a process, not against power loss.
 * The effect is an append made by the Host stand-in, not a command run by a
