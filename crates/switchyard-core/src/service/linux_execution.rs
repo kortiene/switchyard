@@ -1242,18 +1242,34 @@ mod os {
         /// replaces a receipt which said the leaf was empty while a process
         /// could still start in it.
         ///
-        /// A confined agent does not receive that refusal. The bridge waits
-        /// five seconds for the answer to one forwarded effect (`deadlineMs`
-        /// in `runtime/pi-source/pins.json`, the timer in `transport.ts`) and
-        /// then exits, and its wait began before this one. So when the
-        /// supervisor outlives the wait, the bridge is gone before the
-        /// refusal is written, the host records the lost bridge as
-        /// `execution_uncertain`, and on a confined ledger the attempt ends
-        /// by cancel and a successor. No test runs this with a bridge. A
-        /// supervisor that ends within the wait lets the cancel complete on
-        /// a true proof. The refusal is final for its effect key: the same
-        /// cancel sent again is answered from the stored row, and only a
-        /// cancel with a new key is proved again.
+        /// A confined agent is not expected to receive that refusal, and
+        /// nothing here guarantees that it does not. The bridge waits five
+        /// seconds for the answer to one forwarded effect (`deadlineMs` in
+        /// `runtime/pi-source/pins.json`, the timer in `transport.ts`) and
+        /// then exits. It arms that timer before it sends the request, and
+        /// this wait begins after the host has read the request and lasts
+        /// five seconds as well. So the refusal cannot be written before the
+        /// bridge's deadline is due, and which of the two comes first is
+        /// left to two timers of the same length. Measured on one machine,
+        /// each half on its own: the host wrote the refusal 13 to 17 ms
+        /// after its five seconds, and the bridge's transport took an answer
+        /// up to its deadline and none from 5 ms after it. That is a margin
+        /// of about 8 to 17 ms, not a bound.
+        ///
+        /// When the bridge is gone first, the host records the lost bridge
+        /// as `execution_uncertain`, and on a confined ledger the attempt
+        /// ends by cancel and a successor. When the refusal arrives first,
+        /// the bridge's transport reports the cancel as rejected. No test
+        /// runs either case with a bridge, and no test fixes the length of
+        /// this wait: the tests of this path pass with a wait of zero and
+        /// with a wait of one second. Whether the wait should be clearly
+        /// shorter or clearly longer than the bridge's deadline is not
+        /// decided here.
+        ///
+        /// A supervisor that ends within the wait lets the cancel complete
+        /// on a true proof. The refusal is final for its effect key: the
+        /// same cancel sent again is answered from the stored row, and only
+        /// a cancel with a new key is proved again.
         ///
         /// The supervisor of a start this host took off its own list ended
         /// when that entry was dropped, so there is no wait for it. A row
@@ -3507,9 +3523,13 @@ mod os {
     /// supervisor is gone, completes. The start gets no receipt from it,
     /// since nobody saw how that launch ended.
     ///
-    /// This calls the host with no bridge. A real bridge gives up on the
-    /// effect before the refusal is written (`prove_cancelled_start`), so
-    /// what a confined agent gets is not what this test shows.
+    /// This calls the host with no bridge. A real bridge is expected to give
+    /// up on the effect before the refusal is written, by a margin of
+    /// milliseconds that nothing guarantees (`prove_cancelled_start`), so
+    /// what a confined agent gets may not be what this test shows. The test
+    /// does not fix the length of the wait either: it passes with a wait of
+    /// zero and of one second, because its stand-in supervisor outlives
+    /// both.
     #[cfg(all(test, feature = "pi-contract"))]
     #[test]
     fn pi_linux_process_cancel_waits_for_the_supervisor_of_a_start_that_never_entered() {
