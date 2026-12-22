@@ -1162,7 +1162,7 @@ mod os {
                     scratch: active.scratch.clone(),
                     cgroup: active.cgroup.clone(),
                 });
-            let quiescence = self.prove_effect(&start)?;
+            let quiescence = self.prove_cancelled_start(&start)?;
             if quiescence
                 .get("proven")
                 .and_then(serde_json::Value::as_bool)
@@ -1213,6 +1213,47 @@ mod os {
             self.store.complete_linux(request, &receipt, &observation)?;
             self.barrier("completed");
             Ok(())
+        }
+
+        /// Kill and prove the leaf of the start a `process.cancel` names.
+        ///
+        /// The leaf of a start that was released and never reported entry
+        /// can be empty because nothing is in it yet: its supervisor starts
+        /// the launcher only after it reads GO. This is the rule
+        /// `rekill_writer_leaf` has on the mission stop path. What is in the
+        /// leaf is killed first, and that is no proof. The stored supervisor
+        /// then has to be gone, and the proof is made after that: the
+        /// launcher dies with its supervisor and does not enter the leaf by
+        /// itself (`helper::join`). The supervisor is not signalled. One
+        /// that is still there leaves the leaf unproven, with the reason
+        /// `supervisor_alive`, and the cancel is refused like any cancel
+        /// over an unproven leaf.
+        ///
+        /// The supervisor of a start this host took off its own list ended
+        /// when that entry was dropped, so there is no wait for it. A row
+        /// migrated from a ledger older than v8 names no supervisor, and its
+        /// empty leaf is the proof, as before.
+        fn prove_cancelled_start(
+            &self,
+            start: &crate::persistence::linux_execution::LinuxEffectRecord,
+        ) -> Result<serde_json::Value> {
+            let proof = self.prove_effect(start)?;
+            if start.released_at.is_some()
+                && start.entered_at.is_none()
+                && let (Some(pid), Some(started)) = (start.launcher_pid, &start.launcher_start)
+            {
+                if !supervisor_gone(pid, started, Duration::from_secs(5)) {
+                    return Ok(quiescence_document(
+                        false,
+                        "supervisor_alive",
+                        None,
+                        "",
+                        None,
+                    ));
+                }
+                return self.prove_effect(start);
+            }
+            Ok(proof)
         }
 
         fn complete_start_cancelled(
@@ -3418,24 +3459,129 @@ mod os {
     /// own termination receipt.
     #[cfg(all(test, feature = "pi-contract"))]
     fn cancel_process(host: &mut Host, start_id: &str, case: &str) {
-        let start = host.store.linux_effect(start_id).unwrap().unwrap();
-        let mission = host.store.load_mission(&start.mission_id).unwrap();
-        let binding = host.binding(&mission);
-        let payload = json!({"method": "process.cancel", "startOperationId": start_id,
-            "startPayloadHash": start.payload_hash, "capability": "workspace-process",
-            "deadlinePolicy": "attempt-bound"});
-        let frame = json!({
-            "operationId": operation_id(&binding.attempt_id, &binding.session_id, "canceller", "cancel").unwrap(),
-            "taskId": "canceller", "effectKey": "cancel",
-            "payloadHash": payload_hash(&payload).unwrap(), "payload": payload});
-        let outcome =
-            host.execute_pi_linux_process(&binding, &frame, crate::domain::now_ms() + 30_000);
+        let outcome = send_process_cancel(host, start_id, "cancel").0;
         let crate::PiEffectOutcome::Completed(receipt) = outcome else {
             panic!("{case}: {outcome:?}")
         };
         assert_eq!(receipt["disposition"], "cancelled", "{case}: {receipt}");
         assert_eq!(receipt["startOperationId"], start_id, "{case}: {receipt}");
         assert!(!host.linux_operation_live(start_id), "{case}");
+    }
+
+    /// #257. An earlier host launched the start and was killed after the
+    /// release and before the entry. The leaf is empty also while the
+    /// supervisor of that host has still to read GO and start the process, so
+    /// `process.cancel` does not report an empty leaf until that supervisor is
+    /// gone. It used to complete at once, with a receipt that says the leaf
+    /// is empty.
+    ///
+    /// The cancel is refused like any cancel over an unproven leaf: it
+    /// admitted nothing, and the start is left as it was. A cancel the agent
+    /// sends once the supervisor is gone completes. The start gets no
+    /// receipt from it, since nobody saw how that launch ended.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_process_cancel_waits_for_the_supervisor_of_a_start_that_never_entered() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, mission, start_id, _) = reopened_over_a_writer(dir.path(), "released start");
+        // Stands in for a supervisor that has not come to its GO.
+        let mut supervisor = Command::new("sleep").arg("60").spawn().unwrap();
+        let start = start_time(supervisor.id()).unwrap();
+        rusqlite::Connection::open(dir.path().join("mission.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE linux_execution_effects SET launcher_pid=?1, launcher_start=?2",
+                rusqlite::params![supervisor.id(), start],
+            )
+            .unwrap();
+
+        let (outcome, cancel_id) = send_process_cancel(&mut host, &start_id, "cancel");
+        assert!(
+            matches!(outcome, crate::PiEffectOutcome::Rejected),
+            "{outcome:?}"
+        );
+        let cancel = host.store.linux_effect(&cancel_id).unwrap().unwrap();
+        assert_eq!(cancel.state, "not_applied");
+        assert!(cancel.receipt_json.is_none());
+        let started = host.store.linux_effect(&start_id).unwrap().unwrap();
+        assert_eq!(started.state, "prepared");
+        assert!(started.released_at.is_some() && started.entered_at.is_none());
+        assert!(started.receipt_json.is_none());
+        assert!(host.store.ops_blocked(&mission).unwrap());
+
+        supervisor.kill().unwrap();
+        supervisor.wait().unwrap();
+        let (outcome, _) = send_process_cancel(&mut host, &start_id, "cancel again");
+        let crate::PiEffectOutcome::Completed(receipt) = outcome else {
+            panic!("{outcome:?}")
+        };
+        assert_eq!(receipt["disposition"], "cancelled", "{receipt}");
+        assert_eq!(receipt["startOperationId"], start_id, "{receipt}");
+        let started = host.store.linux_effect(&start_id).unwrap().unwrap();
+        assert_eq!(started.state, "uncertain");
+        assert!(started.receipt_json.is_none());
+        let proof: Value =
+            serde_json::from_str(started.quiescence_json.as_deref().unwrap()).unwrap();
+        assert_eq!(proof["proven"], true, "{proof}");
+    }
+
+    /// The same start whose supervisor is gone is cancelled at once, as it
+    /// was. So is a row migrated from a ledger older than v8, which names no
+    /// supervisor: there is nothing to wait for.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_process_cancel_of_a_start_with_no_supervisor_left_completes_at_once() {
+        for case in ["its supervisor has ended", "it names no supervisor"] {
+            let dir = tempfile::tempdir().unwrap();
+            // The fixture's row names a supervisor that no process is.
+            let (mut host, mission, start_id, _) =
+                reopened_over_a_writer(dir.path(), "released start");
+            if case == "it names no supervisor" {
+                rusqlite::Connection::open(dir.path().join("mission.sqlite"))
+                    .unwrap()
+                    .execute(
+                        "UPDATE linux_execution_effects SET launcher_pid=NULL, launcher_start=NULL",
+                        [],
+                    )
+                    .unwrap();
+            }
+            let began = std::time::Instant::now();
+            cancel_process(&mut host, &start_id, case);
+            assert!(began.elapsed() < Duration::from_secs(4), "{case}");
+            let started = host.store.linux_effect(&start_id).unwrap().unwrap();
+            assert_eq!(started.state, "uncertain", "{case}");
+            assert!(started.receipt_json.is_none(), "{case}");
+            assert_eq!(
+                host.snapshot(&mission).unwrap().phase,
+                Phase::NeedsAttention,
+                "{case}"
+            );
+        }
+    }
+
+    /// One `process.cancel` of `start_id` as the agent sends it, and the id
+    /// of that cancel. `key` is the effect key: the same key is the same
+    /// request, whose stored outcome is returned again.
+    #[cfg(all(test, feature = "pi-contract"))]
+    fn send_process_cancel(
+        host: &mut Host,
+        start_id: &str,
+        key: &str,
+    ) -> (crate::PiEffectOutcome, String) {
+        let start = host.store.linux_effect(start_id).unwrap().unwrap();
+        let mission = host.store.load_mission(&start.mission_id).unwrap();
+        let binding = host.binding(&mission);
+        let payload = json!({"method": "process.cancel", "startOperationId": start_id,
+            "startPayloadHash": start.payload_hash, "capability": "workspace-process",
+            "deadlinePolicy": "attempt-bound"});
+        let id = operation_id(&binding.attempt_id, &binding.session_id, "canceller", key).unwrap();
+        let frame = json!({
+            "operationId": id,
+            "taskId": "canceller", "effectKey": key,
+            "payloadHash": payload_hash(&payload).unwrap(), "payload": payload});
+        let outcome =
+            host.execute_pi_linux_process(&binding, &frame, crate::domain::now_ms() + 30_000);
+        (outcome, id)
     }
 
     /// The next owner of a ledger whose host died with one writer row, in the
@@ -4290,7 +4436,6 @@ with open(result, "w") as file:
 
     /// Wait until the process `pid` that started at `start` has ended. A zombie
     /// has. A process that cannot be read is not known to have ended.
-    #[cfg(feature = "pi-contract")]
     fn supervisor_gone(pid: u32, start: &str, wait: Duration) -> bool {
         let deadline = std::time::Instant::now() + wait;
         loop {
