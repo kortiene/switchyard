@@ -87,8 +87,7 @@ passes `ConfinedPiConfig.runtime`; see [the relocatable install](s3-pi-runtime-i
 
 The bridge gets its own cgroup: 256 MiB memory, no swap, 64 tasks and
 `cpu.max = 50000 100000`. Existing workspace execution limits are unchanged.
-The launch rlimits keep a 10-second per-process CPU limit, 16 MiB per-file limit and
-128 descriptors. The 10-second CPU limit predates the frozen `bridgeCpuSeconds` budget (120s) and currently overrides it for a CPU-busy bridge; see `docs/rust-first/README.md`. Node's heap cap is 128 MiB and temp space is 8 MiB.
+The launch rlimits keep a 16 MiB per-file limit and 128 descriptors. The per-process CPU rlimit is the frozen `bridgeCpuSeconds` plus 10s of grace; a freeze with no `bridgeCpuSeconds` keeps the 10-second bound. Node's heap cap is 128 MiB and temp space is 8 MiB.
 A Rust watchdog kills the recorded cgroup after 60 seconds of wall time.
 This deliberately bounded credential-free session is not a long-running
 production agent budget. Requests retain the existing protocol timeout,
