@@ -22,13 +22,19 @@ full M1.
 
 `mission command --kind approve_plan` is the command that runs the composed
 scenario. It waits until the run completes or fails, a frozen budget runs out,
-the operator stops it, or the host can no longer read the runtime. It reports
+the operator stops it, or a poll of the runtime or the ledger fails. It reports
 `composedScenario`: `complete`, `failed`, `needs_attention`, `cancelled`, or
 `pending` when the host stopped waiting without seeing the run end. That field
-is not an error: the approval is already committed. `authorize_bounded_repair`
-and `request_changes` wait as well, and can also report `rejected` or
-`repair_after_settle`. Other commands do not wait, and `--persist-only` never
-does.
+is not an error: the approval is already committed. `cancelled` means the cancel
+was confirmed. A stop whose cancel is not confirmed, or one that arrives before
+the approval is admitted, is an error with no `composedScenario`.
+
+`authorize_bounded_repair` and `request_changes` wait as well, and can also
+report `rejected` when Pi refused the repair, or `repair_after_settle` when it
+was superseded. A repair dispatched to a bridge that has already stopped is
+instead a `repair_after_settle` error, and stays pending. Other commands do not
+wait. There is also no wait with `--persist-only`, or when workspace
+reconciliation failed (`workspaceError`, exit 3).
 
 With the default plan source, the CLI cannot itself move a confined attempt to
 `awaiting_plan_approval`. A mission created with `--plan-source operator` gets
