@@ -626,12 +626,12 @@ fn confined_mission_has_one_approval_for_the_plan_wait_to_read() {
             .map(|command| command.id.clone())
             .collect()
     };
-    assert_eq!(approvals(&host), [first.command_id.clone()]);
+    assert_eq!(approvals(&host), std::slice::from_ref(&first.command_id));
     assert_eq!(host.snapshot(&mission).unwrap().phase, Phase::Implementing);
 
     // A second approval is a new command. It is refused and leaves no row.
     assert!(admit_expect(&mut host, &mission, approve()).is_err());
-    assert_eq!(approvals(&host), [first.command_id.clone()]);
+    assert_eq!(approvals(&host), std::slice::from_ref(&first.command_id));
 
     // The same approval sent again is the same command.
     let send = |host: &mut Host, body: CommandBody, command_id: Option<String>| {
@@ -649,7 +649,7 @@ fn confined_mission_has_one_approval_for_the_plan_wait_to_read() {
     let again = send(&mut host, approve(), Some(first.command_id.clone())).unwrap();
     assert!(again.idempotent);
     assert_eq!(again.command_id, first.command_id);
-    assert_eq!(approvals(&host), [first.command_id.clone()]);
+    assert_eq!(approvals(&host), std::slice::from_ref(&first.command_id));
 
     // No recovery leads back to a plan to approve: the confined adapter
     // refuses an operator's recovery before policy is asked, whatever the
