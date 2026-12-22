@@ -3289,8 +3289,14 @@ mod os {
     /// that empty leaf. It now waits for the supervisor, as the stop path
     /// does for a writer: while the supervisor is there the row is
     /// quarantined with an unproven leaf, and once it is gone the row
-    /// settles. The mission stays in `needs_attention`: settling the row
-    /// does not undo that.
+    /// settles.
+    ///
+    /// The mission's phase is asserted after the first reconcile only, and
+    /// it shows little here: this ledger is the default runtime's, on which
+    /// any prepared row puts the mission in `needs_attention` before the
+    /// Linux reconcile runs (`reconcile_execution_mode`). That a confined
+    /// mission stays in `needs_attention` once the row settles is not
+    /// asserted by this test or by another.
     #[cfg(all(test, feature = "pi-contract"))]
     #[test]
     fn pi_linux_reconcile_waits_for_the_supervisor_of_a_verifier_that_never_entered() {
