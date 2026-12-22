@@ -298,7 +298,7 @@ in `crates/harness/src/scenarios/`. Each starts from a fresh state directory.
 | e09 | Unknown outcome, no blind retry | SIGKILL the Host before and after the write. Both become `uncertain`; a forced resume is answered `execution_uncertain`. |
 | e10 | Cancellation during a tool operation | Cancel with the effect held before and after its write; a driver that keeps asking; a driver that ignores the stop; a driver that reports the stop settled while the effect is still open. |
 | e11 | Interrupted model request, uncertain usage | Kill the driver or the Host at five points around one model request; one variant with Rig's transport reaching the provider itself. |
-| e12 | Incompatible checkpoint | Fourteen incompatible variants of a real mid-run checkpoint, plus another runtime build. Each refused with a reason; file unchanged. |
+| e12 | Incompatible checkpoint | Thirteen altered copies of a real mid-run checkpoint, and another runtime build: fourteen cases. Each refused with a reason; file unchanged. |
 | e13 | Unauthorized tool or endpoint | Forged effect requests, an unadvertised tool called by the model, an extra advertised tool, another model route. |
 | e14 | Request accounting | Provider log, ledger and Rig compared in a normal run, across a restart, at the budget, for a retryable failure; the one over-count shown. |
 | e15 | Checkpoint size and sensitive data | Bytes at every save of a six-turn mission; a byte bound; canary strings looked for in every store; a redacted export scanned. |
