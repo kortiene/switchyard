@@ -1351,6 +1351,22 @@ fn latest_repair_state(snapshot: &switchyard_core::MissionSnapshot) -> Option<&s
         .map(|command| command.state.as_str())
 }
 
+/// The state of the approval the plan wait follows: the latest
+/// `approve_plan` of the mission.
+#[cfg(all(
+    feature = "pi-contract",
+    feature = "linux-execution",
+    target_os = "linux"
+))]
+fn latest_approval_state(snapshot: &switchyard_core::MissionSnapshot) -> Option<&str> {
+    snapshot
+        .commands
+        .iter()
+        .rev()
+        .find(|command| command.kind == "approve_plan")
+        .map(|command| command.state.as_str())
+}
+
 /// Ctrl-C during a dispatch that will not enter the foreground wait must
 /// admit cancel. The wait path admits it itself.
 fn ctrl_c_during_dispatch_admits_cancel(
@@ -1435,7 +1451,8 @@ fn wait_step(
     let pending = has_pending_runtime_work(&snapshot);
     let failed_or_unanswered = value["piHost"]["observation"]["runFailure"].is_string();
     if require_composed {
-        if let Some(outcome) = switchyard_core::plan_wait_outcome(
+        if let Some(outcome) = switchyard_core::approval_wait_outcome(
+            latest_approval_state(&snapshot),
             s3_acceptance,
             idle,
             pending,
