@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use switchyard_core::{AdmitRequest, CommandBody, CommandOrigin, EffectProof, Host, Phase};
 
-use super::{World, effect_ids, stored_command, until};
+use super::{World, effect_ids, output_text, stored_command, until};
 
 /// What the dead generation left, read without a lock before any reopen.
 struct Crash {
@@ -49,7 +49,7 @@ fn only_effect(snapshot: &Value) -> Value {
     assert_eq!(
         effects.len(),
         1,
-        "expected the one process start: {snapshot}"
+        "expected the one effect of the turn: {snapshot}"
     );
     effects[0].clone()
 }
@@ -98,17 +98,24 @@ fn confirm_cancelled_receipts(world: &World) -> Vec<Value> {
 }
 
 /// Run one `process-hold` turn in a worker host up to `stage` and SIGKILL it
-/// there. The barrier line is the synchronisation: the worker prints it
-/// after the commit the stage is named for and then does nothing else.
+/// there.
 fn crash_at(stage: &str) -> Crash {
-    let (world, host) = World::new("process-hold");
+    crash_during("process-hold", "exec_start", stage)
+}
+
+/// Run one turn of `fixture`, whose first effect is a `method`, in a worker
+/// host up to `stage` and SIGKILL it there. The barrier line is the
+/// synchronisation: the worker prints it after the commit the stage is named
+/// for and then does nothing else.
+fn crash_during(fixture: &str, method: &str, stage: &str) -> Crash {
+    let (world, host) = World::new(fixture);
     drop(host);
     let mut worker = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "host_dispatch_crash_worker", "--nocapture"])
         .env("SW_HOST_ROOT", world.dir.path())
         .env("SW_HOST_MISSION", &world.mission)
         .env("SW_HOST_STAGE", stage)
-        .env("SW_HOST_FIXTURE", "process-hold")
+        .env("SW_HOST_FIXTURE", fixture)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
@@ -145,7 +152,7 @@ fn crash_at(stage: &str) -> Crash {
     assert!(before["attentionReason"].is_null(), "{stage}: {before}");
     assert!(uncertainty_facts(&world).is_empty(), "{stage}");
     let effect = only_effect(&before);
-    assert_eq!(effect["method"], "exec_start", "{stage}: {effect}");
+    assert_eq!(effect["method"], method, "{stage}: {effect}");
     assert_eq!(effect["receiptRetained"], false, "{stage}: {effect}");
     // The row the stage commits. This is what pins the window: a kill that
     // landed anywhere else fails here, before any recovery is judged.
@@ -449,4 +456,104 @@ fn sigkill_after_go_before_entry_is_unsettled_turn() {
 #[test]
 fn sigkill_after_entry_is_unsettled_turn() {
     released_start_is_unsettled_turn("entered", true);
+}
+
+/// #242. An operator cancel is the first thing the next process does, with no
+/// recover before it. The effect was not quarantined when the host died, and
+/// the one stop proves its leaf empty and confirms. The effect keeps its
+/// unknown outcome. A start that never reported entry, and an entered write,
+/// used to be quarantined only after the gate had read the row, so the first
+/// cancel was left in `cancelling` and a second one confirmed it.
+fn first_cancel_settles(fixture: &str, method: &str, stage: &str) {
+    let label = format!("{method} at {stage}");
+    let crash = crash_during(fixture, method, stage);
+    let world = &crash.world;
+    let entered = stage == "entered";
+
+    let mut host = world.reopen();
+    let cancelled = host.interrupt_operator(&world.mission).unwrap();
+    assert_eq!(cancelled.phase, Phase::Cancelled, "{label}");
+
+    let receipts = confirm_cancelled_receipts(world);
+    assert_eq!(receipts.len(), 1, "{label}: {receipts:?}");
+    assert_eq!(receipts[0]["proven"], true, "{label}: {}", receipts[0]);
+    assert!(
+        receipts[0]["cgroup"].is_object(),
+        "{label}: {}",
+        receipts[0]
+    );
+    let snapshot = host.snapshot(&world.mission).unwrap().to_json();
+    assert_eq!(
+        effect_ids(&snapshot),
+        effect_ids(&crash.before),
+        "{label}: effect identity changed"
+    );
+    let effect = only_effect(&snapshot);
+    assert_eq!(effect["state"], "uncertain", "{label}: {effect}");
+    assert_eq!(effect["released"], true, "{label}: {effect}");
+    assert_eq!(effect["entered"], entered, "{label}: {effect}");
+    assert_eq!(effect["receiptRetained"], false, "{label}: {effect}");
+    assert_eq!(effect["superseded"], false, "{label}: {effect}");
+    assert_eq!(effect["quiescence"], "populated 0", "{label}: {effect}");
+    assert_eq!(
+        effect["startedGeneration"], crash.dead_generation,
+        "{label}: {effect}"
+    );
+    // The cancel was admitted before anything looked at the dead turn, so
+    // there is no uncertainty fact, and the work was not sent again.
+    assert!(uncertainty_facts(world).is_empty(), "{label}");
+    assert_eq!(
+        stored_command(&world.db(), "approve_plan").1,
+        crash.work.1,
+        "{label}"
+    );
+
+    // Whatever the writer did, it did once and before the proof.
+    let (process, output) = (marker(world), output_text(world));
+    if stage == "released" {
+        assert_eq!(process, None, "{label}: the workload ran without GO");
+    }
+    assert!(
+        matches!(process.as_deref(), None | Some("once\n")),
+        "{label}: {process:?}"
+    );
+    if method == "write_file" {
+        assert!(
+            matches!(output.as_deref(), None | Some("" | "once")),
+            "{label}: {output:?}"
+        );
+    }
+    drop(host);
+    let host = world.reopen();
+    assert_eq!(
+        host.snapshot(&world.mission).unwrap().phase,
+        Phase::Cancelled,
+        "{label}"
+    );
+    assert_eq!(
+        (marker(world), output_text(world)),
+        (process, output),
+        "{label}"
+    );
+    world.origin();
+}
+
+#[test]
+fn first_cancel_after_sigkill_settles_over_a_start_released_before_go() {
+    first_cancel_settles("process-hold", "exec_start", "released");
+}
+
+#[test]
+fn first_cancel_after_sigkill_settles_over_a_start_with_no_entry_report() {
+    first_cancel_settles("process-hold", "exec_start", "go");
+}
+
+#[test]
+fn first_cancel_after_sigkill_settles_over_an_entered_start() {
+    first_cancel_settles("process-hold", "exec_start", "entered");
+}
+
+#[test]
+fn first_cancel_after_sigkill_settles_over_an_entered_write() {
+    first_cancel_settles("file-write", "write_file", "entered");
 }
