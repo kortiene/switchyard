@@ -10,6 +10,7 @@ members = [
     "crates/common",
     "crates/fixture",
     "crates/host",
+    "crates/driver",
 ]
 
 [workspace.package]
