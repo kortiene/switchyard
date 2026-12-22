@@ -3586,6 +3586,170 @@ mod os {
         assert_eq!(proof["proven"], true, "{proof}");
     }
 
+    /// #257, the proof after the wait. While `process.cancel` waits for the
+    /// supervisor of a start that never reported entry, that supervisor can
+    /// put its launcher in the leaf and end: the supervisor of a dead host
+    /// ends at its entry announcement, before it stops what it started. The
+    /// proof made on the empty leaf before the wait is stale then. So the
+    /// cancel proves again once the supervisor is gone, and that proof kills
+    /// what the supervisor left. This test fails when the proof made before
+    /// the wait is returned in its place.
+    ///
+    /// The leaf is a real cgroup, because the kill has to be the kernel's.
+    /// So the test needs a delegated cgroup (`SWITCHYARD_CGROUP_ROOT`) and
+    /// fails without one, as the Linux execution suite does.
+    ///
+    /// No sleep orders it. A process enters the leaf only after the cancel
+    /// has been seen to read the leaf's `cgroup.events` (an inotify event on
+    /// that file), and the stand-in supervisor is ended after that. Had
+    /// anything been in the leaf before that read, `pids.peak` would not be
+    /// 0. If the read is never seen, nothing enters the leaf, the stand-in
+    /// stays and the cancel is refused, which fails the test.
+    ///
+    /// By reading, the cancel reads the leaf once before it waits. Were it
+    /// to read it twice, the second read would find the process, and this
+    /// test would no longer tell the two proofs apart.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_process_cancel_proves_again_after_the_supervisor_it_waited_for_is_gone() {
+        use rustix::fs::inotify;
+        use std::io::Read;
+        use std::os::unix::process::ExitStatusExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// Ends what the test started and removes the leaf, also when an
+        /// assertion fails.
+        struct Leaf {
+            path: PathBuf,
+            process: Child,
+        }
+        impl Drop for Leaf {
+            fn drop(&mut self) {
+                let _ = self.process.kill();
+                let _ = self.process.wait();
+                let _ = fs::write(self.path.join("cgroup.kill"), "1\n");
+                for _ in 0..200 {
+                    if fs::remove_dir(&self.path).is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        let populated = |events: &str| -> Option<String> {
+            events
+                .lines()
+                .find_map(|line| line.strip_prefix("populated ").map(str::to_string))
+        };
+
+        let root = std::env::var("SWITCHYARD_CGROUP_ROOT")
+            .expect("SWITCHYARD_CGROUP_ROOT is required: this test kills a real cgroup leaf");
+        let root = fs::canonicalize(root).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, _, start_id, _) = reopened_over_a_writer(dir.path(), "released start");
+        let config = LinuxExecutionConfig {
+            cgroup_root: root.clone(),
+            ..host.linux.as_ref().unwrap().config.clone()
+        };
+        host.linux = Some(LinuxSession::new(config));
+        let name = format!("t257-{}-{}", std::process::id(), crate::domain::now_ms());
+        let identity = cgroup::create_leaf(&root, &name).unwrap();
+        let mut leaf = Leaf {
+            path: identity.path.clone(),
+            // Not in the leaf yet.
+            process: Command::new("sleep").arg("60").spawn().unwrap(),
+        };
+        // Stands in for a supervisor that has not come to its GO.
+        let mut supervisor = Command::new("sleep").arg("60").spawn().unwrap();
+        rusqlite::Connection::open(dir.path().join("mission.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE linux_execution_effects
+                 SET cgroup_path=?1, cgroup_dev=?2, cgroup_ino=?3, boot_id=?4,
+                     launcher_pid=?5, launcher_start=?6",
+                rusqlite::params![
+                    identity.path.to_str().unwrap(),
+                    i64::try_from(identity.dev).unwrap(),
+                    i64::try_from(identity.ino).unwrap(),
+                    identity.boot_id,
+                    supervisor.id(),
+                    start_time(supervisor.id()).unwrap()
+                ],
+            )
+            .unwrap();
+
+        let watch = inotify::init(inotify::CreateFlags::CLOEXEC).unwrap();
+        inotify::add_watch(
+            &watch,
+            identity.path.join("cgroup.events"),
+            inotify::WatchFlags::CLOSE_NOWRITE,
+        )
+        .unwrap();
+        let mut watch = fs::File::from(watch);
+        let returned = std::sync::Arc::new(AtomicBool::new(false));
+        let (path, over, entering) = (identity.path.clone(), returned.clone(), leaf.process.id());
+        // What the supervisor of a dead host does once it has read GO, from
+        // the cancel's first read of the leaf on: it puts a process in the
+        // leaf and ends.
+        let supervisor_acts = std::thread::spawn(move || {
+            let mut event = [0u8; 64];
+            let seen = watch.read(&mut event).unwrap();
+            assert_ne!(seen, 0, "the watch on the leaf ended");
+            if over.load(Ordering::SeqCst) {
+                let _ = supervisor.kill();
+                let _ = supervisor.wait();
+                return None;
+            }
+            let peak = fs::read_to_string(path.join("pids.peak")).unwrap();
+            fs::write(path.join("cgroup.procs"), entering.to_string()).unwrap();
+            supervisor.kill().unwrap();
+            supervisor.wait().unwrap();
+            Some(peak)
+        });
+
+        let (outcome, _) = send_process_cancel(&mut host, &start_id, "cancel");
+        returned.store(true, Ordering::SeqCst);
+        // The leaf as the cancel left it. This read also wakes the thread
+        // above, should it never have seen one.
+        let events = fs::read_to_string(identity.path.join("cgroup.events")).unwrap();
+        let procs = fs::read_to_string(identity.path.join("cgroup.procs")).unwrap();
+        let peak = supervisor_acts.join().unwrap().expect(
+            "the cancel returned and was never seen to read the leaf, so nothing entered it",
+        );
+        assert_eq!(
+            peak.trim(),
+            "0",
+            "a process was in the leaf before the cancel first read it"
+        );
+        assert_eq!(
+            (populated(&events).as_deref(), procs.as_str()),
+            (Some("0"), ""),
+            "the cancel returned over a process in the leaf, on a proof made before \
+             the supervisor was gone: {outcome:?}"
+        );
+        // The process did enter the leaf, and the kernel killed it there.
+        let peak = fs::read_to_string(identity.path.join("pids.peak")).unwrap();
+        assert_ne!(peak.trim(), "0", "nothing entered the leaf");
+        let status = leaf.process.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+
+        let crate::PiEffectOutcome::Completed(receipt) = outcome else {
+            panic!("{outcome:?}")
+        };
+        assert_eq!(receipt["disposition"], "cancelled", "{receipt}");
+        assert_eq!(receipt["startOperationId"], start_id, "{receipt}");
+        let started = host.store.linux_effect(&start_id).unwrap().unwrap();
+        assert_eq!(started.state, "uncertain");
+        assert!(started.receipt_json.is_none());
+        let proof: Value =
+            serde_json::from_str(started.quiescence_json.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            (proof["proven"].as_bool(), proof["populated"].as_u64()),
+            (Some(true), Some(0)),
+            "{proof}"
+        );
+    }
+
     /// The same start whose supervisor is gone is cancelled at once, as it
     /// was. So is a row migrated from a ledger older than v8, which names no
     /// supervisor: there is nothing to wait for.
