@@ -206,7 +206,7 @@ rewriting v1–v8 rows. Read-only inspection does not migrate.
 `execution-confinement` runs the #128 probe and
 `cargo test -p switchyard --test linux_execution --features linux-execution`.
 The default `rust-core` job does not enable the feature and does not require a
-delegated cgroup. It does prove v1–v8 migration, cross-journal identity, and that
+delegated cgroup. It does prove migration of earlier ledger versions to the current schema (12), cross-journal identity, and that
 a default host keeps a Linux row blocked and unexplained only in the sense that
 it refuses to settle it.
 

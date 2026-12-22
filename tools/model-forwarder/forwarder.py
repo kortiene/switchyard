@@ -50,8 +50,8 @@ UPSTREAM_TIMEOUT_S = 300
 # later full close sends no packet. Linux does probe in CLOSE_WAIT. How soon
 # a dead peer is noticed is bounded by that peer's tcp_fin_timeout, about 64 s
 # (measured 63.9 s). When upstream is silent, the forwarder closes it within
-# about 64 s of the client close. A sub-second close is #229's reset on cancel,
-# which is pending Sekou and is not claimed here.
+# about 64 s of the client close. A sub-second close requires TCP reset-on-cancel
+# in the host splice, a deferred follow-up after #229, and is not claimed here.
 KEEPALIVE_IDLE = 5
 KEEPALIVE_INTVL = 5
 KEEPALIVE_CNT = 2

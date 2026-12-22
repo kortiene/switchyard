@@ -1,10 +1,10 @@
 # Confined operator-stop admission
 
 Refs #97, #94. This is a conformance test on the confined Host/Pi/Linux path.
-FakeRuntime remains the product and CLI default. The product CLI does not
-select Pi. `Host::open` is unchanged. This is not product Pi enablement,
-live-provider approval, a TLS or model client, S4–S8, or full M1. #97 and #94
-stay open.
+FakeRuntime remains the product and CLI default. The confined Pi runtime is
+selected only by the explicit `--runtime confined-pi` opt-in. `Host::open` is
+unchanged. This is not live-provider approval, a TLS or model client, S4–S8, or
+full M1. #97 closed on 2026-11-13; #94 stays open.
 
 ## What the tests cover
 
@@ -88,16 +88,21 @@ writer once. No abort receipt existed before recovery, so this is first
 delivery of the acknowledgement, not re-delivery and not reuse. The Continue
 is superseded rather than resumed. Pause/Cancel is recorded only after the
 recovered bridge termination is proven. A second `recover` keeps the same
-abort receipt and the same cancelled Linux receipt.
+abort receipt.
 
 A writer left `entered` or `running` by that dead owner is not in the new
 host's active set, and `finish_linux_identity` rejects its previous
-`started_generation`. `recover` delivers the admitted stop before reconcile
-can quarantine that row. Stop delivery proves the recorded leaf and retains
-one cancelled receipt; the reconcile inside that stop completes it without
-launching the command again. `kill_and_prove` checks device, inode, and boot
-id before it writes `cgroup.kill`, so a reused path is not killed. An
-uncertain row is left alone. A missing or mismatched cgroup is quarantined
+`started_generation`. Its outcome is unknown, so the stop path quarantines it
+to `uncertain` and writes no receipt. Only a writer that the stop path of this
+process took off its own live supervisor gets a receipt, decided from the
+writer's `result.json`: the captured result when readable, and `cancelled` only
+when the file is missing or does not parse. The leaf is proved with
+`rekill_and_prove`, which checks device, inode, and boot id before it writes
+`cgroup.kill`, so a reused path is not killed. While the mission is
+`cancelling`, a quarantined writer row also has its leaf freshly proved, so
+`cancel_blocked` can clear and `confirm_cancelled` can settle while the row
+stays `uncertain`. A pause leaves quarantined rows untouched and stays blocked
+by them. A missing or mismatched cgroup is quarantined
 and the mission goes to `needs_attention` instead of failing the stop with a
 guard error. The heartbeat check waits two observed write intervals.
 
@@ -116,4 +121,4 @@ stop delivery past workspace readiness landed earlier. On the confined path,
 both the busy-row case and delivery past those workspace defects are now
 covered by the tests above. A live `process-hold` writer with an undelivered
 Continue is covered separately, in the section above. That coverage is tests
-only. It does not enable Pi, change the CLI default, or close #97 or #94.
+only. It does not change the CLI default.

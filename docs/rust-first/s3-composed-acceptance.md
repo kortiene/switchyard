@@ -9,7 +9,7 @@ The same composed scenario can also be started from the CLI with the explicit
 without confinement prerequisites. With the default plan source
 the CLI cannot record the plan observation that reaches
 `awaiting_plan_approval`; that seed stays outside the command path, as in the
-probe harness. That flag is not implicit product
+probe harness. `--runtime confined-pi` is not implicit product
 enablement. Product Pi wiring beyond this opt-in, S4–S8, and live acceptance
 remain separate.
 

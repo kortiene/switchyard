@@ -1,6 +1,6 @@
 # Initial Rust / Pi runtime protocol
 
-Status: v0 contract, accepted in [S2 / #96](https://github.com/kortiene/switchyard/issues/96) on 2026-11-02 for the credential-free source-built Pi candidate; see the [S2 acceptance record](s2-contract-gate.md). The published 1.4.0 package remains NO-GO ([s2-feasibility.md](s2-feasibility.md)). Pi is not enabled in the product. No existing Rust SDK or upstream wire protocol is implied. Companion: [architecture](README.md).
+Status: v0 contract, accepted in [S2 / #96](https://github.com/kortiene/switchyard/issues/96) on 2026-11-02 for the credential-free source-built Pi candidate; see the [S2 acceptance record](s2-contract-gate.md). The published 1.4.0 package remains NO-GO ([s2-feasibility.md](s2-feasibility.md)). The confined Pi runtime is an explicit CLI opt-in (`--runtime confined-pi`); FakeRuntime remains the default. No existing Rust SDK or upstream wire protocol is implied. Companion: [architecture](README.md).
 
 The TypeScript bridge in this contract is the M1 proof-of-concept adapter for Pi Durable 1.4.0. It is not the end state. The long-term agent runtime is native Rust and implements this public contract for new attempts. `runner-pi` is frozen legacy and is not this bridge.
 

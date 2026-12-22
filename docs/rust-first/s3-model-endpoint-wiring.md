@@ -27,6 +27,10 @@ optional global flag, `--model-endpoint <URL>`:
   before any resolver call until a reviewed TLS client exists (#166). A
   malformed literal fails closed with that parser's guard detail and does
   not fall back to denied egress. The detail is printed once.
+- The URL path must be exactly `/v1`. An empty path, `/`, `/v1/`, any other
+  path, a query, or a fragment is refused before the host opens, with no
+  normalisation. The way out is `http://<ip>:<port>/v1`; the client adds
+  `/chat/completions`.
 - The same value must be supplied for the mission's lifetime. A later
   command that reopens the host, including `mission command --kind cancel`,
   is refused when the flag is omitted or carries a different value. The

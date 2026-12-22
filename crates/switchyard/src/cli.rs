@@ -27,13 +27,15 @@ pub(crate) struct Cli {
     /// runtime is refused before the host opens. Omitted keeps egress denied.
     ///
     /// The host must be a loopback IP literal (`127.0.0.0/8` or `::1`), with
-    /// or without a port, and the scheme must be `http`. Hostnames, including
-    /// `localhost`, and `https` are refused with no DNS lookup. The same value
-    /// is required for the mission's lifetime; a mismatch is refused, and
-    /// re-supplying the original value is the way out. The URL, including its
-    /// path, is stored in the mission database and the launch record and must
-    /// not carry a key. When this flag is set, the confined runtime uses the
-    /// `product` fixture. Omitting it keeps `s3-acceptance`.
+    /// or without a port, and the scheme must be `http`. The URL path must be
+    /// exactly `/v1`. Any other path, a query, or a fragment is refused.
+    /// Hostnames, including `localhost`, and `https` are refused with no DNS
+    /// lookup. The same value is required for the mission's lifetime; a
+    /// mismatch is refused, and re-supplying the original value is the way
+    /// out. The URL, including its path, is stored in the mission database
+    /// and the launch record and must not carry a key. When this flag is set,
+    /// the confined runtime uses the `product` fixture. Omitting it keeps
+    /// `s3-acceptance`.
     #[arg(long, global = true, value_name = "URL")]
     pub(crate) model_endpoint: Option<String>,
     /// Refused for every value and every runtime, before the host opens.
@@ -66,11 +68,13 @@ pub(crate) enum Command {
 #[derive(Debug, Subcommand)]
 pub(crate) enum MissionCommand {
     /// Audit an uncertain effect without clearing its block or replaying it.
-    /// The mission stays blocked in needs_attention. You can request cancel,
-    /// but unresolved effects still prevent cancellation from completing.
-    /// Lifting that effect's block requires `supersede-execution` (#125).
-    /// The outcome stays unknown. Reuse command ID and all arguments after a
-    /// lost response.
+    /// The mission stays blocked in needs_attention. You can request cancel.
+    /// Unresolved simulated or unproven effects still block cancel. Lifting a
+    /// simulated effect's block requires `supersede-execution` (#125).
+    /// Quarantined (`uncertain`) confined Linux writer rows can settle under
+    /// cancel once their cgroup leaves are freshly proved empty. The outcome
+    /// stays unknown. Reuse command ID and all arguments after a lost
+    /// response.
     AbandonExecution {
         #[arg(long)]
         db: PathBuf,
