@@ -96,7 +96,13 @@ mission fact (`validate_admission` in `execution/adapter.rs`).
 recording it first would drop the only durable note that Pi still holds an open
 run. The exit from `unsettled_turn` is cancel, then `confirm_cancelled` on a
 fresh cgroup proof. The quarantined effect keeps its unknown outcome through
-that cancel.
+that cancel. The cancel can also be the first thing the next process does. The
+stop then quarantines a released or entered writer row itself, and the same
+pass confirms when it proves the leaf empty, with no uncertainty fact recorded.
+For a row with no entry report, the supervisor of the dead host also has to be
+gone, since it can still start the writer. Without that proof the mission stays
+in `cancelling` and the cancel can be asked again. A pause does not do this and
+stays blocked.
 
 One row per point at which the host can be killed, for a mission with no model
 endpoint. The names in the first column are the `crash_at` barriers.

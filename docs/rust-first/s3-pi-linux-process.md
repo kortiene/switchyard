@@ -29,6 +29,13 @@ mission/attempt/session. No migration or second mapping ledger is introduced.
 | `process.status` | Original durable observation | Historical state, quiescence and bounded final-result summary if retained |
 | `process.cancel` | Original durable termination receipt | Linux cancellation performed; consumers must inspect the target state separately |
 
+The receipt of a cancelled start is decided as a mission stop decides it. A
+start that had finished keeps the result it left, whether or not a status had
+read it. A start this cancel took from its supervisor, and that left no result,
+is recorded as `cancelled`. A start that ended with no readable result, or that
+an earlier Host launched, gets no receipt: it may have finished before the
+kill, so it is recorded as uncertain and new work is blocked.
+
 The handle is a deterministic projection of the committed start identity and
 normalized hash. It contains no PID, cgroup path, or mutable status. Rust returns
 it for an entered/running effect owned by the current live supervisor, or a

@@ -230,10 +230,9 @@ mod os {
         stopping: std::collections::BTreeMap<String, TakenWriter>,
     }
 
-    /// What the stop keeps of a writer it took off the supervisor: the
-    /// scratch directory its supervisor writes `result.json` into, and the
-    /// leaf it ran in.
-    #[cfg(feature = "pi-contract")]
+    /// What a mission stop or a `process.cancel` keeps of a writer it took off
+    /// the supervisor: the scratch directory its supervisor writes
+    /// `result.json` into, and the leaf it ran in.
     struct TakenWriter {
         scratch: PathBuf,
         cgroup: CgroupIdentity,
@@ -271,7 +270,6 @@ mod os {
         }
     }
 
-    #[cfg(feature = "pi-contract")]
     fn cancelled_writer_receipt(id: &str, payload_hash: &str) -> serde_json::Value {
         json!({
             "operationId": id,
@@ -283,9 +281,9 @@ mod os {
         })
     }
 
-    /// The receipt of a writer the stop took, decided from what its
-    /// supervisor left. The caller has killed the writer and proved its leaf
-    /// empty before it asks.
+    /// The receipt of a writer that a mission stop or a `process.cancel`
+    /// took, decided from what its supervisor left. The caller has killed the
+    /// writer and proved its leaf empty before it asks.
     ///
     /// A readable `result.json` gives the captured receipt, built as
     /// `poll_active` builds it: the writer's own account of how it ended,
@@ -295,7 +293,6 @@ mod os {
     /// file in place, so one it had not finished writing does not parse.
     ///
     /// The flag says the receipt is the captured one.
-    #[cfg(feature = "pi-contract")]
     fn stopped_writer_receipt(
         id: &str,
         payload_hash: &str,
@@ -722,7 +719,12 @@ mod os {
         ///
         /// A row that is still `entered` or `running` was not quarantined: a
         /// stop reached it before any reconcile did. Its leaf is killed and
-        /// proved either way.
+        /// proved either way. The same can hold for a row of another writer
+        /// method and for a start that was released and never reported entry.
+        /// While the mission is cancelling those are quarantined here, as the
+        /// reconcile after this would do, so that the pass that proves their
+        /// leaf empty is also the one that can confirm. A pause leaves them to
+        /// the reconcile.
         ///
         /// A receipt is written for one writer only: the one the stop path
         /// of this process took off the supervisor itself while it was still
@@ -777,13 +779,14 @@ mod os {
                 //
                 // Only an entered `exec_start` is completed here. A
                 // quarantined row of any writer method is only proved, for a
-                // cancellation, whether or not it reached its sandbox: the
-                // helper joins its leaf before it is released.
-                let quarantined = view.state == "uncertain";
+                // cancellation, whether or not it reached its sandbox
+                // (`rekill_writer_leaf`).
+                let mut quarantined = view.state == "uncertain";
+                let entered_start = view.method == "exec_start" && view.entered;
                 if view.receipt_retained
                     || view.superseded
-                    || !matches!(view.state.as_str(), "entered" | "running" | "uncertain")
-                    || (!quarantined && (view.method != "exec_start" || !view.entered))
+                    || !blocking(&view.state)
+                    || (!quarantined && !entered_start && !cancelling)
                 {
                     continue;
                 }
@@ -798,9 +801,11 @@ mod os {
                     .store
                     .linux_effect(&view.operation_id)?
                     .ok_or(Error::NotFound)?;
+                // An intent that was never released ran nothing. The reconcile
+                // settles it.
                 if effect.mission_id != mission_id
+                    || (!quarantined && !orphaned_without_receipt(&effect))
                     || effect.receipt_json.is_some()
-                    || (!quarantined && effect.entered_at.is_none())
                 {
                     continue;
                 }
@@ -809,6 +814,10 @@ mod os {
                 use crate::persistence::linux_execution::{ExecutionKind, execution_kind};
                 if execution_kind(&effect.request_json) != ExecutionKind::Writer {
                     continue;
+                }
+                if !quarantined && !entered_start {
+                    self.store.quarantine_linux(&view.operation_id)?;
+                    quarantined = true;
                 }
                 if quarantined {
                     if cancelling {
@@ -1120,6 +1129,12 @@ mod os {
             Ok(())
         }
 
+        /// `process.cancel`. The receipt of the start is decided as a mission
+        /// stop decides it (`stop_confined_linux_writers`): a process that had
+        /// finished keeps its own result, and `cancelled` is written only for
+        /// one this cancel took while it was supervised and that left no
+        /// result. The receipt of the cancel itself says that the leaf is
+        /// empty, and not how the process ended.
         fn linux_cancel(
             &mut self,
             request: &LinuxExecutionRequest,
@@ -1134,9 +1149,19 @@ mod os {
             }
             self.store.prepare_linux(request, None)?;
             self.barrier("prepared");
-            if let Some(session) = self.linux.as_mut() {
-                session.active.remove(start_id);
-            }
+            // A process that had already finished is not one this cancel
+            // ends. The poll captures its own result.
+            self.poll_active(start_id)?;
+            let taken = self
+                .linux
+                .as_mut()
+                .and_then(|session| session.active.remove(start_id))
+                .map(|active| TakenWriter {
+                    // Dropping the entry, at the end of this closure, closes
+                    // the supervisor's stdin and waits for it.
+                    scratch: active.scratch.clone(),
+                    cgroup: active.cgroup.clone(),
+                });
             let quiescence = self.prove_effect(&start)?;
             if quiescence
                 .get("proven")
@@ -1148,18 +1173,33 @@ mod os {
                 ));
             }
             let start = self.store.linux_effect(start_id)?.ok_or(Error::NotFound)?;
-            if start.receipt_json.is_none() && start.entered_at.is_some() {
-                let receipt = json!({
-                    "operationId": start_id,
-                    "payloadHash": start_hash,
-                    "simulated": false,
-                    "backend": crate::linux_execution::BUBBLEWRAP_BACKEND,
-                    "disposition": "cancelled",
-                    "result": {"disposition": "cancelled"}
-                });
-                // The start request is not this cancel request. Settle it by id.
+            // The start request is not this cancel request. Settle it by id.
+            if let Some(retained) = &start.receipt_json {
+                // The poll captured the result while something the process had
+                // started was still running, so it could not settle the row.
+                // The leaf is proved empty now. A row of an earlier generation
+                // is left to the reconcile.
+                if start.state != "completed" && start.started_generation == self.generation() {
+                    let receipt = serde_json::from_str(retained).map_err(Error::storage)?;
+                    self.complete_start_cancelled(start_id, start_hash, &receipt, &quiescence)?;
+                }
+            } else if let Some(taken) = taken.filter(|_| start.entered_at.is_some()) {
                 self.store.save_linux_quiescence(start_id, &quiescence)?;
+                let (receipt, captured) = stopped_writer_receipt(start_id, start_hash, &taken);
                 self.complete_start_cancelled(start_id, start_hash, &receipt, &quiescence)?;
+                if captured {
+                    // The receipt holds the result now, as after a poll.
+                    let _ = fs::remove_dir_all(&taken.scratch);
+                }
+            } else if blocking(&start.state) && orphaned_without_receipt(&start) {
+                // This cancel did not take the process off a supervisor: it
+                // had finished and left no readable result, or an earlier
+                // owner launched it. It may have ended before the kill, so it
+                // gets no receipt. The row is quarantined, as a status does.
+                self.store.save_linux_quiescence(start_id, &quiescence)?;
+                self.store.quarantine_linux(start_id)?;
+                let mission = self.store.load_mission(&start.mission_id)?;
+                self.flag_linux_attention(&mission)?;
             }
             let receipt = json!({
                 "operationId": request.operation_id()?,
@@ -1475,6 +1515,19 @@ mod os {
         /// the mission bridge uses. A missing or mismatched leaf is unproven;
         /// the bridge stop is not evidence that this cgroup is empty.
         ///
+        /// The leaf of a writer that never reported entry can be empty because
+        /// nothing is in it yet: its supervisor starts the launcher only after
+        /// it reads GO. So that supervisor has to be gone first. The launcher
+        /// is then in the leaf or it never runs, since it dies with its
+        /// supervisor and does not enter the leaf by itself (`helper::join`).
+        /// A supervisor whose host died ends by itself, unless something in
+        /// the leaf still holds the output it reads. So the leaf is killed
+        /// first, and that kill is no proof: the proof is made after the
+        /// supervisor is gone. The supervisor is not signalled. One that is
+        /// still there leaves the row unproven. The release stores the
+        /// supervisor with the marker, so only a row migrated from a ledger
+        /// older than v8 names none. Its empty leaf is the proof, as before.
+        ///
         /// Only the confined stop path calls this, and that path is
         /// `pi-contract`.
         #[cfg(feature = "pi-contract")]
@@ -1520,6 +1573,15 @@ mod os {
                 ino,
                 boot_id: boot.to_string(),
             };
+            if effect.released_at.is_some()
+                && effect.entered_at.is_none()
+                && let (Some(pid), Some(start)) = (effect.launcher_pid, &effect.launcher_start)
+            {
+                cgroup::rekill_and_prove(&identity, Duration::from_secs(5))?;
+                if !supervisor_gone(pid, start, Duration::from_secs(5)) {
+                    return unproven("supervisor_alive");
+                }
+            }
             let proved = cgroup::rekill_and_prove(&identity, Duration::from_secs(5))?;
             Ok(quiescence_value(&proved, &identity))
         }
@@ -2989,6 +3051,467 @@ mod os {
         );
     }
 
+    /// #242. The host died with a writer row nobody had quarantined, and the
+    /// next process cancels at once, with no reconcile before it. The pass
+    /// that proves the leaf empty also lets the cancel confirm. The row is
+    /// quarantined and gets no receipt: the writer may have finished. A
+    /// `write_file` that had entered, and a start that was released and never
+    /// reported entry, used to need a second pass.
+    ///
+    /// The two calls are those `dispatch_confined_stops` makes, in its order.
+    /// `sigkill_windows` covers the whole cancel against the real bridge.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_first_cancel_after_a_host_death_settles_over_any_released_writer() {
+        for case in [
+            "entered start",
+            "released start",
+            "entered write",
+            "released write",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut host, mission, id, leaf) = reopened_over_a_writer(dir.path(), case);
+            admit_as_operator(&mut host, &mission, crate::CommandBody::Cancel);
+
+            host.stop_confined_linux_writers(&mission).unwrap();
+            assert!(leaf.path.join("cgroup.kill").exists(), "{case}");
+            host.reconcile_execution(&mission).unwrap();
+
+            assert!(!host.cancel_blocked(&mission).unwrap(), "{case}");
+            let effect = host.store.linux_effect(&id).unwrap().unwrap();
+            assert_eq!(effect.state, "uncertain", "{case}");
+            assert!(effect.receipt_json.is_none(), "{case}");
+            let proof: Value =
+                serde_json::from_str(effect.quiescence_json.as_deref().unwrap()).unwrap();
+            assert_eq!(proof["proven"], true, "{case}: {proof}");
+            // Everything but the cancel gate still reads it as unresolved.
+            assert!(host.store.ops_blocked(&mission).unwrap(), "{case}");
+        }
+    }
+
+    /// The other side of #242. The same rows keep a pause blocked, since a
+    /// paused mission can be resumed. A cancel is still held by a row whose
+    /// leaf cannot be proved, and the mission stays in `cancelling`. An
+    /// intent that was never released is left to the reconcile, which
+    /// settles it as not applied.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_first_stop_after_a_host_death_excuses_only_a_proved_cancel() {
+        for case in ["released start", "entered write"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut host, mission, id, _) = reopened_over_a_writer(dir.path(), case);
+            admit_as_operator(&mut host, &mission, crate::CommandBody::Pause);
+            host.stop_confined_linux_writers(&mission).unwrap();
+            host.reconcile_execution(&mission).unwrap();
+            let effect = host.store.linux_effect(&id).unwrap().unwrap();
+            assert_eq!(effect.state, "uncertain", "{case}");
+            assert!(effect.receipt_json.is_none(), "{case}");
+            assert!(host.store.ops_blocked(&mission).unwrap(), "{case}");
+            assert!(!host.cancel_quiescent.contains(&id), "{case}");
+
+            let dir = tempfile::tempdir().unwrap();
+            let (mut host, mission, id, leaf) = reopened_over_a_writer(dir.path(), case);
+            fs::remove_dir_all(&leaf.path).unwrap();
+            admit_as_operator(&mut host, &mission, crate::CommandBody::Cancel);
+            host.stop_confined_linux_writers(&mission).unwrap();
+            assert_eq!(
+                host.store.load_mission(&mission).unwrap().phase,
+                Phase::Cancelling,
+                "{case}"
+            );
+            let effect = host.store.linux_effect(&id).unwrap().unwrap();
+            assert_eq!(effect.state, "uncertain", "{case}");
+            assert!(effect.receipt_json.is_none(), "{case}");
+            assert!(host.cancel_blocked(&mission).unwrap(), "{case}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, mission, id, _) = reopened_over_a_writer(dir.path(), "prepared start");
+        admit_as_operator(&mut host, &mission, crate::CommandBody::Cancel);
+        host.stop_confined_linux_writers(&mission).unwrap();
+        let effect = host.store.linux_effect(&id).unwrap().unwrap();
+        assert_eq!(effect.state, "prepared");
+        assert!(!host.cancel_quiescent.contains(&id));
+    }
+
+    /// The leaf of a writer that never reported entry is empty also while its
+    /// supervisor has still to read GO and start it. The cancel does not
+    /// confirm over that leaf until the supervisor is gone.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_cancel_waits_for_the_supervisor_of_a_writer_that_never_entered() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, mission, id, _) = reopened_over_a_writer(dir.path(), "released start");
+        // Stands in for a supervisor that has not come to its GO.
+        let mut supervisor = Command::new("sleep").arg("60").spawn().unwrap();
+        let start = start_time(supervisor.id()).unwrap();
+        rusqlite::Connection::open(dir.path().join("mission.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE linux_execution_effects SET launcher_pid=?1, launcher_start=?2",
+                rusqlite::params![supervisor.id(), start],
+            )
+            .unwrap();
+        admit_as_operator(&mut host, &mission, crate::CommandBody::Cancel);
+
+        host.stop_confined_linux_writers(&mission).unwrap();
+        host.reconcile_execution(&mission).unwrap();
+        assert!(host.cancel_blocked(&mission).unwrap());
+        assert_eq!(
+            host.store.load_mission(&mission).unwrap().phase,
+            Phase::Cancelling
+        );
+
+        // It ends while the next cancel waits for it, and that one settles.
+        let end = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            supervisor.kill().unwrap();
+            supervisor.wait().unwrap();
+        });
+        host.stop_confined_linux_writers(&mission).unwrap();
+        host.reconcile_execution(&mission).unwrap();
+        end.join().unwrap();
+        assert!(!host.cancel_blocked(&mission).unwrap());
+        let effect = host.store.linux_effect(&id).unwrap().unwrap();
+        assert_eq!(effect.state, "uncertain");
+        assert!(effect.receipt_json.is_none());
+    }
+
+    /// A supervisor can be left waiting for the output of something in the
+    /// leaf after its launcher is dead. Only the kill of the leaf ends it, so
+    /// the pass that waits for the supervisor makes that kill first.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_first_cancel_ends_a_supervisor_that_waits_for_its_leaf() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, mission, id, leaf) = reopened_over_a_writer(dir.path(), "released start");
+        assert!(!leaf.path.join("cgroup.kill").exists());
+        let mut supervisor = Command::new("sh")
+            .args(["-c", "while [ ! -e \"$0\" ]; do sleep 0.01; done"])
+            .arg(leaf.path.join("cgroup.kill"))
+            .spawn()
+            .unwrap();
+        let start = start_time(supervisor.id()).unwrap();
+        rusqlite::Connection::open(dir.path().join("mission.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE linux_execution_effects SET launcher_pid=?1, launcher_start=?2",
+                rusqlite::params![supervisor.id(), start],
+            )
+            .unwrap();
+        admit_as_operator(&mut host, &mission, crate::CommandBody::Cancel);
+        host.stop_confined_linux_writers(&mission).unwrap();
+        host.reconcile_execution(&mission).unwrap();
+        let blocked = host.cancel_blocked(&mission).unwrap();
+        let _ = supervisor.kill();
+        supervisor.wait().unwrap();
+        assert!(!blocked);
+        let effect = host.store.linux_effect(&id).unwrap().unwrap();
+        assert_eq!(effect.state, "uncertain");
+        assert!(effect.receipt_json.is_none());
+    }
+
+    /// A row migrated from a ledger older than v8 is marked released and names
+    /// no supervisor. There is nothing to wait for, and the empty leaf is the
+    /// proof, or its mission could never be cancelled.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_cancel_settles_over_a_migrated_row_that_names_no_supervisor() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, mission, id, leaf) = reopened_over_a_writer(dir.path(), "released start");
+        rusqlite::Connection::open(dir.path().join("mission.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE linux_execution_effects SET launcher_pid=NULL, launcher_start=NULL",
+                [],
+            )
+            .unwrap();
+        admit_as_operator(&mut host, &mission, crate::CommandBody::Cancel);
+        host.stop_confined_linux_writers(&mission).unwrap();
+        host.reconcile_execution(&mission).unwrap();
+        assert!(leaf.path.join("cgroup.kill").exists());
+        assert!(!host.cancel_blocked(&mission).unwrap());
+        let effect = host.store.linux_effect(&id).unwrap().unwrap();
+        assert_eq!(effect.state, "uncertain");
+        assert!(effect.receipt_json.is_none());
+    }
+
+    /// A verifier row is not a writer. The first cancel leaves it to the
+    /// reconcile and is blocked by it.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_first_cancel_does_not_excuse_a_verifier_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, mission, id, _) = reopened_over_a_writer(dir.path(), "entered start");
+        rusqlite::Connection::open(dir.path().join("mission.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE linux_execution_effects
+                 SET request_json=json_set(request_json, '$.kind', 'verifier')",
+                [],
+            )
+            .unwrap();
+        admit_as_operator(&mut host, &mission, crate::CommandBody::Cancel);
+        host.stop_confined_linux_writers(&mission).unwrap();
+        let effect = host.store.linux_effect(&id).unwrap().unwrap();
+        assert_eq!(effect.state, "entered");
+        assert!(!host.cancel_quiescent.contains(&id));
+        host.reconcile_execution(&mission).unwrap();
+        assert!(host.cancel_blocked(&mission).unwrap());
+    }
+
+    /// A process an agent cancels keeps its own end when it had one (#246).
+    /// `finished` had exited and nothing had polled it. `unannounced` had
+    /// written its result and not said so. `ended late` writes its result
+    /// once its supervisor is told to stop. Each was recorded as a bare
+    /// `cancelled`.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_process_cancel_keeps_the_result_a_process_left() {
+        for case in ["finished", "unannounced", "ended late"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut host, mission, start_id, leaf) = host_with_started_writer(dir.path(), case);
+            let scratch = dir.path().join("scratch");
+            fs::create_dir(&scratch).unwrap();
+            let result = json!({"disposition": "exited", "exitCode": 0, "stdout": "done\n"});
+            if case != "ended late" {
+                fs::write(scratch.join("result.json"), result.to_string()).unwrap();
+            }
+            let mut process = match case {
+                "finished" => exited_active(scratch.clone()),
+                "unannounced" => running_active(scratch.clone()),
+                _ => writes_result_when_stopped(scratch.clone(), &result.to_string()),
+            };
+            process.cgroup = leaf.clone();
+            let session = host.linux.as_mut().unwrap();
+            session.active.insert(start_id.clone(), process);
+
+            cancel_process(&mut host, &start_id, case);
+
+            let effect = host.store.linux_effect(&start_id).unwrap().unwrap();
+            assert_eq!(effect.state, "completed", "{case}");
+            let receipt: Value =
+                serde_json::from_str(effect.receipt_json.as_deref().unwrap()).unwrap();
+            assert_eq!(
+                receipt,
+                captured_receipt(&start_id, &effect.payload_hash, &result, &leaf),
+                "{case}"
+            );
+            let proof: Value =
+                serde_json::from_str(effect.quiescence_json.as_deref().unwrap()).unwrap();
+            assert_eq!(proof["proven"], true, "{case}: {proof}");
+            assert!(!scratch.exists(), "{case}");
+            assert!(!host.store.ops_blocked(&mission).unwrap(), "{case}");
+        }
+    }
+
+    /// The process had exited and something it had started was still running.
+    /// The poll keeps its result and cannot settle the row. The cancel kills
+    /// what is left, and the row is settled with that result.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_process_cancel_settles_a_finished_process_that_left_descendants() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, mission, start_id, leaf) = host_with_started_writer(dir.path(), "left");
+        let scratch = dir.path().join("scratch");
+        fs::create_dir(&scratch).unwrap();
+        let result = json!({"disposition": "exited", "exitCode": 3});
+        fs::write(scratch.join("result.json"), result.to_string()).unwrap();
+        let mut finished = exited_active(scratch);
+        finished.cgroup = leaf.clone();
+        let session = host.linux.as_mut().unwrap();
+        session.active.insert(start_id.clone(), finished);
+        // The leaf empties when it is killed, as a cgroup does.
+        fs::write(leaf.path.join("cgroup.events"), "populated 1\n").unwrap();
+        let path = leaf.path.clone();
+        let kernel = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while !path.join("cgroup.kill").exists() {
+                assert!(std::time::Instant::now() < deadline, "no kill");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            fs::write(path.join("cgroup.events"), "populated 0\n").unwrap();
+        });
+
+        cancel_process(&mut host, &start_id, "left");
+        kernel.join().unwrap();
+
+        let effect = host.store.linux_effect(&start_id).unwrap().unwrap();
+        assert_eq!(effect.state, "completed");
+        let receipt: Value = serde_json::from_str(effect.receipt_json.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            receipt,
+            captured_receipt(&start_id, &effect.payload_hash, &result, &leaf)
+        );
+        let proof: Value =
+            serde_json::from_str(effect.quiescence_json.as_deref().unwrap()).unwrap();
+        assert_eq!(proof["proven"], true, "{proof}");
+        assert!(!host.store.ops_blocked(&mission).unwrap());
+    }
+
+    /// A process cancelled while it runs, whose supervisor leaves no result,
+    /// is still `cancelled`.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_process_cancel_of_a_running_process_is_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, _, start_id, leaf) = host_with_started_writer(dir.path(), "running");
+        let scratch = dir.path().join("scratch");
+        fs::create_dir(&scratch).unwrap();
+        let mut running = running_active(scratch);
+        running.cgroup = leaf;
+        let session = host.linux.as_mut().unwrap();
+        session.active.insert(start_id.clone(), running);
+
+        cancel_process(&mut host, &start_id, "running");
+
+        let effect = host.store.linux_effect(&start_id).unwrap().unwrap();
+        assert_eq!(effect.state, "completed");
+        let receipt: Value = serde_json::from_str(effect.receipt_json.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            receipt,
+            cancelled_writer_receipt(&start_id, &effect.payload_hash)
+        );
+    }
+
+    /// A process that ended with no readable result, and one an earlier owner
+    /// launched, may have finished before the cancel. Neither is recorded as
+    /// `cancelled`. The start is quarantined, as a status or a mission stop
+    /// does it, and the cancel still reports that the leaf is empty.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_process_cancel_writes_no_receipt_for_an_end_it_does_not_know() {
+        for case in ["missing", "unparseable", "earlier owner"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut host, mission, start_id, leaf) = if case == "earlier owner" {
+                reopened_over_a_writer(dir.path(), "entered start")
+            } else {
+                host_with_started_writer(dir.path(), case)
+            };
+            if case != "earlier owner" {
+                let scratch = dir.path().join("scratch");
+                fs::create_dir(&scratch).unwrap();
+                if case == "unparseable" {
+                    fs::write(scratch.join("result.json"), b"{").unwrap();
+                }
+                let mut finished = exited_active(scratch);
+                finished.cgroup = leaf;
+                let session = host.linux.as_mut().unwrap();
+                session.active.insert(start_id.clone(), finished);
+            }
+
+            cancel_process(&mut host, &start_id, case);
+
+            let effect = host.store.linux_effect(&start_id).unwrap().unwrap();
+            assert_eq!(effect.state, "uncertain", "{case}");
+            assert!(effect.receipt_json.is_none(), "{case}");
+            let proof: Value =
+                serde_json::from_str(effect.quiescence_json.as_deref().unwrap()).unwrap();
+            assert_eq!(proof["proven"], true, "{case}: {proof}");
+            let snapshot = host.snapshot(&mission).unwrap();
+            assert_eq!(snapshot.phase, Phase::NeedsAttention, "{case}");
+            assert!(snapshot.execution_blocked, "{case}");
+        }
+    }
+
+    /// The agent's `process.cancel` of `start_id`, which has to report its
+    /// own termination receipt.
+    #[cfg(all(test, feature = "pi-contract"))]
+    fn cancel_process(host: &mut Host, start_id: &str, case: &str) {
+        let start = host.store.linux_effect(start_id).unwrap().unwrap();
+        let mission = host.store.load_mission(&start.mission_id).unwrap();
+        let binding = host.binding(&mission);
+        let payload = json!({"method": "process.cancel", "startOperationId": start_id,
+            "startPayloadHash": start.payload_hash, "capability": "workspace-process",
+            "deadlinePolicy": "attempt-bound"});
+        let frame = json!({
+            "operationId": operation_id(&binding.attempt_id, &binding.session_id, "canceller", "cancel").unwrap(),
+            "taskId": "canceller", "effectKey": "cancel",
+            "payloadHash": payload_hash(&payload).unwrap(), "payload": payload});
+        let outcome =
+            host.execute_pi_linux_process(&binding, &frame, crate::domain::now_ms() + 30_000);
+        let crate::PiEffectOutcome::Completed(receipt) = outcome else {
+            panic!("{case}: {outcome:?}")
+        };
+        assert_eq!(receipt["disposition"], "cancelled", "{case}: {receipt}");
+        assert_eq!(receipt["startOperationId"], start_id, "{case}: {receipt}");
+        assert!(!host.linux_operation_live(start_id), "{case}");
+    }
+
+    /// The next owner of a ledger whose host died with one writer row, in the
+    /// state `case` names: how far the launch got, and which writer it was.
+    /// Nothing has reconciled the row.
+    #[cfg(all(test, feature = "pi-contract"))]
+    fn reopened_over_a_writer(dir: &Path, case: &str) -> (Host, String, String, CgroupIdentity) {
+        let (mut host, mission, start_id, leaf) = host_with_started_writer(dir, case);
+        let effect = host.store.linux_effect(&start_id).unwrap().unwrap();
+        let config = host.linux.as_ref().unwrap().config.clone();
+        let database = dir.join("mission.sqlite");
+        // The fixture's own row makes room for the one of this case.
+        rusqlite::Connection::open(&database)
+            .unwrap()
+            .execute("DELETE FROM linux_execution_effects", [])
+            .unwrap();
+        let (reached, writer) = case.split_once(' ').unwrap();
+        let operation = if writer == "write" {
+            LinuxOperation::WriteFile {
+                path: "a".into(),
+                content: "b".into(),
+            }
+        } else {
+            LinuxOperation::ExecStart {
+                argv: vec!["/bin/true".into()],
+            }
+        };
+        let request = LinuxExecutionRequest {
+            binding: RuntimeBinding {
+                mission_id: effect.mission_id,
+                attempt_id: effect.attempt_id,
+                session_id: effect.session_id,
+                generation: effect.started_generation,
+            },
+            tool_task_id: "writer".into(),
+            effect_key: case.into(),
+            capability_scope: operation.scope().into(),
+            deadline_ms: crate::domain::now_ms() + 5000,
+            operation,
+        };
+        let stored = StoredCgroup {
+            path: leaf.path.display().to_string(),
+            dev: i64::try_from(leaf.dev).unwrap(),
+            ino: i64::try_from(leaf.ino).unwrap(),
+            boot_id: leaf.boot_id.clone(),
+        };
+        host.store.prepare_linux(&request, Some(&stored)).unwrap();
+        // Its supervisor is gone: no process has this start time.
+        let start = "no such start";
+        if reached != "prepared" {
+            host.store.mark_linux_released(&request, 1, start).unwrap();
+        }
+        if reached == "entered" {
+            host.store.mark_linux_entered(&request, 1, start).unwrap();
+        }
+        drop(host);
+        let mut host = Host::open(&database).unwrap();
+        host.linux = Some(LinuxSession::new(config));
+        (host, mission, request.operation_id().unwrap(), leaf)
+    }
+
+    #[cfg(all(test, feature = "pi-contract"))]
+    fn admit_as_operator(host: &mut Host, mission: &str, body: crate::CommandBody) {
+        let expected_revision = host.snapshot(mission).unwrap().revision;
+        host.admit(AdmitRequest {
+            command_id: None,
+            mission_id: mission.into(),
+            attempt_id: None,
+            expected_revision,
+            actor: "operator".into(),
+            origin: CommandOrigin::Operator,
+            body,
+        })
+        .unwrap();
+    }
+
     /// A Ctrl-C at a terminal is sent to its whole foreground group. The
     /// writer's supervisor has to outlive it, so that the stop path closes
     /// its stdin and the result it then writes becomes the receipt. It used
@@ -3763,6 +4286,38 @@ with open(result, "w") as file:
             .get(19)
             .map(|value| (*value).to_string())
             .ok_or_else(|| Error::guard("supervisor start time is missing"))
+    }
+
+    /// Wait until the process `pid` that started at `start` has ended. A zombie
+    /// has. A process that cannot be read is not known to have ended.
+    #[cfg(feature = "pi-contract")]
+    fn supervisor_gone(pid: u32, start: &str, wait: Duration) -> bool {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(raw) => {
+                    if let Some((_, rest)) = raw.rsplit_once(") ") {
+                        let fields: Vec<_> = rest.split_whitespace().collect();
+                        let ended = matches!(fields.first(), Some(&("Z" | "X")));
+                        if ended || fields.get(19).is_some_and(|value| *value != start) {
+                            return true;
+                        }
+                    }
+                }
+                // A process that ends while it is read gives ESRCH.
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        || error.raw_os_error() == Some(libc::ESRCH) =>
+                {
+                    return true;
+                }
+                Err(_) => {}
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn require_bwrap(path: &Path) -> Result<()> {
