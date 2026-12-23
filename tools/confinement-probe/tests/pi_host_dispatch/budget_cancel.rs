@@ -1566,19 +1566,27 @@ fn nix_signal(pid: u32, name: &str) {
     assert!(status.success());
 }
 
-/// Burn CPU on a Node worker so the main thread can still answer the host.
+/// The `--require` preload that burns the bridge's CPU.
+///
+/// Node runs a `--require` preload in every worker thread as well as in the
+/// main thread, which `guard.cjs` relies on. Without the `isMainThread` test
+/// each worker would start one more worker. The leaf would then gain a
+/// spinning thread and its memory about every two seconds, and would run into
+/// its memory, descriptor, or task limit at about the time the CPU cap is due.
+/// With the test there is one worker for the life of the bridge.
+const CPU_SPIN_PRELOAD: &str = "'use strict';\n\
+     const { Worker, isMainThread } = require('node:worker_threads');\n\
+     if (isMainThread) {\n\
+       new Worker('while (true) { Math.imul(1, 1); }', { eval: true });\n\
+     }\n";
+
+/// Burn CPU on one Node worker so the main thread can still answer the host.
 /// The product launch path, including `prlimit --cpu`, stays in place.
 fn cpu_spin_world(budgets: &[(&str, u64)]) -> (World, Host) {
     World::frozen_with(
         "answer",
         |root, config| {
-            fs::write(
-                root.join("cpu-spin.cjs"),
-                "'use strict';\n\
-                 const { Worker } = require('node:worker_threads');\n\
-                 new Worker('while (true) { Math.imul(1, 1); }', { eval: true });\n",
-            )
-            .unwrap();
+            fs::write(root.join("cpu-spin.cjs"), CPU_SPIN_PRELOAD).unwrap();
             let original = config.launcher.clone();
             let wrapper = root.join("cpu-spin-launcher");
             for path in [root, &original] {
@@ -1628,6 +1636,57 @@ fn bridge_cpu_usage(host: &Host, mission: &str) -> Duration {
         }
     }
     panic!("cpu.stat has no usage_usec:\n{stat}");
+}
+
+/// What the bridge leaf says about itself, for a failure message: the CPU it
+/// used, and whether it ran into its memory or task limit. The leaf outlives
+/// the bridge, so this still reads after a stop.
+///
+/// It is built inside the message of a failing assertion, so it must not
+/// panic: a panic there would replace the failure it describes. A snapshot
+/// that cannot be read is reported as its error, and the rest is
+/// `leaf_report`.
+fn bridge_leaf_report(host: &Host, mission: &str) -> String {
+    match host.snapshot(mission) {
+        Ok(snapshot) => leaf_report(&snapshot.to_json()),
+        Err(error) => format!("no snapshot to find the bridge leaf in: {error}"),
+    }
+}
+
+/// The report of the leaf `snapshot` names. A snapshot that names no leaf
+/// and a file that cannot be read are reported as text.
+fn leaf_report(snapshot: &Value) -> String {
+    let Some(leaf) = snapshot["piHost"]["lifecycle"]["cgroup"]["path"].as_str() else {
+        return "the snapshot names no bridge leaf".into();
+    };
+    let leaf = std::path::Path::new(leaf);
+    ["cpu.stat", "memory.events", "pids.events"]
+        .iter()
+        .map(|name| format!("{name}: {:?}", fs::read_to_string(leaf.join(name))))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The leaf report is text whatever the snapshot holds. It needs no bridge.
+#[test]
+fn the_bridge_leaf_report_is_text_for_a_snapshot_with_no_leaf() {
+    let missing = "the snapshot names no bridge leaf";
+    assert_eq!(leaf_report(&serde_json::json!({})), missing);
+    assert_eq!(
+        leaf_report(&serde_json::json!({"piHost": {"lifecycle": {"cgroup": {"path": 7}}}})),
+        missing
+    );
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("cpu.stat"), "usage_usec 5\n").unwrap();
+    let report = leaf_report(&serde_json::json!({
+        "piHost": {"lifecycle": {"cgroup": {"path": dir.path()}}}
+    }));
+    assert!(
+        report.contains(r#"cpu.stat: Ok("usage_usec 5\n")"#),
+        "{report}"
+    );
+    assert!(report.contains("memory.events: Err("), "{report}");
+    assert!(report.contains("pids.events: Err("), "{report}");
 }
 
 fn bridge_cpu_rlimit_seconds(host: &Host, mission: &str) -> u64 {
@@ -1719,13 +1778,18 @@ fn a_bridge_past_the_frozen_cpu_cap_records_runtime_budget_exhausted() {
     );
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
-        let _ = host.poll_runtime(&world.mission);
+        // The error of a poll that found the bridge gone names what ended
+        // it, and carries the bridge's last stderr. It is kept for the
+        // message below.
+        let poll = host.poll_runtime(&world.mission);
         let snap = host.snapshot(&world.mission).unwrap();
         if snap.phase == Phase::NeedsAttention {
             assert_eq!(
                 snap.attention_reason.as_deref(),
                 Some("runtime_budget_exhausted"),
-                "{}",
+                "the poll returned {:?}; the leaf reads {}; {}",
+                poll.as_ref().err().map(ToString::to_string),
+                bridge_leaf_report(&host, &world.mission),
                 snap.to_json()
             );
             assert_eq!(
