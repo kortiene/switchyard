@@ -1,0 +1,345 @@
+#!/usr/bin/env bash
+# Drive the Switchyard Rust CLI the way an operator does.
+# Invocation is documented in ../SKILL.md. Evidence survives cleanup.
+set -euo pipefail
+
+SKILL_DIR=$(cd "$(dirname "$0")/.." && pwd)
+REPO_ROOT=$(cd "$SKILL_DIR/../../.." && pwd)
+BIN="$REPO_ROOT/target/debug/switchyard"
+HELPER_VERSION="switchyard 0.1.0"
+
+die() {
+  echo "control-switchyard: $*" >&2
+  exit 1
+}
+
+need_run_id() {
+  [[ -n "${RUN_ID:-}" ]] || die "set RUN_ID to a unique token for this verification run"
+}
+
+run_root() {
+  echo "/tmp/switchyard-verify-${RUN_ID}"
+}
+
+scratch_dir() {
+  echo "$(run_root)/scratch"
+}
+
+evidence_dir() {
+  echo "$(run_root)/evidence"
+}
+
+state_file() {
+  echo "$(run_root)/state.env"
+}
+
+load_state() {
+  need_run_id
+  local sf
+  sf=$(state_file)
+  [[ -f "$sf" ]] || die "no launch state at $sf; run: control-switchyard launch"
+  # shellcheck disable=SC1090
+  source "$sf"
+}
+
+json_get() {
+  local file=$1
+  local expr=$2
+  python3 -c 'import json,sys; d=json.load(open(sys.argv[1]));
+expr=sys.argv[2]
+cur=d
+for part in expr.split("."):
+    if part.endswith("]"):
+        name, idx = part[:-1].split("[")
+        cur = cur[name][int(idx)]
+    else:
+        cur = cur[part]
+print(cur if not isinstance(cur, (dict, list)) else json.dumps(cur))
+' "$file" "$expr"
+}
+
+cmd_launch() {
+  need_run_id
+  local root scratch evidence
+  root=$(run_root)
+  scratch=$(scratch_dir)
+  evidence=$(evidence_dir)
+  if [[ -e "$root" ]]; then
+    die "run root $root already exists; pick a new RUN_ID or cleanup first"
+  fi
+  mkdir -p "$scratch/repo" "$scratch/workspaces" "$evidence"
+
+  (
+    cd "$REPO_ROOT"
+    cargo build --locked -p switchyard
+  )
+  [[ -x "$BIN" ]] || die "binary missing after build: $BIN"
+
+  git -C "$scratch/repo" init --initial-branch=main >/dev/null
+  git -C "$scratch/repo" config user.email switchyard@example.com
+  git -C "$scratch/repo" config user.name Switchyard
+  printf 'hello\n' > "$scratch/repo/README.md"
+  git -C "$scratch/repo" add README.md
+  git -C "$scratch/repo" commit -m init >/dev/null
+
+  cat > "$(state_file)" <<EOF
+RUN_ID=$(printf '%q' "$RUN_ID")
+REPO_ROOT=$(printf '%q' "$REPO_ROOT")
+BIN=$(printf '%q' "$BIN")
+SCRATCH=$(printf '%q' "$scratch")
+EVIDENCE=$(printf '%q' "$evidence")
+DB=$(printf '%q' "$scratch/mission.sqlite")
+REPO=$(printf '%q' "$scratch/repo")
+WORKSPACES=$(printf '%q' "$scratch/workspaces")
+LOCK_PID=
+LOCK_SLEEPER_PID=
+EOF
+
+  local version
+  version=$("$BIN" --version)
+  [[ "$version" == "$HELPER_VERSION" ]] || die "unexpected binary version: $version"
+
+  {
+    echo "launch ok"
+    echo "run_id=$RUN_ID"
+    echo "bin=$BIN"
+    echo "version=$version"
+    echo "db=$scratch/mission.sqlite"
+    echo "repo=$scratch/repo"
+    echo "workspaces=$scratch/workspaces"
+    echo "evidence=$evidence"
+    echo "ready=usable: binary prints $HELPER_VERSION, scratch git repo has a commit, ledger path is empty"
+  } | tee "$evidence/launch.txt"
+}
+
+cmd_doctor() {
+  load_state
+  local problems=0
+  echo "doctor run_id=$RUN_ID"
+  if [[ ! -x "$BIN" ]]; then
+    echo "FAIL binary missing: $BIN"
+    problems=1
+  else
+    local version
+    version=$("$BIN" --version)
+    echo "bin=$BIN"
+    echo "version=$version"
+    if [[ "$version" != "$HELPER_VERSION" ]]; then
+      echo "FAIL expected $HELPER_VERSION"
+      problems=1
+    fi
+  fi
+  if [[ ! -d "$REPO/.git" ]]; then
+    echo "FAIL scratch repo missing: $REPO"
+    problems=1
+  else
+    echo "repo=$REPO head=$(git -C "$REPO" rev-parse HEAD)"
+  fi
+  echo "db=$DB"
+  if [[ -f "$DB" ]]; then
+    echo "ledger=present"
+    if ! "$BIN" mission status --db "$DB" >/dev/null; then
+      echo "FAIL mission status could not read the ledger"
+      problems=1
+    else
+      echo "status=readable"
+    fi
+  else
+    echo "ledger=absent (ok before mission create)"
+  fi
+  if [[ -n "${LOCK_PID:-}" ]]; then
+    if kill -0 "$LOCK_PID" 2>/dev/null; then
+      echo "lock_holder_pid=$LOCK_PID alive"
+    else
+      echo "FAIL recorded lock pid $LOCK_PID is not running"
+      problems=1
+    fi
+  else
+    echo "lock_holder=none"
+  fi
+  echo "evidence=$EVIDENCE"
+  if [[ "$problems" -ne 0 ]]; then
+    echo "doctor=unhealthy"
+    exit 1
+  fi
+  echo "doctor=healthy"
+}
+
+record_cli() {
+  local label=$1
+  shift
+  mkdir -p "$EVIDENCE/cli"
+  local stamp
+  stamp=$(date -u +%Y%m%dT%H%M%SZ)
+  local base="$EVIDENCE/cli/${stamp}-${label}"
+  printf '%q ' "$BIN" "$@" > "${base}.cmd"
+  echo >> "${base}.cmd"
+  set +e
+  "$BIN" "$@" > "${base}.stdout" 2> "${base}.stderr"
+  local code=$?
+  set -e
+  echo "$code" > "${base}.exit"
+  cat "${base}.stdout"
+  if [[ -s "${base}.stderr" ]]; then
+    cat "${base}.stderr" >&2
+  fi
+  return "$code"
+}
+
+cmd_cli() {
+  load_state
+  [[ "${1:-}" == "--" ]] && shift
+  [[ $# -gt 0 ]] || die "cli requires a switchyard argument list after --"
+  local label=${CLI_LABEL:-cmd}
+  record_cli "$label" "$@"
+}
+
+cmd_seed_plan_file() {
+  load_state
+  local path="$SCRATCH/plan.txt"
+  printf 'implement the ledger\n' > "$path"
+  echo "$path"
+}
+
+write_state_var() {
+  local key=$1
+  local value=$2
+  python3 - "$(state_file)" "$key" "$value" <<'PY'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+key = sys.argv[2]
+value = sys.argv[3]
+lines = []
+found = False
+for line in path.read_text().splitlines():
+    if line.startswith(key + "="):
+        lines.append(f"{key}={value}")
+        found = True
+    else:
+        lines.append(line)
+if not found:
+    lines.append(f"{key}={value}")
+path.write_text("\n".join(lines) + "\n")
+PY
+}
+
+cmd_hold_lock() {
+  load_state
+  [[ -z "${LOCK_PID:-}" ]] || die "this run already holds the owner lock as pid $LOCK_PID"
+  local fifo="$SCRATCH/lock.stdin"
+  local out="$EVIDENCE/lock-hold.json"
+  rm -f "$fifo"
+  mkfifo "$fifo"
+  sleep 3600 > "$fifo" &
+  local sleeper=$!
+  "$BIN" mission lock --db "$DB" < "$fifo" > "$out" &
+  local pid=$!
+  local i=0
+  while [[ $i -lt 50 ]]; do
+    if [[ -s "$out" ]] && grep -Eq '"holding": ?true' "$out"; then
+      break
+    fi
+    sleep 0.1
+    i=$((i + 1))
+  done
+  grep -Eq '"holding": ?true' "$out" || {
+    kill "$pid" "$sleeper" 2>/dev/null || true
+    die "mission lock did not report holding"
+  }
+  write_state_var LOCK_PID "$pid"
+  write_state_var LOCK_SLEEPER_PID "$sleeper"
+  echo "holding pid=$pid"
+  cat "$out"
+}
+
+cmd_release_lock() {
+  load_state
+  [[ -n "${LOCK_PID:-}" ]] || die "this run has no recorded lock pid"
+  if kill -0 "$LOCK_PID" 2>/dev/null; then
+    kill "$LOCK_PID" 2>/dev/null || true
+    wait "$LOCK_PID" 2>/dev/null || true
+  fi
+  if [[ -n "${LOCK_SLEEPER_PID:-}" ]] && kill -0 "$LOCK_SLEEPER_PID" 2>/dev/null; then
+    kill "$LOCK_SLEEPER_PID" 2>/dev/null || true
+    wait "$LOCK_SLEEPER_PID" 2>/dev/null || true
+  fi
+  write_state_var LOCK_PID ""
+  write_state_var LOCK_SLEEPER_PID ""
+  echo "released lock pid=$LOCK_PID"
+}
+
+cmd_env() {
+  load_state
+  echo "RUN_ID=$RUN_ID"
+  echo "BIN=$BIN"
+  echo "DB=$DB"
+  echo "REPO=$REPO"
+  echo "WORKSPACES=$WORKSPACES"
+  echo "SCRATCH=$SCRATCH"
+  echo "EVIDENCE=$EVIDENCE"
+}
+
+cmd_cleanup() {
+  need_run_id
+  local root evidence scratch
+  root=$(run_root)
+  evidence=$(evidence_dir)
+  scratch=$(scratch_dir)
+  if [[ -f "$(state_file)" ]]; then
+    # shellcheck disable=SC1090
+    source "$(state_file)"
+    if [[ -n "${LOCK_PID:-}" ]] && kill -0 "$LOCK_PID" 2>/dev/null; then
+      kill "$LOCK_PID" 2>/dev/null || true
+      wait "$LOCK_PID" 2>/dev/null || true
+    fi
+    if [[ -n "${LOCK_SLEEPER_PID:-}" ]] && kill -0 "$LOCK_SLEEPER_PID" 2>/dev/null; then
+      kill "$LOCK_SLEEPER_PID" 2>/dev/null || true
+      wait "$LOCK_SLEEPER_PID" 2>/dev/null || true
+    fi
+  fi
+  if [[ -d "$scratch" ]]; then
+    rm -rf "$scratch"
+  fi
+  if [[ -f "$(state_file)" ]]; then
+    rm -f "$(state_file)"
+  fi
+  echo "cleanup removed scratch under $root"
+  if [[ -d "$evidence" ]]; then
+    echo "evidence retained at $evidence"
+    find "$evidence" -type f | sort
+  else
+    echo "no evidence directory at $evidence"
+  fi
+}
+
+usage() {
+  cat <<'EOF'
+Usage:
+  RUN_ID=<token> control-switchyard launch
+  RUN_ID=<token> control-switchyard doctor
+  RUN_ID=<token> CLI_LABEL=<label> control-switchyard cli -- <switchyard args>
+  RUN_ID=<token> control-switchyard seed-plan-file
+  RUN_ID=<token> control-switchyard hold-lock
+  RUN_ID=<token> control-switchyard release-lock
+  RUN_ID=<token> control-switchyard env
+  RUN_ID=<token> control-switchyard cleanup
+EOF
+}
+
+main() {
+  local cmd=${1:-}
+  shift || true
+  case "$cmd" in
+    launch) cmd_launch "$@" ;;
+    doctor) cmd_doctor "$@" ;;
+    cli) cmd_cli "$@" ;;
+    seed-plan-file) cmd_seed_plan_file "$@" ;;
+    hold-lock) cmd_hold_lock "$@" ;;
+    release-lock) cmd_release_lock "$@" ;;
+    env) cmd_env "$@" ;;
+    cleanup) cmd_cleanup "$@" ;;
+    *) usage; exit 2 ;;
+  esac
+}
+
+main "$@"
