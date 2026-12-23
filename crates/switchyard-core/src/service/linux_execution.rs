@@ -3260,6 +3260,276 @@ mod os {
         assert!(host.cancel_blocked(&mission).unwrap());
     }
 
+    /// The next owner of a ledger whose host died with one verifier row that
+    /// was released and had not reported entry. `supervisor` is what the
+    /// release stored, a pid and its start time, or nothing for a row
+    /// migrated from a ledger older than v8.
+    #[cfg(all(test, feature = "pi-contract"))]
+    fn reopened_over_a_released_verifier(
+        dir: &Path,
+        supervisor: Option<(u32, String)>,
+    ) -> (Host, String, String, CgroupIdentity) {
+        let (host, mission, id, leaf) = reopened_over_a_writer(dir, "released start");
+        let (pid, start) = supervisor.unzip();
+        rusqlite::Connection::open(dir.join("mission.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE linux_execution_effects
+                 SET request_json=json_set(request_json, '$.kind', 'verifier'),
+                     launcher_pid=?1, launcher_start=?2",
+                rusqlite::params![pid, start],
+            )
+            .unwrap();
+        (host, mission, id, leaf)
+    }
+
+    /// #256. The leaf of a verifier that was released and never reported
+    /// entry is empty also while its supervisor has still to read GO and
+    /// start it. The reconcile used to record such a row as `not_applied` on
+    /// that empty leaf. It now waits for the supervisor, as the stop path
+    /// does for a writer: while the supervisor is there the row is
+    /// quarantined with an unproven leaf, and once it is gone the row
+    /// settles.
+    ///
+    /// The mission's phase is asserted after the first reconcile only, and
+    /// it shows little here: this ledger is the default runtime's, on which
+    /// any prepared row puts the mission in `needs_attention` before the
+    /// Linux reconcile runs (`reconcile_execution_mode`). That a confined
+    /// mission stays in `needs_attention` once the row settles is not
+    /// asserted by this test or by another.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_reconcile_waits_for_the_supervisor_of_a_verifier_that_never_entered() {
+        let dir = tempfile::tempdir().unwrap();
+        // Stands in for a supervisor that has not come to its GO.
+        let mut supervisor = Command::new("sleep").arg("60").spawn().unwrap();
+        let named = (supervisor.id(), start_time(supervisor.id()).unwrap());
+        let (mut host, mission, id, _) = reopened_over_a_released_verifier(dir.path(), Some(named));
+
+        host.reconcile_execution(&mission).unwrap();
+        let effect = host.store.linux_effect(&id).unwrap().unwrap();
+        let proof: Value =
+            serde_json::from_str(effect.quiescence_json.as_deref().unwrap()).unwrap();
+        assert_eq!(effect.state, "uncertain", "{proof}");
+        assert!(effect.receipt_json.is_none());
+        assert_eq!(proof["proven"], false, "{proof}");
+        assert_eq!(proof["reason"], "supervisor_alive", "{proof}");
+        assert!(host.store.ops_blocked(&mission).unwrap());
+        // As for any verifier leaf that is not proved empty, the mission
+        // needs attention and stays blocked.
+        let snapshot = host.snapshot(&mission).unwrap();
+        assert_eq!(snapshot.phase, Phase::NeedsAttention);
+        assert_eq!(
+            snapshot.attention_reason.as_deref(),
+            Some("execution_uncertain")
+        );
+        assert!(snapshot.execution_blocked);
+
+        // It ends while the next reconcile waits for it, and that one settles.
+        let end = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            supervisor.kill().unwrap();
+            supervisor.wait().unwrap();
+        });
+        host.reconcile_execution(&mission).unwrap();
+        end.join().unwrap();
+        let effect = host.store.linux_effect(&id).unwrap().unwrap();
+        assert_eq!(effect.state, "not_applied");
+        assert!(effect.receipt_json.is_none());
+        let proof: Value =
+            serde_json::from_str(effect.quiescence_json.as_deref().unwrap()).unwrap();
+        assert_eq!(proof["proven"], true, "{proof}");
+    }
+
+    /// #256, the proof after the wait. While the reconcile waits for the
+    /// supervisor of a verifier that never reported entry, that supervisor
+    /// can put its launcher in the leaf and end: the supervisor of a dead
+    /// host ends at its entry announcement, before it stops what it started.
+    /// The proof made on the empty leaf before the wait is stale then. So
+    /// the reconcile proves again once the supervisor is gone, and that
+    /// proof kills what the supervisor left. Only then is the row recorded
+    /// as `not_applied`. This test fails when the proof made before the wait
+    /// is returned in its place.
+    ///
+    /// The leaf is a real cgroup, because the kill has to be the kernel's.
+    /// So the test needs a delegated cgroup (`SWITCHYARD_CGROUP_ROOT`) and
+    /// fails without one, as the Linux execution suite does.
+    ///
+    /// No sleep orders it. A process enters the leaf only after the
+    /// reconcile has been seen to read the leaf's `cgroup.events` (an
+    /// inotify event on that file), and the stand-in supervisor is ended
+    /// after that. Had anything been in the leaf before that read,
+    /// `pids.peak` would not be 0. If the read is never seen, nothing enters
+    /// the leaf, the stand-in stays and the row is left unproven, which
+    /// fails the test.
+    ///
+    /// By reading, the reconcile reads the leaf once before it waits. Were
+    /// it to read it twice, the second read would find the process, and this
+    /// test would no longer tell the two proofs apart.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_reconcile_proves_a_verifier_again_after_the_supervisor_it_waited_for_is_gone() {
+        use rustix::fs::inotify;
+        use std::io::Read;
+        use std::os::unix::process::ExitStatusExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// Ends what the test started and removes the leaf, also when an
+        /// assertion fails.
+        struct Leaf {
+            path: PathBuf,
+            process: Child,
+        }
+        impl Drop for Leaf {
+            fn drop(&mut self) {
+                let _ = self.process.kill();
+                let _ = self.process.wait();
+                let _ = fs::write(self.path.join("cgroup.kill"), "1\n");
+                for _ in 0..200 {
+                    if fs::remove_dir(&self.path).is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        let populated = |events: &str| -> Option<String> {
+            events
+                .lines()
+                .find_map(|line| line.strip_prefix("populated ").map(str::to_string))
+        };
+
+        let root = std::env::var("SWITCHYARD_CGROUP_ROOT")
+            .expect("SWITCHYARD_CGROUP_ROOT is required: this test kills a real cgroup leaf");
+        let root = fs::canonicalize(root).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        // Stands in for a supervisor that has not come to its GO.
+        let mut supervisor = Command::new("sleep").arg("60").spawn().unwrap();
+        let named = (supervisor.id(), start_time(supervisor.id()).unwrap());
+        let (mut host, mission, id, _) = reopened_over_a_released_verifier(dir.path(), Some(named));
+        let config = LinuxExecutionConfig {
+            cgroup_root: root.clone(),
+            ..host.linux.as_ref().unwrap().config.clone()
+        };
+        host.linux = Some(LinuxSession::new(config));
+        let name = format!("t256-{}-{}", std::process::id(), crate::domain::now_ms());
+        let identity = cgroup::create_leaf(&root, &name).unwrap();
+        let mut leaf = Leaf {
+            path: identity.path.clone(),
+            // Not in the leaf yet.
+            process: Command::new("sleep").arg("60").spawn().unwrap(),
+        };
+        rusqlite::Connection::open(dir.path().join("mission.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE linux_execution_effects
+                 SET cgroup_path=?1, cgroup_dev=?2, cgroup_ino=?3, boot_id=?4",
+                rusqlite::params![
+                    identity.path.to_str().unwrap(),
+                    i64::try_from(identity.dev).unwrap(),
+                    i64::try_from(identity.ino).unwrap(),
+                    identity.boot_id
+                ],
+            )
+            .unwrap();
+
+        let watch = inotify::init(inotify::CreateFlags::CLOEXEC).unwrap();
+        inotify::add_watch(
+            &watch,
+            identity.path.join("cgroup.events"),
+            inotify::WatchFlags::CLOSE_NOWRITE,
+        )
+        .unwrap();
+        let mut watch = fs::File::from(watch);
+        let returned = std::sync::Arc::new(AtomicBool::new(false));
+        let (path, over, entering) = (identity.path.clone(), returned.clone(), leaf.process.id());
+        // What the supervisor of a dead host does once it has read GO, from
+        // the reconcile's first read of the leaf on: it puts a process in
+        // the leaf and ends.
+        let supervisor_acts = std::thread::spawn(move || {
+            let mut event = [0u8; 64];
+            let seen = watch.read(&mut event).unwrap();
+            assert_ne!(seen, 0, "the watch on the leaf ended");
+            if over.load(Ordering::SeqCst) {
+                let _ = supervisor.kill();
+                let _ = supervisor.wait();
+                return None;
+            }
+            let peak = fs::read_to_string(path.join("pids.peak")).unwrap();
+            fs::write(path.join("cgroup.procs"), entering.to_string()).unwrap();
+            supervisor.kill().unwrap();
+            supervisor.wait().unwrap();
+            Some(peak)
+        });
+
+        host.reconcile_execution(&mission).unwrap();
+        returned.store(true, Ordering::SeqCst);
+        // The leaf as the reconcile left it. This read also wakes the thread
+        // above, should it never have seen one.
+        let events = fs::read_to_string(identity.path.join("cgroup.events")).unwrap();
+        let procs = fs::read_to_string(identity.path.join("cgroup.procs")).unwrap();
+        let effect = host.store.linux_effect(&id).unwrap().unwrap();
+        let peak = supervisor_acts.join().unwrap().expect(
+            "the reconcile returned and was never seen to read the leaf, so nothing entered it",
+        );
+        assert_eq!(
+            peak.trim(),
+            "0",
+            "a process was in the leaf before the reconcile first read it"
+        );
+        assert_eq!(
+            (populated(&events).as_deref(), procs.as_str()),
+            (Some("0"), ""),
+            "the reconcile returned over a process in the leaf, on a proof made before \
+             the supervisor was gone, and left the row {}",
+            effect.state
+        );
+        // The process did enter the leaf, and the kernel killed it there.
+        let peak = fs::read_to_string(identity.path.join("pids.peak")).unwrap();
+        assert_ne!(peak.trim(), "0", "nothing entered the leaf");
+        let status = leaf.process.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+
+        assert_eq!(effect.state, "not_applied");
+        assert!(effect.receipt_json.is_none());
+        let proof: Value =
+            serde_json::from_str(effect.quiescence_json.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            (proof["proven"].as_bool(), proof["populated"].as_u64()),
+            (Some(true), Some(0)),
+            "{proof}"
+        );
+    }
+
+    /// The same row whose supervisor is gone settles on the first reconcile,
+    /// as it did. So does a row migrated from a ledger older than v8, which
+    /// names no supervisor: there is nothing to wait for.
+    #[cfg(all(test, feature = "pi-contract"))]
+    #[test]
+    fn pi_linux_reconcile_settles_a_released_verifier_with_no_supervisor_left() {
+        for case in ["its supervisor has ended", "it names no supervisor"] {
+            let dir = tempfile::tempdir().unwrap();
+            let named = (case == "its supervisor has ended").then(|| {
+                let mut ended = Command::new("sleep").arg("60").spawn().unwrap();
+                let named = (ended.id(), start_time(ended.id()).unwrap());
+                ended.kill().unwrap();
+                ended.wait().unwrap();
+                named
+            });
+            let (mut host, mission, id, _) = reopened_over_a_released_verifier(dir.path(), named);
+
+            let started = std::time::Instant::now();
+            host.reconcile_execution(&mission).unwrap();
+            assert!(started.elapsed() < Duration::from_secs(4), "{case}");
+            let effect = host.store.linux_effect(&id).unwrap().unwrap();
+            assert_eq!(effect.state, "not_applied", "{case}");
+            assert!(effect.receipt_json.is_none(), "{case}");
+            let proof: Value =
+                serde_json::from_str(effect.quiescence_json.as_deref().unwrap()).unwrap();
+            assert_eq!(proof["proven"], true, "{case}: {proof}");
+        }
+    }
+
     /// A process an agent cancels keeps its own end when it had one (#246).
     /// `finished` had exited and nothing had polled it. `unannounced` had
     /// written its result and not said so. `ended late` writes its result
@@ -4290,7 +4560,6 @@ with open(result, "w") as file:
 
     /// Wait until the process `pid` that started at `start` has ended. A zombie
     /// has. A process that cannot be read is not known to have ended.
-    #[cfg(feature = "pi-contract")]
     fn supervisor_gone(pid: u32, start: &str, wait: Duration) -> bool {
         let deadline = std::time::Instant::now() + wait;
         loop {
@@ -4337,6 +4606,58 @@ with open(result, "w") as file:
         Ok(())
     }
 
+    /// Kill and prove the leaf of a verifier row.
+    ///
+    /// The leaf of a verifier that was released and never reported entry can
+    /// be empty because nothing is in it yet: its supervisor starts the
+    /// launcher only after it reads GO. The order is the one
+    /// `rekill_writer_leaf` has for a writer. What is in the leaf is killed
+    /// first, and that is no proof. The stored supervisor then has to be
+    /// gone, and the proof is made after that: the supervisor is what places
+    /// the launcher in the leaf, and the launcher dies with it
+    /// (`helper::join`), so nothing enters the leaf once the supervisor is
+    /// gone. The supervisor is not signalled.
+    ///
+    /// The two proofs here are `prove_effect`, which writes `cgroup.kill`
+    /// only when the leaf reads populated. `rekill_writer_leaf` writes it
+    /// every time. The result is the same: a kill written to a leaf that
+    /// reads empty ends nothing, and nothing enters afterwards.
+    ///
+    /// The wait for the supervisor is up to five seconds, and it is a wait
+    /// the reconcile did not have. Each reconcile pass blocks that long
+    /// while the supervisor is there, and `mission recover` reconciles
+    /// twice. A supervisor that is still there leaves the leaf unproven,
+    /// with the reason `supervisor_alive`, and the row is quarantined. The
+    /// row settles as `not_applied` on a later pass, once the supervisor is
+    /// gone. The mission does not come back with it: the quarantine puts it
+    /// in `needs_attention` with `execution_uncertain`, and on a confined
+    /// ledger the way out of that is cancel and a successor.
+    ///
+    /// A row migrated from a ledger older than v8 names no supervisor, and
+    /// its empty leaf is the proof, as before.
+    fn prove_verifier_leaf(
+        host: &Host,
+        effect: &crate::persistence::linux_execution::LinuxEffectRecord,
+    ) -> Result<serde_json::Value> {
+        let proof = host.prove_effect(effect)?;
+        if effect.released_at.is_some()
+            && effect.entered_at.is_none()
+            && let (Some(pid), Some(start)) = (effect.launcher_pid, &effect.launcher_start)
+        {
+            if !supervisor_gone(pid, start, Duration::from_secs(5)) {
+                return Ok(quiescence_document(
+                    false,
+                    "supervisor_alive",
+                    None,
+                    "",
+                    None,
+                ));
+            }
+            return host.prove_effect(effect);
+        }
+        Ok(proof)
+    }
+
     fn reconcile_verifier_effect(
         host: &mut Host,
         id: &str,
@@ -4346,8 +4667,9 @@ with open(result, "w") as file:
         // An abandoned in-flight run is marked uncertain on the first empty
         // proof so the next `mission verify` stays `execution_blocked`.
         // `mission recover` settles it once that proof is empty. A run that
-        // never entered is `not_applied` on the first empty proof.
-        let proof = match host.prove_effect(effect) {
+        // never entered is `not_applied` on the first empty proof, and
+        // `prove_verifier_leaf` says when the leaf of such a run is proved.
+        let proof = match prove_verifier_leaf(host, effect) {
             Ok(proof) => proof,
             Err(_) => {
                 if effect.state != "uncertain" {
