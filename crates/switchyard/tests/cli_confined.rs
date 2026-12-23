@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+#[path = "support/locality.rs"]
+mod locality;
+
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_switchyard")
 }
@@ -2520,6 +2523,271 @@ fn cli_terminal_ctrl_c_with_no_writer_leaves_the_bridge_to_the_stop_path() {
     let output = child.finish();
     assert_cancelled_with_proof(&output, &product.db, &product.mission);
     assert_no_survivors(&started, &[&bridge_leaf]);
+    stub.finish();
+}
+
+/// The loopback address of the stub's endpoint, as `127.0.0.1:port`.
+fn endpoint_address(endpoint: &str) -> &str {
+    endpoint
+        .strip_prefix("http://")
+        .and_then(|rest| rest.strip_suffix("/v1"))
+        .expect("a stub endpoint")
+}
+
+/// What a confined command is handed and may open (#218): the files and
+/// directories its settings name, the directory of the mission's ledger and
+/// repository, and `/tmp`, where the host makes the directory of the model
+/// proxy whatever the temporary directory is (`create_proxy_dir` in the
+/// core). The planted tree stays closed.
+///
+/// `/tmp` is allowed whole, and that is wider than the host needs: by
+/// reading, it makes one directory there, `/tmp/sy-<32 hex digits>`. So
+/// these two tests do not notice a stray open of another file under `/tmp`,
+/// nor a connection to a Unix socket there, which is where an agent's socket
+/// usually is. The rule is to be narrowed to what a first run on the
+/// confined host shows the cancel to open. That run prints the record
+/// (`--show-output`).
+fn allow_confined(observers: &mut locality::Observers, product: &ProductMission) {
+    for key in CONFINED_ENV {
+        observers.allow(Path::new(&require_env(key)));
+    }
+    observers.allow(product.db.parent().unwrap());
+    observers.allow(Path::new("/tmp"));
+}
+
+/// `mission command --kind cancel` in a process of its own, with the
+/// forwarder gone (#218).
+///
+/// The mission is `implementing`: its plan is approved and was never sent,
+/// and no bridge is up. The model stub has ended. A listener that only
+/// counts stands on its port, which is the endpoint frozen into the attempt.
+/// The cancel opens a bridge to deliver the abort, stops it under the cgroup
+/// proof and confirms.
+///
+/// It is observed from outside (`support/locality.rs`). The host looks up no
+/// name, makes no network connection and sends no datagram. It opens nothing
+/// outside what a confined command is handed ([`allow_confined`]) and the
+/// system trees. Nothing opens a planted credential file, and nothing
+/// connects to the agent socket or to the endpoint. The bridge's own record
+/// agrees: its splice was granted no connection and made none.
+///
+/// The record is of the host process and of what inherits its environment.
+/// The bridge launcher, `git` and the version checks start with a cleared
+/// environment and are not in it: for them the watch on the planted files
+/// and the two listeners are the observers. A Linux-execution supervisor
+/// would inherit the environment and be in the record. By reading, this
+/// cancel starts none: the plan was never sent, so no tool ran.
+///
+/// The record itself is held to be there: the one observed command is in it
+/// from the library's start to the process's exit, and it has the open of
+/// the mission's ledger.
+#[test]
+fn cli_cancel_with_the_forwarder_gone_is_local() {
+    for key in CONFINED_ENV {
+        require_env(key);
+    }
+    let stub = ModelStub::start(BriefReply::Close);
+    let product = product_mission(&stub);
+    let db_arg = product.db.to_str().unwrap();
+    let endpoint = stub.endpoint.clone();
+    let command = |kind: &'static str, revision: String| {
+        let mut command = Command::new(bin());
+        command
+            .args(["mission", "command", "--runtime", "confined-pi"])
+            .args(["--model-endpoint", endpoint.as_str(), "--db", db_arg])
+            .args(["--mission", product.mission.as_str(), "--kind", kind])
+            .args(["--expected-revision", revision.as_str()])
+            .env_remove("SWITCHYARD_MODEL_ENDPOINT")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    };
+    let phase_and_revision = || {
+        let (code, status, error) = run(&[
+            "mission",
+            "status",
+            "--db",
+            db_arg,
+            "--mission",
+            &product.mission,
+        ]);
+        assert_eq!(code, 0, "{error}");
+        let mission = &status["missions"][0];
+        (
+            mission["phase"].as_str().unwrap().to_string(),
+            mission["revision"].as_u64().unwrap().to_string(),
+        )
+    };
+    let approved = command("approve_plan", phase_and_revision().1)
+        .args([
+            "--payload",
+            &json!({"planDigest": product.digest}).to_string(),
+        ])
+        .arg("--persist-only")
+        .output()
+        .unwrap();
+    assert!(
+        approved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&approved.stderr)
+    );
+    let (phase, revision) = phase_and_revision();
+    assert_eq!(phase, "implementing");
+    let earlier = bridge_control(&product.db);
+    assert!(
+        earlier.as_ref().is_none_or(|(_, phase)| phase != "opened"),
+        "an earlier invocation left its bridge open: {earlier:?}"
+    );
+    assert!(
+        stub.requests().is_empty(),
+        "the model was asked before the cancel: {:?}",
+        stub.requests()
+    );
+    // The forwarder goes away, and the tripwire takes its place.
+    let port: u16 = endpoint_address(&endpoint)
+        .rsplit_once(':')
+        .unwrap()
+        .1
+        .parse()
+        .unwrap();
+    stub.finish();
+    let watched = tempfile::tempdir().unwrap();
+    let mut observers = locality::Observers::start(watched.path(), Some(port));
+    assert_eq!(observers.endpoint(), endpoint);
+    allow_confined(&mut observers, &product);
+
+    let mut cancel = command("cancel", revision);
+    observers.attach(&mut cancel);
+    let output = cancel.output().unwrap();
+    assert_eq!(observers.commands(), 1, "the one cancel");
+    observers.assert_opened(&product.db);
+
+    let stdout = serde_json::from_slice::<Value>(&output.stdout).unwrap_or(Value::Null);
+    assert!(
+        output.status.success(),
+        "stderr {} stdout {stdout}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout["mission"]["phase"], "cancelled", "{stdout}");
+    let export =
+        switchyard_core::Host::export_document(&product.db, &product.mission, "s2-2").unwrap();
+    let receipt = &export["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|command| command["kind"] == "confirm_cancelled")
+        .expect("confirm_cancelled")["receipt"];
+    assert_eq!(receipt["proven"], true, "{receipt}");
+    let record = bridge_record(&product.db).unwrap();
+    assert_eq!(record["phase"], "stopped", "{record}");
+    assert_eq!(record["termination"]["proven"], true, "{record}");
+    assert_eq!(record["modelEgressHistory"]["allowance"], 0, "{record}");
+    assert_eq!(record["modelEgress"]["accepted"], 0, "{record}");
+    observers.assert_silent("the cancel");
+}
+
+/// Ctrl-C while the model holds the turn (#218). The host that sent the work
+/// is the one that cancels, so its connection to the model is still open.
+///
+/// The library saw that connection being made, which shows that it is in the
+/// host. From the signal on the host makes no other one, sends no datagram
+/// and opens nothing outside what a confined command is handed
+/// ([`allow_confined`]) and the system trees. In the whole invocation it
+/// looks up no name and nothing opens a planted credential file or connects
+/// to the agent socket. The model is not asked again.
+///
+/// The host is in the record to its exit as well, and the record still
+/// begins with what it held when the signal was sent. By reading, the model
+/// holds the turn before any tool runs, so no supervisor that would inherit
+/// the environment is started.
+#[test]
+fn cli_ctrl_c_mid_turn_cancels_locally() {
+    for key in CONFINED_ENV {
+        require_env(key);
+    }
+    let stub = ModelStub::start(BriefReply::Hold);
+    let product = product_mission(&stub);
+    let db_arg = product.db.to_str().unwrap();
+    let watched = tempfile::tempdir().unwrap();
+    let mut observers = locality::Observers::start(watched.path(), None);
+    allow_confined(&mut observers, &product);
+    let (code, status, error) = run(&[
+        "mission",
+        "status",
+        "--db",
+        db_arg,
+        "--mission",
+        &product.mission,
+    ]);
+    assert_eq!(code, 0, "{error}");
+    let revision = status["missions"][0]["revision"].as_u64().unwrap();
+    let mut command = Command::new(bin());
+    command
+        .args(["mission", "command", "--runtime", "confined-pi"])
+        .args(["--model-endpoint", stub.endpoint.as_str(), "--db", db_arg])
+        .args(["--mission", &product.mission, "--kind", "approve_plan"])
+        .args(["--expected-revision", &revision.to_string()])
+        .args([
+            "--payload",
+            &json!({"planDigest": product.digest}).to_string(),
+        ])
+        .env_remove("SWITCHYARD_MODEL_ENDPOINT")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    observers.attach(&mut command);
+    let mut child = Reaped(Some(command.spawn().unwrap()));
+    // The turn is open: the model has the brief and does not answer, and Pi
+    // has acknowledged the work.
+    stub.brief_request();
+    assert!(stub.holding());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let acknowledged: i64 = rusqlite::Connection::open(&product.db)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM commands WHERE kind='approve_plan' AND state='acknowledged'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        if acknowledged > 0 {
+            break;
+        }
+        child.running("Pi acknowledged the plan");
+        assert!(Instant::now() < deadline, "the plan was not acknowledged");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let host = child.running("Ctrl-C");
+    assert_eq!(catches_sigint(host), Some(true));
+    let asked = stub.requests().len();
+    let before = observers.mark();
+    let splice = format!("connect {}", endpoint_address(&stub.endpoint));
+    assert!(
+        before.connections().contains(&splice),
+        "the library did not see the host connect to the model: {:?}",
+        before.connections()
+    );
+
+    let status = Command::new("kill")
+        .args(["-INT", &host.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let output = child.finish();
+    assert_cancelled_with_proof(&output, &product.db, &product.mission);
+    assert_eq!(
+        stub.requests().len(),
+        asked,
+        "the model was asked again after Ctrl-C"
+    );
+    assert_eq!(
+        observers.commands(),
+        1,
+        "the one command that was cancelled"
+    );
+    observers.assert_opened(&product.db);
+    observers.assert_silent_since("the Ctrl-C cancel", &before);
     stub.finish();
 }
 
