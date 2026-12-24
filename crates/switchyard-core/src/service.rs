@@ -3504,6 +3504,34 @@ pub fn plan_wait_outcome(
     None
 }
 
+/// [`plan_wait_outcome`] for the wait that follows an `approve_plan`.
+///
+/// `approval_state` is the ledger state of that approval. An approval Pi
+/// refused is `rejected`, as in [`repair_wait_outcome`]: the request was
+/// sent and Pi refused it, so no run started and none will end. The runtime
+/// is idle and nothing is pending, which is also what a finished run looks
+/// like, so without the state the wait would report `complete`. Every other
+/// state leaves the outcome to [`plan_wait_outcome`].
+pub fn approval_wait_outcome(
+    approval_state: Option<&str>,
+    s3_acceptance: bool,
+    idle: bool,
+    pending_work: bool,
+    composed: bool,
+    failed_or_unanswered: bool,
+) -> Option<&'static str> {
+    if approval_state == Some("rejected") {
+        return Some("rejected");
+    }
+    plan_wait_outcome(
+        s3_acceptance,
+        idle,
+        pending_work,
+        composed,
+        failed_or_unanswered,
+    )
+}
+
 /// Product mode completes when the runtime is idle and nothing is pending.
 /// The composed `s3-acceptance` replay still waits for its three effects.
 pub fn foreground_run_complete(

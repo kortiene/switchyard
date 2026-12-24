@@ -588,6 +588,106 @@ fn confined_runtime_or_unset_plan_file_is_refused_and_state_is_unchanged() {
     assert_ne!(unset_before.phase, Phase::NeedsAttention);
 }
 
+/// #258. The plan wait reads the mission's latest `approve_plan` and takes
+/// it for the approval it follows (`latest_approval_state` in the CLI). On
+/// a confined ledger, where that wait runs, a mission has one admitted
+/// approval: it is admitted from `awaiting_plan_approval` alone, a second
+/// one is refused and leaves no command, the same one sent again is the
+/// same command, and the adapter refuses the recovery that could lead back
+/// to a plan.
+///
+/// "One admitted approval" is not "one `approve_plan` command". An approval
+/// sent while the attempt has no frozen inputs is recorded as a refused
+/// `approve_plan` row (`frozen_inputs_missing`), and that row can precede
+/// the admitted one. This test does not make one. Nor does it send again an
+/// approval that Pi refused. And it is a test of the core: nothing here
+/// runs the CLI's wait.
+#[cfg(all(
+    feature = "pi-contract",
+    feature = "linux-execution",
+    target_os = "linux"
+))]
+#[test]
+fn confined_mission_has_one_approval_for_the_plan_wait_to_read() {
+    use super::fixtures::admit_expect;
+    use crate::{AdmitRequest, CommandOrigin, EffectProof};
+    let world = open_world();
+    let db = world._tmp.path().join("confined.sqlite");
+    let mut host = Host::open_confined_admission(&db).unwrap();
+    let created = create(&mut host, &world.repo, 2);
+    let mission = created.mission_id.clone();
+    host.set_plan_source(&mission, PlanSource::Operator)
+        .unwrap();
+    admit(&mut host, &mission, CommandBody::StartPlanning);
+    plan_file(&mut host, &world, &mission, "a plan\n");
+    let digest = host.snapshot(&mission).unwrap().plan_digest.unwrap();
+    let approve = || CommandBody::ApprovePlan {
+        plan_digest: digest.clone(),
+    };
+    let first = admit(&mut host, &mission, approve());
+    let approvals = |host: &Host| -> Vec<String> {
+        host.snapshot(&mission)
+            .unwrap()
+            .commands
+            .iter()
+            .filter(|command| command.kind == "approve_plan")
+            .map(|command| command.id.clone())
+            .collect()
+    };
+    assert_eq!(approvals(&host), std::slice::from_ref(&first.command_id));
+    assert_eq!(host.snapshot(&mission).unwrap().phase, Phase::Implementing);
+
+    // A second approval is a new command. It is refused and leaves no row.
+    assert!(admit_expect(&mut host, &mission, approve()).is_err());
+    assert_eq!(approvals(&host), std::slice::from_ref(&first.command_id));
+
+    // The same approval sent again is the same command.
+    let send = |host: &mut Host, body: CommandBody, command_id: Option<String>| {
+        let expected_revision = host.snapshot(&mission).unwrap().revision;
+        host.admit(AdmitRequest {
+            command_id,
+            mission_id: mission.clone(),
+            attempt_id: None,
+            expected_revision,
+            actor: "operator".into(),
+            origin: CommandOrigin::Operator,
+            body,
+        })
+    };
+    let again = send(&mut host, approve(), Some(first.command_id.clone())).unwrap();
+    assert!(again.idempotent);
+    assert_eq!(again.command_id, first.command_id);
+    assert_eq!(approvals(&host), std::slice::from_ref(&first.command_id));
+
+    // No recovery leads back to a plan to approve: the confined adapter
+    // refuses an operator's recovery before policy is asked, whatever the
+    // target.
+    host.exhaust_runtime_budget(&mission).unwrap();
+    assert_eq!(
+        host.snapshot(&mission).unwrap().phase,
+        Phase::NeedsAttention
+    );
+    for target in [Phase::AwaitingPlanApproval, Phase::Implementing] {
+        let refused = send(
+            &mut host,
+            CommandBody::ExplicitRecovery {
+                expected_target: target,
+                ownership_proven: true,
+                effects: EffectProof::Reconciled,
+            },
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(refused.category(), "guard_failed", "{target:?}: {refused}");
+        assert!(
+            refused.to_string().contains("authority"),
+            "{target:?}: {refused}"
+        );
+    }
+    assert!(admit_expect(&mut host, &mission, approve()).is_err());
+    assert_eq!(approvals(&host), [first.command_id]);
+}
+
 #[cfg(all(
     feature = "pi-contract",
     feature = "linux-execution",
