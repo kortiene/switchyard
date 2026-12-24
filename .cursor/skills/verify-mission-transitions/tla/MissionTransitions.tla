@@ -80,6 +80,13 @@ RepairedResume ==
   THEN "verifying"
   ELSE resumeTarget
 
+(* policy.rs require_plan_approval: recovery and resume check the stored
+   approve_plan decision before they re-enter these phases, and publish checks
+   it before it leaves approved. *)
+PlanApprovalAdmits(target) ==
+  target \in {"implementing", "verifying", "awaiting_review", "approved"}
+    => planApproved
+
 StartPlanning ==
   /\ phase = "draft"
   /\ phase' = "planning"
@@ -168,6 +175,7 @@ Publish ==
   /\ phase = "approved"
   /\ reviewApproved
   /\ ~reconcileOnly
+  /\ PlanApprovalAdmits("approved")
   /\ phase' = "publishing"
   /\ deliveryInFlight' = TRUE
   /\ UNCHANGED <<resumeTarget, permittedRecovery, attentionReason,
@@ -208,6 +216,7 @@ ConfirmStopped ==
 Resume ==
   /\ phase = "paused"
   /\ resumeTarget \in PauseSource
+  /\ PlanApprovalAdmits(resumeTarget)
   /\ phase' = resumeTarget
   /\ UNCHANGED <<resumeTarget, permittedRecovery, attentionReason,
                  planApproved, completePass, reviewApproved, contentDrift,
@@ -255,6 +264,7 @@ DetectUncertainty ==
 ExplicitRecovery ==
   /\ phase = "needs_attention"
   /\ permittedRecovery # None
+  /\ PlanApprovalAdmits(ValidatedRecovery)
   /\ phase' = ValidatedRecovery
   /\ attentionReason' = None
   /\ permittedRecovery' = None

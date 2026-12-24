@@ -3074,6 +3074,7 @@ impl Host {
             admitted_runtime_work: commands.iter().any(|command| {
                 command.state == CommandState::Acknowledged && is_runtime_work(command.kind)
             }),
+            plan_approved: self.store.plan_approved(&mission.id, &mission.attempt.id)?,
             owner_generation: self.store.bound_owner_generation(),
         })
     }

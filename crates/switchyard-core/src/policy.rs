@@ -29,6 +29,10 @@ pub struct Facts {
     pub acknowledged_pause: bool,
     pub acknowledged_cancel: bool,
     pub admitted_runtime_work: bool,
+    /// The current attempt has an `approve_plan` decision that is not
+    /// invalidated. The default refuses: a caller that does not load it cannot
+    /// recover or resume into a phase that plan approval authorizes, or publish.
+    pub plan_approved: bool,
     /// Generation bound to this host's exclusive owner lock. Start planning
     /// refuses to run without it.
     pub owner_generation: Option<u64>,
@@ -171,12 +175,14 @@ pub fn authorize(mission: &MissionRecord, body: &CommandBody, facts: &Facts) -> 
             if facts.delivery.is_some() {
                 return Err(Error::guard("a delivery intent is already recorded"));
             }
-            match &mission.reviewed_digest {
-                Some(reviewed) if reviewed == &mission.content_digest => Ok(()),
-                _ => Err(Error::guard(
+            if mission.reviewed_digest.as_ref() != Some(&mission.content_digest) {
+                return Err(Error::guard(
                     "publication content does not match the reviewed digest",
-                )),
+                ));
             }
+            // A ledger written before recovery checked plan approval can hold
+            // an approved mission whose plan nobody approved.
+            require_plan_approval(facts, Phase::Approved, "publish from")
         }
         CommandBody::ReconcileDeliveryComplete {
             content_digest,
@@ -285,7 +291,7 @@ pub fn authorize(mission: &MissionRecord, body: &CommandBody, facts: &Facts) -> 
                     "recovery to plan approval requires a plan digest that matches the frozen plan",
                 ));
             }
-            Ok(())
+            require_plan_approval(facts, validated, "recovery to")
         }
         CommandBody::Continue { activity } => {
             require_nonempty(activity, "activity")?;
@@ -344,6 +350,24 @@ fn revalidate_resume(mission: &MissionRecord, facts: &Facts, target: Phase) -> R
         && mission.reviewed_digest.as_ref() != Some(&mission.content_digest)
     {
         return Err(Error::guard("resume cannot reuse a stale approval"));
+    }
+    require_plan_approval(facts, target, "resume to")
+}
+
+/// Plan approval authorizes implementation and every phase after it. Recovery
+/// and resume re-enter a phase without passing `approve_plan`, and publish
+/// leaves one for delivery, so they check the stored decision. A stored plan
+/// digest is not proof of approval. `publishing` is absent because recovery
+/// only reconciles it.
+fn require_plan_approval(facts: &Facts, phase: Phase, step: &str) -> Result<()> {
+    let needs_approval = matches!(
+        phase,
+        Phase::Implementing | Phase::Verifying | Phase::AwaitingReview | Phase::Approved
+    );
+    if needs_approval && !facts.plan_approved {
+        return Err(Error::guard(format!(
+            "{step} {phase} requires an approve_plan decision for the current attempt; cancel the mission and create a successor"
+        )));
     }
     Ok(())
 }
@@ -785,7 +809,10 @@ mod tests {
         mission.reviewed_digest = Some("old".into());
         mission.content_digest = "new".into();
         mission.prior_phase = Some(Phase::Approved);
-        let facts = Facts::default();
+        let facts = Facts {
+            plan_approved: true,
+            ..Facts::default()
+        };
         let error = authorize(
             &mission,
             &CommandBody::ExplicitRecovery {
@@ -807,5 +834,115 @@ mod tests {
             &facts,
         )
         .unwrap();
+        let error = authorize(
+            &mission,
+            &CommandBody::ExplicitRecovery {
+                expected_target: Phase::Verifying,
+                ownership_proven: true,
+                effects: EffectProof::Reconciled,
+            },
+            &Facts::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.category(), "guard_failed");
+        assert!(error.to_string().contains("approve_plan"), "{error}");
+    }
+
+    #[test]
+    fn publish_requires_plan_approval_after_its_existing_checks() {
+        let publish = |authorized| CommandBody::Publish {
+            target_branch: "switchyard/s1".into(),
+            base_branch: "main".into(),
+            authorized,
+        };
+        let refusal = |mission: &MissionRecord, body: &CommandBody| {
+            let error = authorize(mission, body, &Facts::default()).unwrap_err();
+            assert_eq!(error.category(), "guard_failed");
+            error.to_string()
+        };
+        let mut approved = mission(Phase::Approved);
+        approved.reviewed_digest = Some(approved.content_digest.clone());
+        assert!(refusal(&approved, &publish(true)).contains("requires an approve_plan"));
+        let facts = Facts {
+            plan_approved: true,
+            ..Facts::default()
+        };
+        authorize(&approved, &publish(true), &facts).unwrap();
+
+        // Each older check still answers first when plan approval is missing too.
+        assert!(refusal(&approved, &publish(false)).contains("explicit authorization"));
+        approved.reviewed_digest = Some("digest-0".into());
+        assert!(refusal(&approved, &publish(true)).contains("reviewed digest"));
+        approved.reconcile_only = true;
+        assert!(refusal(&approved, &publish(true)).contains("reconcile-only"));
+    }
+
+    #[test]
+    fn recovery_and_resume_into_approved_work_require_plan_approval() {
+        for target in [
+            Phase::Implementing,
+            Phase::Verifying,
+            Phase::AwaitingReview,
+            Phase::Approved,
+        ] {
+            let mut recovering = mission(Phase::NeedsAttention);
+            recovering.permitted_recovery_target = Some(target);
+            let mut paused = mission(Phase::Paused);
+            paused.resume_target = Some(target);
+            paused.reviewed_digest = Some(paused.content_digest.clone());
+            let cases = [
+                (
+                    recovering,
+                    CommandBody::ExplicitRecovery {
+                        expected_target: target,
+                        ownership_proven: true,
+                        effects: EffectProof::Reconciled,
+                    },
+                ),
+                (paused, CommandBody::Resume { authorized: true }),
+            ];
+            for (mission, body) in cases {
+                let mut facts = Facts {
+                    verification: Some(VerificationFact {
+                        outcome: VerificationOutcome::Pass,
+                        content_digest: "digest-1".into(),
+                        complete: true,
+                        collector: None,
+                    }),
+                    ..Facts::default()
+                };
+                let error = authorize(&mission, &body, &facts).unwrap_err();
+                assert_eq!(error.category(), "guard_failed", "{target}");
+                assert!(error.to_string().contains("approve_plan"), "{error}");
+                facts.plan_approved = true;
+                authorize(&mission, &body, &facts).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_and_resume_before_plan_approval_do_not_require_it() {
+        for target in [Phase::Draft, Phase::Planning] {
+            let mut recovering = mission(Phase::NeedsAttention);
+            recovering.permitted_recovery_target = Some(target);
+            authorize(
+                &recovering,
+                &CommandBody::ExplicitRecovery {
+                    expected_target: target,
+                    ownership_proven: true,
+                    effects: EffectProof::Reconciled,
+                },
+                &Facts::default(),
+            )
+            .unwrap();
+            let mut paused = mission(Phase::Paused);
+            paused.resume_target = Some(target);
+            authorize(
+                &paused,
+                &CommandBody::Resume { authorized: true },
+                &Facts::default(),
+            )
+            .unwrap();
+        }
     }
 }

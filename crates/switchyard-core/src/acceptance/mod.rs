@@ -17,5 +17,6 @@ mod publication;
 mod recovery_outbox;
 mod recovery_regressions;
 mod runtime_authority;
+mod skip_plan_recovery;
 mod successor;
 mod verification_approval;

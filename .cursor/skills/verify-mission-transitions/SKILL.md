@@ -9,21 +9,11 @@ A mission must not skip approval gates: `implementing` only after plan approval,
 
 This skill checks that promise with TLA+ and TLC, then probes the real `switchyard` CLI. TLA+ is the tool because the question is whether commands can fire in a bad order across pause, cancel, uncertainty, and recovery, which unit tests sample rather than exhaust. The model is finite: 15 phases and boolean approval flags.
 
-## Current finding
+## Fixed finding
 
-The current code breaks `PlanApprovalBeforeWork`. Replay on the CLI:
+The code once broke `PlanApprovalBeforeWork`: a draft mission could take `detect_uncertainty` with `invalid_approval`, recover to `verifying`, and reach `publishing` with no `approve_plan`. `policy.rs` `require_plan_approval` now refuses `explicit_recovery` and `resume` into `implementing`, `verifying`, `awaiting_review` or `approved` with `guard_failed` unless the current attempt has an `approve_plan` decision that is not invalidated. `publish` has the same check, for missions that an older ledger already holds in `approved`. The model starts from `draft`, so it cannot reach that state; `acceptance/skip_plan_recovery.rs` covers it.
 
-1. `mission create` leaves the mission in `draft` with `planDigest` null and `inputsFrozen` false.
-2. `mission command --kind detect_uncertainty --payload '{"reason":"invalid_approval"}'` moves it to `needs_attention` with `permittedRecoveryTarget` `verifying`. `policy.rs` admits every `DetectUncertainty`. `domain.rs` `permitted_recovery_target` sends `invalid_approval` to `verifying` from any non-special phase.
-3. `mission command --kind explicit_recovery --payload '{"expectedTarget":"verifying","ownershipProven":true,"effects":"reconciled"}'` moves it to `verifying` with still no plan.
-4. FakeRuntime `mission notify` `verification_pass` moves it to `awaiting_review`.
-5. `approve_review` moves it to `approved`.
-6. `publish` with `"authorized":true` moves it to `publishing` and records delivery intent. This host still does not write to GitHub.
-7. The same recovered `awaiting_review` state also admits `request_changes`, which enters `implementing` with no plan. That is the same skipped plan gate.
-
-Harm: the ledger can show `approved` and `publishing` for a mission that never froze planning or approved a plan. Do not weaken `PlanApprovalBeforeWork` to make TLC pass. Do not change product code unless the user asks.
-
-`scripts/check.sh` exits 1 with `FINDING:` while this path still works.
+`scripts/replay-finding.py` replays that path. It exits 1 with `FINDING` if the CLI admits it again. Do not weaken `PlanApprovalBeforeWork` to make TLC pass.
 
 ## Property and harm
 
@@ -37,6 +27,7 @@ Harm: the ledger can show `approved` and `publishing` for a mission that never f
 | `crates/switchyard-core/src/transitions.rs` `target_spec` | Allowed `(phase, command)` edges, terminal immutability |
 | `crates/switchyard-core/src/domain.rs` `Phase::is_pause_source`, `permitted_recovery_target`, `validated_recovery_target`, `repaired_resume_target` | Pause sources and recovery/resume targets |
 | `crates/switchyard-core/src/policy.rs` `project` | Pause stores `resumeTarget`; recovery rewrites targets after drift |
+| `crates/switchyard-core/src/policy.rs` `require_plan_approval` | Recovery and resume into approved work, and `publish`, need a current `approve_plan` |
 | `crates/switchyard/src/cli.rs` `mission command` | Operator admission of those command kinds |
 
 Sync commit: `3030aa87748b785302482ae7f22e815cf33216e4`
@@ -67,7 +58,7 @@ The script:
 3. Replays the skip-plan path on the CLI with `scripts/replay-finding.py`.
 4. Model-checks `tla/MissionTransitionsBroken.tla`, which adds publish-from-draft. That run must fail. A passing broken variant means the check cannot fail.
 
-While the finding above is open, a successful skill run ends with `FINDING:` and exit 1. After a code fix, the same command must print `check ok` and exit 0.
+A successful run prints `check ok` and exits 0. `FINDING` with exit 1 means the skipped plan gate is back.
 
 Read every TLC result with `/statechart`. If an invariant fails, treat the counterexample as a sequence of mission commands and phases, then replay it on the CLI or as a unit test. If the replay does not happen, the model is wrong until proven otherwise.
 
@@ -77,7 +68,7 @@ Java 21 and Python 3 are enough besides the repo's Rust toolchain. The first run
 
 - Correspondence extra/missing edges: `transitions.rs` changed. If the change is intended, update the expected table, the TLA+ actions, and the sync commit. If not, the code is wrong.
 - CLI probe got a category other than `illegal_transition` for draft `publish` / `approve_plan` / `approve_review`: the host admitted a skipped gate. That is a product bug. Do not weaken the probe.
-- TLC invariant failure on `PlanApprovalBeforeWork`: replay with `scripts/replay-finding.py`. If the CLI still reaches `publishing` with `planDigest` null, this is the documented product finding. Do not drop the invariant to make TLC pass.
+- TLC invariant failure on `PlanApprovalBeforeWork`: replay with `scripts/replay-finding.py`. If the CLI reaches `publishing` with `planDigest` null, the fixed finding has regressed. Do not drop the invariant to make TLC pass.
 - Any other TLC invariant failure: either the model drifted or a different rule broke. Replay the path. Do not drop the invariant.
 - Broken variant unexpectedly passes: the checker is not looking at `PublishingRequiresReviewApproval`. Fix the skill, not the product.
 
