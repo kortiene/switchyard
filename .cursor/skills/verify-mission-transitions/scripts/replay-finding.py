@@ -190,7 +190,7 @@ def main() -> int:
             "FINDING replay: publish without approve_plan -> "
             f"{published['mission']['phase']} planDigest={published['mission']['planDigest']}"
         )
-        return 0
+        return 1
 
 
 if __name__ == "__main__":

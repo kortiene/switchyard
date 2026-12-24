@@ -783,6 +783,20 @@ impl Store {
         Ok(ids)
     }
 
+    /// True when this attempt has an `approve_plan` decision that no later
+    /// plan has invalidated.
+    pub fn plan_approved(&self, mission_id: &str, attempt_id: &str) -> Result<bool> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM decisions
+                 WHERE mission_id = ?1 AND attempt_id = ?2
+                   AND action = 'approve_plan' AND invalidated = 0)",
+                params![mission_id, attempt_id],
+                |row| row.get(0),
+            )
+            .map_err(Error::storage)
+    }
+
     pub(crate) fn list_decisions(&self, mission_id: &str) -> Result<Vec<StoredDecision>> {
         let mut stmt = self
             .conn

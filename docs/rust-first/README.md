@@ -119,7 +119,7 @@ This table is normative for the M1 implementation. Rust rejects every unlisted s
 | verifying | authorize bounded repair | FAIL is attributable to repairable code; policy permits repair; writers quiescent; limits available; atomically increment persistent repair count and invalidate old review/approval | implementing |
 | awaiting_review | request changes | Authorized feedback stays within frozen scope; writers quiescent; limits available; increment persistent repair count and invalidate old evidence/approval for the new revision | implementing |
 | awaiting_review | approve review | Confirm current digest, complete PASS and unchanged content; record actor/rationale | approved |
-| approved | publish | Explicit publication authority for this digest and target; revalidate frozen content; record delivery intent before external effects | publishing |
+| approved | publish | Explicit publication authority for this digest and target; revalidate frozen content; the current attempt has an `approve_plan` decision that is not invalidated; record delivery intent before external effects | publishing |
 | publishing | reconcile delivery complete | Exact approved tree/commit and one matching PR are proven; record delivery receipt | published |
 | awaiting_plan_approval, awaiting_review, approved | reject | Record explicit rejection; no delivery is in flight; writers quiescent | rejected |
 | draft, planning, awaiting_plan_approval, implementing, verifying, awaiting_review, approved | pause | Record resume target; close new admission and request drain/stop | pausing |
