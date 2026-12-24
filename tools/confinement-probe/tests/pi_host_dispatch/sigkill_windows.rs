@@ -118,12 +118,17 @@ fn effect_leaves(world: &World) -> Vec<PathBuf> {
 ///   helper replaced admitted that outcome as well;
 /// - a write later than the watch. Both callers read the marker again later.
 fn marker_after_proof(workspace: &Path, leaves: &[PathBuf], label: &str) -> Option<String> {
-    let read = || {
-        (
-            fs::read(workspace.join("process.marker")).ok(),
-            fs::read(workspace.join("process.heartbeat")).ok(),
-        )
+    // Only a file that is not there is absent. One that cannot be read may
+    // hold a write.
+    let read_file = |name: &str| {
+        let path = workspace.join(name);
+        match fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("{label}: {} cannot be read: {error}", path.display()),
+        }
     };
+    let read = || (read_file("process.marker"), read_file("process.heartbeat"));
     let pids = || -> Vec<String> {
         leaves
             .iter()
