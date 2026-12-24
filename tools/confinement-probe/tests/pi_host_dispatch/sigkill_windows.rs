@@ -20,6 +20,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -42,6 +43,146 @@ struct Crash {
 
 fn marker(world: &World) -> Option<String> {
     fs::read_to_string(world.workspace.join("process.marker")).ok()
+}
+
+/// The one write of the fixture's first command, `echo once >>
+/// /workspace/process.marker` (`heldProcess` in
+/// `runtime/pi-source/test/bridge-child.ts`). The shell opens the file with
+/// `O_WRONLY|O_CREAT|O_APPEND` and writes these bytes afterwards, in one
+/// `write`.
+const MARKER_WRITE: &[u8] = b"once\n";
+
+/// How long a proved workspace is watched for a write. The fixture's
+/// heartbeat loop appends every 50 ms, so a survivor shows several times.
+const PROVED_WATCH: Duration = Duration::from_millis(500);
+
+/// The leaf of every effect the mission stored.
+fn effect_leaves(world: &World) -> Vec<PathBuf> {
+    let conn = rusqlite::Connection::open_with_flags(
+        world.db(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let leaves: Vec<PathBuf> = conn
+        .prepare(
+            "SELECT cgroup_path FROM linux_execution_effects
+             WHERE mission_id=?1 AND cgroup_path IS NOT NULL",
+        )
+        .unwrap()
+        .query_map([&world.mission], |row| row.get::<_, String>(0))
+        .unwrap()
+        .map(|path| PathBuf::from(path.unwrap()))
+        .collect();
+    assert!(!leaves.is_empty(), "the mission stored no leaf");
+    leaves
+}
+
+/// What the one launch left in `workspace` once every leaf in `leaves` was
+/// proved empty. Returns the marker.
+///
+/// The kill that empties a leaf is asynchronous to the shell in it, so it can
+/// land between the shell's `open` and its `write`. The marker then exists
+/// and is empty: one run, cut before its first write. That outcome is
+/// admitted together with what makes it one run and nothing after the proof:
+///
+/// - the marker holds nothing or exactly the one write. A second run appends,
+///   so it leaves more than one write whatever the first one left;
+/// - with no write in the marker the shell never reached its next command,
+///   so the heartbeat loop left no file;
+/// - no process is in a proved leaf, and neither file changes while the
+///   workspace is watched. A leaf that was removed holds no process. A leaf
+///   whose `cgroup.procs` cannot be read for another reason is not known to
+///   be empty, and that fails.
+///
+/// An admitted empty marker is printed with the state it was admitted in, so
+/// that every occurrence leaves that state in the log of the run.
+///
+/// What this does not see:
+///
+/// - two launches that were both cut before their write leave the same empty
+///   marker as one, and a cut launch followed by a complete one leaves the
+///   one write. Each needs a second launch, which the callers refuse before
+///   they come here: one effect row with the identity it had, and work that
+///   was not sent again;
+/// - a process that writes neither file and is in no leaf the mission
+///   stored;
+/// - a process that enters a stored leaf after the first look, leaves it
+///   before the second and writes nothing;
+/// - a launch that began after the proof and ended before the first look
+///   here. It leaves the one write in the marker, perhaps a heartbeat, no
+///   process and nothing that changes. That is what a launch before the
+///   proof leaves, and it is admitted as one run. The proof the reconcile
+///   stores can be that early (see `released_start_is_unsettled_turn`), so
+///   of the launches after an early proof the watch sees only one that is
+///   still in a leaf or still writing when it looks. The assertion this
+///   helper replaced admitted that outcome as well;
+/// - a write later than the watch. Both callers read the marker again later.
+fn marker_after_proof(workspace: &Path, leaves: &[PathBuf], label: &str) -> Option<String> {
+    let read = || {
+        (
+            fs::read(workspace.join("process.marker")).ok(),
+            fs::read(workspace.join("process.heartbeat")).ok(),
+        )
+    };
+    let pids = || -> Vec<String> {
+        leaves
+            .iter()
+            .flat_map(|leaf| {
+                let procs = leaf.join("cgroup.procs");
+                match fs::read_to_string(&procs) {
+                    Ok(text) => text
+                        .split_whitespace()
+                        .map(str::to_string)
+                        .collect::<Vec<_>>(),
+                    // The leaf was removed, and a removed leaf holds nothing.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                    Err(error) => panic!(
+                        "{label}: {} cannot be read, so its leaf is not known to be empty: {error}",
+                        procs.display()
+                    ),
+                }
+            })
+            .collect()
+    };
+    let describe = |files: &(Option<Vec<u8>>, Option<Vec<u8>>), pids: &[String]| {
+        format!(
+            "marker {:?}, heartbeat of {:?} bytes, leaf pids {pids:?}",
+            files.0.as_deref().map(String::from_utf8_lossy),
+            files.1.as_ref().map(Vec::len),
+        )
+    };
+    let (proved, in_leaf) = (read(), pids());
+    let found = describe(&proved, &in_leaf);
+    assert!(
+        in_leaf.is_empty(),
+        "{label}: a process is in a proved leaf: {found}"
+    );
+    match proved.0.as_deref() {
+        None | Some([]) => assert!(
+            proved.1.is_none(),
+            "{label}: the heartbeat loop ran and the write before it is missing: {found}"
+        ),
+        Some(bytes) => assert!(
+            bytes == MARKER_WRITE,
+            "{label}: the marker is not one write: {found}"
+        ),
+    }
+    std::thread::sleep(PROVED_WATCH);
+    let (watched, in_leaf) = (read(), pids());
+    assert!(
+        watched == proved && in_leaf.is_empty(),
+        "{label}: something ran after the proof: it left {found}, and {PROVED_WATCH:?} later {}",
+        describe(&watched, &in_leaf)
+    );
+    if matches!(proved.0.as_deref(), Some([])) {
+        eprintln!(
+            "{label}: admitted an empty process marker, a start cut before its first write: \
+             {found}, the same {PROVED_WATCH:?} later, leaves {leaves:?}"
+        );
+    }
+    proved
+        .0
+        .map(|bytes| String::from_utf8(bytes).expect("nothing or the one write"))
 }
 
 fn only_effect(snapshot: &Value) -> Value {
@@ -235,6 +376,12 @@ fn assert_unsettled_and_blocked(crash: &Crash, host: &Host, entered: bool, label
         effect["startedGeneration"], crash.dead_generation,
         "{label}: {effect}"
     );
+    // The reconcile's proof. A reconcile that waits for the dead host's
+    // supervisor stores an unproven `supervisor_alive` when that supervisor
+    // outlives the wait, and this line then fails. That row is not admitted
+    // here: a supervisor still there that long after its host was killed is
+    // to be looked at, and a defect that kept it alive, or that took a dead
+    // one for alive, would leave the same row.
     assert_eq!(effect["quiescence"], "populated 0", "{label}: {effect}");
 
     // Nothing was sent. Pi holds the one submission the dead generation
@@ -267,15 +414,28 @@ fn released_start_is_unsettled_turn(stage: &str, entered: bool) {
     let proof = &recovered["piHost"]["lifecycle"]["recovered"];
     assert_eq!(proof["proven"], true, "{stage}: {proof}");
     assert_eq!(proof["generation"], crash.dead_generation, "{stage}");
-    // The reconcile killed and proved the leaf, so nothing can write the
-    // marker from here on. GO was never written at `released`.
-    let settled_marker = marker(world);
-    match stage {
-        "released" => assert_eq!(settled_marker, None, "{stage}: the workload ran without GO"),
-        _ => assert!(
-            matches!(settled_marker.as_deref(), None | Some("once\n")),
-            "{stage}: the command ran more than once: {settled_marker:?}"
-        ),
+    // The proof stored by now is the reconcile's, not a cancel's. Whether
+    // the reconcile waits for the dead host's supervisor before it stores
+    // that proof is not fixed by this test. Where it does not wait, it
+    // kills and proves the leaf as it finds it, and can store `populated 0`
+    // while that supervisor is still about to start the workload; #256 and
+    // #257 describe that gap for two other callers. Where it waits, it
+    // stores `populated 0` only once that supervisor is gone, and an
+    // unproven `supervisor_alive` while it is there, which the assertion
+    // on the stored proof in `assert_unsettled_and_blocked` does not admit.
+    // The watch is made here in both cases. It is what tells an empty
+    // marker left by a start that was cut before the proof from one read
+    // while a start is under way after it, and only the first is admitted.
+    // So a failure of the watch here, "a process is in a proved leaf" or
+    // "something ran after the proof", is an early proof in the product
+    // and not a defect of this test. GO was never written at `released`.
+    let settled_marker = marker_after_proof(
+        &world.workspace,
+        &effect_leaves(world),
+        &format!("{stage}, the reconcile's proof"),
+    );
+    if stage == "released" {
+        assert_eq!(settled_marker, None, "{stage}: the workload ran without GO");
     }
 
     // Asking again changes nothing: same reason, same single fact, same
@@ -508,15 +668,14 @@ fn first_cancel_settles(fixture: &str, method: &str, stage: &str) {
         "{label}"
     );
 
-    // Whatever the writer did, it did once and before the proof.
-    let (process, output) = (marker(world), output_text(world));
+    // Whatever the writer did, it did once and before the proof. The output
+    // is read first, at the proof: the helper then watches the workspace for
+    // a while, and the re-read below covers that time for the output too.
+    let output = output_text(world);
+    let process = marker_after_proof(&world.workspace, &effect_leaves(world), &label);
     if stage == "released" {
         assert_eq!(process, None, "{label}: the workload ran without GO");
     }
-    assert!(
-        matches!(process.as_deref(), None | Some("once\n")),
-        "{label}: {process:?}"
-    );
     if method == "write_file" {
         assert!(
             matches!(output.as_deref(), None | Some("" | "once")),
