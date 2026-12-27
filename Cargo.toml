@@ -16,3 +16,11 @@ license = "MIT"
 publish = false
 rust-version = "1.99.1"
 version = "0.1.0"
+
+# The Host hashes the whole Pi runtime tree (about 160 MB) at host open, at
+# session open and again before launch. On an x86_64 CPU without SHA-NI, sha2
+# falls back to software, and unoptimized that costs seconds per pass: enough
+# to miss the 25 s barriers in `pi_host_dispatch`. Only this dependency is
+# optimized; debug assertions and overflow checks keep their dev defaults.
+[profile.dev.package.sha2]
+opt-level = 3
