@@ -818,6 +818,197 @@ fn sigkill_boundaries_do_not_rerun_and_record_quiescence() {
 }
 
 #[test]
+fn reconcile_stores_no_empty_leaf_before_the_supervisor_of_a_released_writer_is_gone() {
+    // The reconcile of the next host does not store an empty leaf as proof
+    // while the supervisor of a writer that was released and never reported
+    // entry is still there: that supervisor is what puts the launcher in the
+    // leaf.
+    //
+    // The host is killed at its `released` barrier, where its supervisor
+    // waits for GO. The test holds the supervisor's stdin open across the
+    // kill, so the supervisor stays there, alive, with an empty leaf and its
+    // launcher still to start, for as long as the test wants. In production
+    // a supervisor is in that position for some milliseconds after its host
+    // died at `go`. The test then writes the GO the host writes at `go` and
+    // closes the stdin, which is what the supervisor of a dead host reads.
+    // Nothing here is ordered by a sleep. The one sleep, at the end, is a
+    // second look at a leaf that is already proved.
+    let mut world = World::new();
+    let (host, mission) = implementing(&mut world);
+    drop(host);
+    let mut worker = spawn_crash(&world, &mission, "released");
+    wait_marker(&mut worker, "AT-released");
+    let (operation, supervisor, started, leaf) = released_writer(&world.db());
+    let mut stdin = fs::OpenOptions::new()
+        .write(true)
+        .open(format!("/proc/{supervisor}/fd/0"))
+        .unwrap();
+    worker.kill().unwrap();
+    worker.wait().unwrap();
+
+    let mut host = Host::open(&world.db()).unwrap();
+    enable(&mut host);
+    let reconcile = |host: &mut Host| {
+        let blocked = host.dispatch_pending(&mission).unwrap_err();
+        assert_eq!(blocked.category(), "execution_blocked");
+        stored_proof(&world.db(), &operation)
+    };
+    let first = reconcile(&mut host);
+    assert!(
+        matches!(process_state(supervisor, &started), Some(state) if !matches!(state, 'Z' | 'X')),
+        "the held supervisor ended before the first reconcile returned"
+    );
+    let entered_by_then = pids_peak(&leaf);
+
+    // The supervisor goes on from where it was held: it starts its launcher
+    // and puts it in the leaf, finds its host gone, and ends.
+    stdin.write_all(b"GO\n").unwrap();
+    drop(stdin);
+    wait_until("the supervisor has ended", || {
+        matches!(process_state(supervisor, &started), None | Some('Z' | 'X'))
+    });
+    assert_eq!(
+        (entered_by_then, pids_peak(&leaf) > 0),
+        (0, true),
+        "the held supervisor did not start its launcher after the first reconcile"
+    );
+    assert_eq!(
+        (first["proven"].as_bool(), first["reason"].as_str()),
+        (Some(false), Some("supervisor_alive")),
+        "the reconcile stored an empty leaf as proof, and the supervisor of that \
+         leaf then put its launcher in it: {first}"
+    );
+    let row = effect_row(&world.db(), &operation);
+    assert!(row.contains("|uncertain|"), "{row}");
+    assert_eq!(
+        host.snapshot(&mission).unwrap().phase,
+        Phase::NeedsAttention
+    );
+
+    // With the supervisor gone the same reconcile kills what it left in the
+    // leaf and proves it, and nothing enters afterwards.
+    let second = reconcile(&mut host);
+    assert_eq!(
+        (second["proven"].as_bool(), second["populated"].as_i64()),
+        (Some(true), Some(0)),
+        "{second}"
+    );
+    let file = tree(&host, &mission).join("crash.txt");
+    let (entered, written) = (pids_peak(&leaf), fs::read(&file).ok());
+    assert!(
+        matches!(written.as_deref(), None | Some(b"once")),
+        "{written:?}"
+    );
+    assert_eq!(fs::read_to_string(leaf.join("cgroup.procs")).unwrap(), "");
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(fs::read_to_string(leaf.join("cgroup.procs")).unwrap(), "");
+    assert_eq!((pids_peak(&leaf), fs::read(&file).ok()), (entered, written));
+    let row = effect_row(&world.db(), &operation);
+    assert!(row.contains("|uncertain|"), "{row}");
+    world.assert_origin();
+}
+
+#[test]
+fn replay_stores_no_empty_leaf_before_the_supervisor_of_a_released_writer_is_gone() {
+    // The same request sent again to the next host does not store an empty
+    // leaf as proof while the supervisor of that writer is still there. It
+    // is the reconcile's case above on another caller: here the next host's
+    // first act on the row is the replay, and no reconcile has run.
+    //
+    // The host is killed at its `released` barrier and the test holds the
+    // supervisor's stdin open across the kill, as above. It sends the
+    // request again, then writes the GO and closes the stdin. Nothing here
+    // is ordered by a sleep. The one sleep, at the end, is a second look at
+    // a leaf that is already proved.
+    let mut world = World::new();
+    let (host, mission) = implementing(&mut world);
+    drop(host);
+    let mut worker = spawn_crash(&world, &mission, "released");
+    wait_marker(&mut worker, "AT-released");
+    let (operation, supervisor, started, leaf) = released_writer(&world.db());
+    let mut stdin = fs::OpenOptions::new()
+        .write(true)
+        .open(format!("/proc/{supervisor}/fd/0"))
+        .unwrap();
+    worker.kill().unwrap();
+    worker.wait().unwrap();
+
+    let mut host = Host::open(&world.db()).unwrap();
+    enable(&mut host);
+    // The request the dead host was executing. Its deadline is part of the
+    // payload hash, so it is the stored one.
+    let replay = LinuxExecutionRequest {
+        binding: binding(&host, &mission),
+        tool_task_id: "task-130".into(),
+        effect_key: "crash-write".into(),
+        capability_scope: LINUX_WRITE_SCOPE.into(),
+        deadline_ms: stored_deadline(&world.db(), &operation),
+        operation: LinuxOperation::WriteFile {
+            path: "crash.txt".into(),
+            content: "once".into(),
+        },
+    };
+    let send_again = |host: &mut Host| {
+        let error = host.execute_linux_operation(&replay).unwrap_err();
+        assert_eq!(error.category(), "execution_uncertain");
+        stored_proof(&world.db(), &operation)
+    };
+    let first = send_again(&mut host);
+    assert!(
+        matches!(process_state(supervisor, &started), Some(state) if !matches!(state, 'Z' | 'X')),
+        "the held supervisor ended before the replay returned"
+    );
+    let entered_by_then = pids_peak(&leaf);
+
+    // The supervisor goes on from where it was held: it starts its launcher
+    // and puts it in the leaf, finds its host gone, and ends.
+    stdin.write_all(b"GO\n").unwrap();
+    drop(stdin);
+    wait_until("the supervisor has ended", || {
+        matches!(process_state(supervisor, &started), None | Some('Z' | 'X'))
+    });
+    assert_eq!(
+        (entered_by_then, pids_peak(&leaf) > 0),
+        (0, true),
+        "the held supervisor did not start its launcher after the replay"
+    );
+    assert_eq!(
+        (first["proven"].as_bool(), first["reason"].as_str()),
+        (Some(false), Some("supervisor_alive")),
+        "the replay stored an empty leaf as proof, and the supervisor of that \
+         leaf then put its launcher in it: {first}"
+    );
+    let row = effect_row(&world.db(), &operation);
+    assert!(row.contains("|uncertain|"), "{row}");
+    assert_eq!(
+        host.snapshot(&mission).unwrap().phase,
+        Phase::NeedsAttention
+    );
+
+    // With the supervisor gone the same request kills what it left in the
+    // leaf and proves it, and nothing enters afterwards.
+    let second = send_again(&mut host);
+    assert_eq!(
+        (second["proven"].as_bool(), second["populated"].as_i64()),
+        (Some(true), Some(0)),
+        "{second}"
+    );
+    let file = tree(&host, &mission).join("crash.txt");
+    let (entered, written) = (pids_peak(&leaf), fs::read(&file).ok());
+    assert!(
+        matches!(written.as_deref(), None | Some(b"once")),
+        "{written:?}"
+    );
+    assert_eq!(fs::read_to_string(leaf.join("cgroup.procs")).unwrap(), "");
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(fs::read_to_string(leaf.join("cgroup.procs")).unwrap(), "");
+    assert_eq!((pids_peak(&leaf), fs::read(&file).ok()), (entered, written));
+    let row = effect_row(&world.db(), &operation);
+    assert!(row.contains("|uncertain|"), "{row}");
+    world.assert_origin();
+}
+
+#[test]
 fn host_sigkill_stops_detached_descendants_and_keeps_uncertainty() {
     let mut world = World::new();
     let (host, mission) = implementing(&mut world);
@@ -1317,6 +1508,84 @@ fn wait_kill_after(mut child: std::process::Child, marker: &str, written: Option
     child.kill().unwrap();
     child.wait().unwrap();
     thread::sleep(Duration::from_millis(200));
+}
+
+/// Read the worker's output up to `marker` and leave the worker running at
+/// that barrier.
+fn wait_marker(child: &mut std::process::Child, marker: &str) {
+    let stdout = child.stdout.take().unwrap();
+    let wanted = marker.to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if line.contains(&wanted) {
+                let _ = tx.send(());
+                break;
+            }
+        }
+    });
+    if rx.recv_timeout(Duration::from_secs(30)).is_err() {
+        let _ = child.kill();
+        panic!("crash worker did not reach {marker}");
+    }
+}
+
+/// The one writer row of the ledger, once it is released: its operation, the
+/// supervisor the release stored (pid and start time) and its leaf.
+fn released_writer(db: &Path) -> (String, u32, String, PathBuf) {
+    let (operation, pid, started, leaf): (String, u32, String, String) =
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .query_row(
+                "SELECT operation_id, launcher_pid, launcher_start, cgroup_path
+                 FROM linux_execution_effects
+                 WHERE released_at IS NOT NULL AND entered_at IS NULL",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+    (operation, pid, started, leaf.into())
+}
+
+fn stored_proof(db: &Path, operation: &str) -> Value {
+    let raw: String = rusqlite::Connection::open(db)
+        .unwrap()
+        .query_row(
+            "SELECT quiescence_json FROM linux_execution_effects WHERE operation_id=?1",
+            [operation],
+            |row| row.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
+/// The state letter of the process `pid` that started at `started`, as
+/// `/proc/<pid>/stat` gives it. None when that process is no longer there.
+fn process_state(pid: u32, started: &str) -> Option<char> {
+    let raw = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = raw.rsplit_once(") ")?;
+    let fields: Vec<_> = rest.split_whitespace().collect();
+    if fields.get(19) != Some(&started) {
+        return None;
+    }
+    fields.first()?.chars().next()
+}
+
+fn wait_until(what: &str, mut reached: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !reached() {
+        assert!(start.elapsed() < Duration::from_secs(20), "{what}: not yet");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The most processes the leaf has held at one time since it was made.
+fn pids_peak(leaf: &Path) -> u64 {
+    fs::read_to_string(leaf.join("pids.peak"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
 }
 
 fn stored_deadline(db: &Path, operation: &str) -> i64 {
