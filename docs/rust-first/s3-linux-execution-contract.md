@@ -39,6 +39,14 @@ If cgroup v2, a controller, `memory.swap.max`, or writability is missing,
 then runs as the runner and records the delegation next to the #128 environment
 log.
 
+On a host where the Switchyard account has no sudo,
+`scripts/cgroup-delegate-user.sh` replaces the root setup. It delegates the
+subtree through a systemd user service, proves that a process in another user
+service can join a leaf, and writes the same `cgroup-delegation.txt` that
+`s3-acceptance-check.mjs` requires. Run the verify scripts under
+`systemd-run --user`; a login session is outside the delegated tree. CI still
+uses the root setup.
+
 `execution-confinement` is now required on main by ruleset 26316769. A read-only
 audit on 2026-11-02 confirmed that ruleset; a read-only audit on 2026-11-03
 confirmed rulesets 26316769 and 26316513 (`execution-confinement` and

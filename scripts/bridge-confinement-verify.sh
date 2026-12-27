@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Credential-free S3-B1 through B6 and composed evidence; no unsupported fallback.
 set -euo pipefail
+# The policy check refuses group-writable runtime files. Under umask 0002, the
+# Ubuntu default for a user with a private group, cargo and the tests create them.
+umask 022
 cd "$(dirname "$0")/.."
 [[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]]
 . /etc/os-release
