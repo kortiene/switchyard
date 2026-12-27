@@ -77,7 +77,8 @@ pub use service::{
     write_export_exclusive,
 };
 pub use service::{
-    OPERATOR_STOP_NO_RECEIPT, foreground_run_complete, plan_wait_outcome, repair_wait_outcome,
+    OPERATOR_STOP_NO_RECEIPT, approval_wait_outcome, foreground_run_complete, plan_wait_outcome,
+    repair_wait_outcome,
 };
 
 #[cfg(test)]

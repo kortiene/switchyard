@@ -529,6 +529,108 @@ fn product_mode_completes_when_idle_with_no_pending_work() {
     );
 }
 
+/// #258. A refused `approve_plan` starts no run. The runtime is idle,
+/// nothing is pending and no run failed, which is what a finished run looks
+/// like. The wait used to see only those three facts.
+#[test]
+fn plan_wait_reports_a_refused_approval_as_rejected() {
+    // What the wait reported for a refused approval before it was given the
+    // state of the command: the product fixture, idle, nothing pending.
+    assert_eq!(
+        crate::plan_wait_outcome(false, true, false, true, false),
+        Some("complete")
+    );
+    // With the state, the same facts are `rejected`.
+    assert_eq!(
+        crate::approval_wait_outcome(Some("rejected"), false, true, false, true, false),
+        Some("rejected")
+    );
+    // The refusal is the outcome whatever else is on record: a bridge that
+    // is still busy, a failure left by an earlier run, the composed replay.
+    for s3_acceptance in [false, true] {
+        for idle in [false, true] {
+            for pending in [false, true] {
+                for composed in [false, true] {
+                    for failed in [false, true] {
+                        assert_eq!(
+                            crate::approval_wait_outcome(
+                                Some("rejected"),
+                                s3_acceptance,
+                                idle,
+                                pending,
+                                composed,
+                                failed
+                            ),
+                            Some("rejected"),
+                            "s3={s3_acceptance} idle={idle} pending={pending} \
+                             composed={composed} failed={failed}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// #258. Only `rejected` changes the plan wait. An approval that is pending,
+/// acknowledged or reconciled, and a mission with no approval at all, get
+/// exactly what the wait reported before.
+#[test]
+fn plan_wait_is_unchanged_for_an_approval_that_was_not_refused() {
+    for state in [
+        None,
+        Some("pending"),
+        Some("acknowledged"),
+        Some("reconciled"),
+        Some("superseded"),
+    ] {
+        for s3_acceptance in [false, true] {
+            for idle in [false, true] {
+                for pending in [false, true] {
+                    for composed in [false, true] {
+                        for failed in [false, true] {
+                            assert_eq!(
+                                crate::approval_wait_outcome(
+                                    state,
+                                    s3_acceptance,
+                                    idle,
+                                    pending,
+                                    composed,
+                                    failed
+                                ),
+                                crate::plan_wait_outcome(
+                                    s3_acceptance,
+                                    idle,
+                                    pending,
+                                    composed,
+                                    failed
+                                ),
+                                "state={state:?} s3={s3_acceptance} idle={idle} \
+                                 pending={pending} composed={composed} failed={failed}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // An acknowledged approval whose run ended normally is still complete.
+    assert_eq!(
+        crate::approval_wait_outcome(Some("acknowledged"), false, true, false, true, false),
+        Some("complete")
+    );
+    // One whose run failed or went unanswered is still failed.
+    assert_eq!(
+        crate::approval_wait_outcome(Some("acknowledged"), false, true, false, true, true),
+        Some("failed")
+    );
+    // One that is still running keeps the wait going.
+    assert_eq!(
+        crate::approval_wait_outcome(Some("acknowledged"), false, false, false, false, false),
+        None
+    );
+}
+
 #[test]
 fn repair_wait_does_not_treat_a_pending_or_superseded_repair_as_complete() {
     assert_eq!(
