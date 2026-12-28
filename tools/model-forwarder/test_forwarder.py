@@ -50,7 +50,11 @@ def setUpModule() -> None:
         "-subj", "/CN=TestCA", "-addext", "basicConstraints=critical,CA:TRUE",
         cwd=directory,
     )
-    for name, san in (("good", "DNS:api.x.ai"), ("bad", "DNS:wrong.example")):
+    for name, san in (
+        ("good", "DNS:api.x.ai"),
+        ("opencode", "DNS:opencode.ai"),
+        ("bad", "DNS:wrong.example"),
+    ):
         openssl("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", f"{name}.key", cwd=directory)
         openssl(
             "req", "-new", "-key", f"{name}.key", "-out", f"{name}.csr",
@@ -425,7 +429,9 @@ class TlsStub:
 
 
 class Harness:
-    def __init__(self, cert: str = "good", exchanges: list[dict] | None = None) -> None:
+    def __init__(
+        self, cert: str = "good", exchanges: list[dict] | None = None, host: str = "api.x.ai"
+    ) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.log_path = self.root / "mission.log"
@@ -442,6 +448,7 @@ class Harness:
             upstream_ip="127.0.0.1",
             lookup_record=LOOKUP,
             mission_id="mission-1",
+            sni=host,
         )
         if exchanges is not None:
             header = forwarder._header_record(self.settings)
@@ -607,6 +614,7 @@ class TestChecks(unittest.TestCase):
             "--listen", "127.0.0.1:9",
             "--key-file", "k",
             "--host-uid", "1",
+            "--upstream-host", "api.x.ai",
             "--upstream-ip", "8.8.8.8",
             "--lookup-record", "x",
             "--mission-id", "mission-1",
@@ -620,6 +628,11 @@ class TestChecks(unittest.TestCase):
             self.assertEqual(parsed.path, PATH)
             with self.assertRaises(SystemExit):
                 forwarder.parse_args(["--path", PATH, "--insecure", *base])
+            at = base.index("--upstream-host")
+            with self.assertRaises(SystemExit):
+                forwarder.parse_args(["--path", PATH, *base[:at], *base[at + 2 :]])
+            with self.assertRaises(SystemExit):
+                forwarder.parse_args(["--path", PATH, *base, "--upstream-host", "example.com"])
             with self.assertRaises(SystemExit):
                 forwarder.parse_args(["--path", PATH, "--ca-file", "ca.pem", *base])
 
@@ -630,7 +643,7 @@ class TestChecks(unittest.TestCase):
         self.assertEqual(forwarder.parse_listen("127.0.0.1:9"), ("127.0.0.1", 9))
         source = (HERE / "forwarder.py").read_text()
         self.assertIn("socket.create_connection((ip, 443)", source)
-        self.assertIn('server_hostname="api.x.ai"', source)
+        self.assertIn("server_hostname=host", source)
         self.assertIn("is_global", source)
         self.assertNotIn("--insecure", source)
         self.assertNotIn("--ca-file", source)
@@ -655,6 +668,7 @@ class TestChecks(unittest.TestCase):
             "--path", PATH,
             "--key-file", str(key_path),
             "--host-uid", "0",
+            "--upstream-host", "api.x.ai",
             "--upstream-ip", "8.8.8.8",
             "--lookup-record", LOOKUP,
             "--mission-id", "mission-1",
@@ -671,6 +685,7 @@ class TestChecks(unittest.TestCase):
                 "--path", PATH,
                 "--key-file", str(key_path),
                 "--host-uid", "0",
+                "--upstream-host", "api.x.ai",
                 "--upstream-ip", "api.x.ai",
                 "--lookup-record", LOOKUP,
                 "--mission-id", "mission-1",
@@ -684,6 +699,7 @@ class TestChecks(unittest.TestCase):
                 "--path", PATH,
                 "--key-file", str(key_path),
                 "--host-uid", "0",
+                "--upstream-host", "api.x.ai",
                 "--upstream-ip", "10.1.2.3",
                 "--lookup-record", LOOKUP,
                 "--mission-id", "mission-1",
@@ -697,6 +713,7 @@ class TestChecks(unittest.TestCase):
                 "--path", PATH,
                 "--key-file", str(key_path),
                 "--host-uid", "0",
+                "--upstream-host", "api.x.ai",
                 "--upstream-ip", "8.8.8.8",
                 "--lookup-record", LOOKUP,
                 "--mission-id", "mission-1",
@@ -711,6 +728,7 @@ class TestChecks(unittest.TestCase):
                 "--path", PATH,
                 "--key-file", str(key_path),
                 "--host-uid", str(os.geteuid()),
+                "--upstream-host", "api.x.ai",
                 "--upstream-ip", "8.8.8.8",
                 "--lookup-record", LOOKUP,
                 "--mission-id", "mission-1",
@@ -814,6 +832,28 @@ class TestChecks(unittest.TestCase):
         finally:
             shutil.rmtree(tmp)
 
+    def test_a_mission_log_refuses_another_upstream_host(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = str(Path(tmp) / "mission.log")
+            settings = forwarder.Settings(
+                listen_host="127.0.0.1",
+                listen_port=9,
+                path=PATH,
+                model="grok-4.7",
+                key=KEY,
+                host_uid=0,
+                upstream_ip="127.0.0.1",
+                lookup_record=LOOKUP,
+                mission_id="mission-1",
+            )
+            forwarder.open_mission_log(log, settings).close()
+            settings.sni = "opencode.ai"
+            with self.assertRaisesRegex(forwarder.StartupError, "does not match"):
+                forwarder.open_mission_log(log, settings)
+
+    def test_readme_receipt_is_this_forwarder(self) -> None:
+        self.assertIn(forwarder.forwarder_sha256(), (HERE / "README.md").read_text())
+
     def test_fifo_key_is_refused_without_blocking(self) -> None:
         tmp = Path(tempfile.mkdtemp())
         fifo = tmp / "key"
@@ -841,6 +881,7 @@ class TestChecks(unittest.TestCase):
                 "--path", PATH,
                 "--key-file", str(key_path),
                 "--host-uid", "0",
+                "--upstream-host", "api.x.ai",
                 "--upstream-ip", "8.8.8.8",
                 "--lookup-record", LOOKUP,
                 "--mission-id", "mission-1",
@@ -896,6 +937,8 @@ class TestProxy(unittest.TestCase):
         self.assertIn(b"Connection: close", head)
         self.assertEqual(resp, upstream_body)
         raw = captured[0]
+        self.assertTrue(raw.startswith(b"POST /v1/chat/completions HTTP/1.1\r\n"), raw[:80])
+        self.assertNotIn(b"x-opencode-session", raw)
         self.assertIn(b"Host: api.x.ai\r\n", raw)
         self.assertIn(b"Authorization: Bearer " + KEY + b"\r\n", raw)
         self.assertNotIn(b"Bearer unused", raw)
@@ -913,6 +956,7 @@ class TestProxy(unittest.TestCase):
         self.assertEqual(rows[0]["label"], forwarder.LABEL)
         self.assertEqual(rows[0]["lookup_record"], LOOKUP)
         self.assertEqual(rows[0]["sni"], "api.x.ai")
+        self.assertEqual(rows[0]["upstream_path"], "/v1/chat/completions")
         self.assertEqual(rows[0]["path"], PATH)
         self.assertEqual(rows[0]["model"], "grok-4.7")
         self.assertEqual(rows[0]["forwarder_sha256"], forwarder.forwarder_sha256())
@@ -929,6 +973,60 @@ class TestProxy(unittest.TestCase):
         for secret in (KEY, b"Bearer unused", b"BODYMARKER-do-not-log", b"client-cookie"):
             self.assertNotIn(secret, log_bytes)
         self.assertEqual(stat.S_IMODE(self.h.log_path.stat().st_mode), 0o600)
+
+    def test_opencode_host_gets_its_own_path_name_and_log(self) -> None:
+        self.h.stop()
+        self.h = Harness(cert="opencode", host="opencode.ai")
+        captured = []
+
+        def handler(tls):
+            captured.append(read_request(tls))
+            tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            clean_close(tls)
+
+        self.h.stub.handler = handler
+        sock = self.h.connect()
+        extra = ("User-Agent: OpenAI/JS 6.1", "x-opencode-session: from-the-client")
+        sock.sendall(http_request(chat_body(), extra=extra))
+        _head, resp = split_http(read_all(sock))
+        self.assertEqual(resp, b"ok")
+        raw = captured[0]
+        self.assertTrue(
+            raw.startswith(b"POST /inference/go/openai/v1/chat/completions HTTP/1.1\r\n"), raw[:80]
+        )
+        self.assertIn(b"Host: opencode.ai\r\n", raw)
+        self.assertNotIn(b"api.x.ai", raw)
+        self.assertEqual(raw.lower().count(b"\r\nuser-agent:"), 1)
+        self.assertIn(b"User-Agent: switchyard-model-forwarder/1.0\r\n", raw)
+        session = "ses_" + hashlib.sha256(b"mission-1").hexdigest()[:32]
+        self.assertIn(f"\r\nx-opencode-session: {session}\r\n".encode(), raw)
+        self.assertEqual(raw.lower().count(b"x-opencode-session:"), 1)
+        self.assertNotIn(b"mission-1", raw)
+        self.assertEqual(self.h.stub.sni, ["opencode.ai"])
+        header, *_rest, exchange = log_rows(self.h.log_path)
+        self.assertEqual(header["sni"], "opencode.ai")
+        self.assertEqual(header["path"], PATH)
+        self.assertEqual(header["upstream_path"], "/inference/go/openai/v1/chat/completions")
+        self.assertEqual((exchange["outcome"], exchange["path"]), ("ok", PATH))
+
+    def test_the_other_providers_certificate_never_gets_the_key(self) -> None:
+        self.h.stop()
+        self.h = Harness(cert="good", host="opencode.ai")
+        seen = []
+
+        def handler(tls):
+            tls.settimeout(1)
+            try:
+                seen.append(read_request(tls))
+            except (socket.timeout, ssl.SSLError, OSError):
+                seen.append(b"")
+
+        self.h.stub.handler = handler
+        sock = self.h.connect()
+        sock.sendall(http_request(chat_body()))
+        self.assertIn(b"HTTP/1.1 502", read_all(sock))
+        self.assertNotIn(KEY, b"".join(seen))
+        self.assertIsNone(log_rows(self.h.log_path)[-1]["cert_sha256"])
 
     def test_half_close_still_returns_the_response(self) -> None:
         payload = b"data: after-half-close\n\n"

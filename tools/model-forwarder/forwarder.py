@@ -55,7 +55,15 @@ UPSTREAM_TIMEOUT_S = 300
 KEEPALIVE_IDLE = 5
 KEEPALIVE_INTVL = 5
 KEEPALIVE_CNT = 2
-UPSTREAM_SNI = "api.x.ai"
+# The only hosts the key may be sent to, each with its chat completions path.
+# The client always asks for `--path`; the upstream path comes from this table.
+UPSTREAM_PATHS = {
+    "api.x.ai": "/v1/chat/completions",
+    # The Go subscription. Pay-as-you-go credits use a different path.
+    "opencode.ai": "/inference/go/openai/v1/chat/completions",
+}
+# OpenCode Go asks a client to name itself and to send a stable session id.
+OPENCODE_USER_AGENT = "switchyard-model-forwarder/1.0"
 MAX_KEY_BYTES = 4096
 MAX_LOG_BYTES = 8 * 1024 * 1024
 
@@ -123,7 +131,8 @@ class Settings:
     upstream_ip: str
     lookup_record: str
     mission_id: str
-    sni: str = UPSTREAM_SNI
+    # Upstream host: the TLS name, the certificate check, and the Host header.
+    sni: str = "api.x.ai"
 
     def __repr__(self) -> str:
         return "Settings(key=<redacted>)"
@@ -389,6 +398,7 @@ def _header_record(settings: Settings) -> dict:
         "lookup_record": settings.lookup_record,
         "mission_id": settings.mission_id,
         "sni": settings.sni,
+        "upstream_path": UPSTREAM_PATHS[settings.sni],
         "hash_scope": "de-framed-request-and-response-bodies",
         "caps_request_bytes": MAX_REQUEST_BYTES,
         "caps_response_bytes": MAX_RESPONSE_BYTES,
@@ -489,7 +499,7 @@ def production_context() -> ssl.SSLContext:
     return ctx
 
 
-def connect_upstream(ip: str, context: ssl.SSLContext) -> ssl.SSLSocket:
+def connect_upstream(ip: str, host: str, context: ssl.SSLContext) -> ssl.SSLSocket:
     """Dial the operator IP only. Port 443. No name is resolved here."""
     sock = socket.create_connection((ip, 443), CONNECT_TIMEOUT_S)
     try:
@@ -500,7 +510,7 @@ def connect_upstream(ip: str, context: ssl.SSLContext) -> ssl.SSLSocket:
             pass
         tls = context.wrap_socket(
             sock,
-            server_hostname="api.x.ai",
+            server_hostname=host,
             suppress_ragged_eofs=False,
         )
         tls.settimeout(UPSTREAM_TIMEOUT_S)
@@ -534,16 +544,26 @@ def _request_length(headers) -> int | str:
     return int(text)
 
 
-def build_upstream_request(path: str, headers, body: bytes, key: bytes) -> bytes:
+def opencode_session(mission_id: str) -> str:
+    """One session per mission log. The mission id itself is not sent."""
+    return "ses_" + sha256_bytes(mission_id.encode("utf-8"))[:32]
+
+
+def build_upstream_request(settings: Settings, headers, body: bytes) -> bytes:
     lines = [
-        f"POST {path} HTTP/1.1",
-        "Host: api.x.ai",
-        "Authorization: Bearer " + key.decode("ascii"),
+        f"POST {UPSTREAM_PATHS[settings.sni]} HTTP/1.1",
+        f"Host: {settings.sni}",
+        "Authorization: Bearer " + settings.key.decode("ascii"),
         "Content-Length: " + str(len(body)),
         "Connection: close",
     ]
+    allowed = ALLOWED_REQUEST_HEADERS
+    if settings.sni == "opencode.ai":
+        allowed = allowed - {"user-agent"}
+        lines.append("User-Agent: " + OPENCODE_USER_AGENT)
+        lines.append("x-opencode-session: " + opencode_session(settings.mission_id))
     for name, value in headers.items():
-        if name.lower() not in ALLOWED_REQUEST_HEADERS:
+        if name.lower() not in allowed:
             continue
         if "\r" in name or "\n" in name or "\r" in value or "\n" in value:
             raise _BadHeader()
@@ -1218,7 +1238,7 @@ def handle_exchange(handler: BaseHTTPRequestHandler) -> None:
         _refuse(handler, 400, "400", body, started_m, started, method, path)
         return
     try:
-        upstream = build_upstream_request(settings.path, handler.headers, body, settings.key)
+        upstream = build_upstream_request(settings, handler.headers, body)
     except _BadHeader:
         _refuse(handler, 400, "400", body, started_m, started, method, path)
         return
@@ -1249,7 +1269,9 @@ def handle_exchange(handler: BaseHTTPRequestHandler) -> None:
     response_hash = sha256_bytes(b"")
     out = _ClientOut(handler.connection)
     try:
-        tls = connect_upstream(handler.server.upstream_ip, handler.server.ssl_context)
+        tls = connect_upstream(
+            handler.server.upstream_ip, settings.sni, handler.server.ssl_context
+        )
         handler.server.register_socket(tls)
         cert = cert_fingerprint(tls)
         tls.sendall(upstream)
@@ -1432,6 +1454,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--model", default="grok-4.7")
     parser.add_argument("--key-file", required=True)
     parser.add_argument("--host-uid", required=True, type=int)
+    # No default: a key must not go to a provider the operator did not name.
+    parser.add_argument("--upstream-host", required=True, choices=sorted(UPSTREAM_PATHS))
     parser.add_argument("--upstream-ip", required=True)
     parser.add_argument("--lookup-record", required=True)
     parser.add_argument("--mission-id", required=True)
@@ -1465,6 +1489,7 @@ def main(argv: list[str] | None = None) -> int:
             upstream_ip=upstream_ip,
             lookup_record=args.lookup_record,
             mission_id=mission_id,
+            sni=args.upstream_host,
         )
         mission = open_mission_log(args.log, settings)
         httpd = build_server(settings, mission, production_context(), require_global_ip)
